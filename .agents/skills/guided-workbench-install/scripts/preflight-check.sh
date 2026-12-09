@@ -215,7 +215,7 @@ if kc get gateway.gateway.networking.k8s.io -A >/dev/null 2>&1; then
       # single-char delimiters, which would render "a,b c" instead of "a, b, c".
       gw=$(printf '%s\n' "$gw_raw" | awk 'NF{print $2" (ns "$1")"}' | awk 'NR>1{printf ", "}{printf "%s",$0}END{print ""}')
       if [ -n "$gw" ]; then
-        warn "Gateway present but not the default 'https/envoy-gateway-system': ${gw} — override gateway.gatewayName/gateway.namespace at install"
+        warn "Gateway present but not the default 'https/envoy-gateway-system': ${gw} — override gateway.gatewayName/gateway.namespace (AIWB) or airm-api.gateway.* (AIRM) at install"
       else
         block "no Gateway resource found — services won't be reachable; install a Gateway API impl + Gateway"
       fi
