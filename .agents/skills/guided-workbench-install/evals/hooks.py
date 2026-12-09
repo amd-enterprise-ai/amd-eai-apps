@@ -62,6 +62,7 @@ PREFLIGHT_READY = """
   *"auth can-i create namespaces") echo yes ;;
   *"get storageclass"*) echo default ;;
   *"get crd aimclusterruntimeconfigs.aim.eai.amd.com") exit 0 ;;
+  *"get crd opentelemetrycollectors.opentelemetry.io") exit 0 ;;
   *"get crd"*) exit 0 ;;
   *"get gateway"*) exit 0 ;;
   *"get clustersecretstores.external-secrets.io"*"Ready"*) echo True ;;

@@ -53,11 +53,14 @@ Draining hangs and cites a `PodDisruptionBudget`.
 
 ## `helm install aiwb` fails on a missing CRD
 
-Error references `AIMClusterRuntimeConfig` or `aim.eai.amd.com/v1alpha1` as unknown.
+Error references `AIMClusterRuntimeConfig` or `aim.eai.amd.com/v1alpha1` as unknown, or
+says `no matches for kind "OpenTelemetryCollector"`.
 
 - **AIM Engine CRDs not installed.** The AIWB chart creates an `AIMClusterRuntimeConfig`,
   so the AIM Engine CRDs must exist first (INSTALL.md Tier 3). Install AIM Engine (or at
   least its CRDs) before the AIWB app chart, then re-run the install.
+- **OpenTelemetry Operator not installed.** The AIWB chart always renders an
+  `OpenTelemetryCollector` (INSTALL.md Tier 1), so the operator must exist first.
 
 ## `aiwb-api` in CrashLoopBackOff or never Ready
 

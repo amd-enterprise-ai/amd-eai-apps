@@ -191,14 +191,24 @@ else
   fi
 fi
 
-# --- AIM Engine CRD (hard blocker for every AIWB install) ---
-if aim_crd_error=$(kc get crd aimclusterruntimeconfigs.aim.eai.amd.com 2>&1 >/dev/null); then
-  ok "AIM Engine CRD AIMClusterRuntimeConfig present"
-elif contains "$aim_crd_error" NotFound; then
-  block "AIM Engine CRDs missing — AIWB chart creates AIMClusterRuntimeConfig; install AIM Engine CRDs first"
-else
-  block "cannot query AIM Engine CRD — RBAC or API error (not necessarily absent); resolve access before installing"
-fi
+# --- CRDs every AIWB install needs (hard blockers) ---
+crd_blocker() { # crd-name  label  ok-msg  missing-msg
+  local crd_error
+  if crd_error=$(kc get crd "$1" 2>&1 >/dev/null); then
+    ok "$3"
+  elif contains "$crd_error" NotFound; then
+    block "$4"
+  else
+    block "cannot query $2 — RBAC or API error (not necessarily absent); resolve access before installing"
+  fi
+}
+crd_blocker aimclusterruntimeconfigs.aim.eai.amd.com "AIM Engine CRD" \
+  "AIM Engine CRD AIMClusterRuntimeConfig present" \
+  "AIM Engine CRDs missing — AIWB chart creates AIMClusterRuntimeConfig; install AIM Engine CRDs first"
+# The AIWB chart always renders an OpenTelemetryCollector, even where no model is served.
+crd_blocker opentelemetrycollectors.opentelemetry.io "OpenTelemetry Operator CRD" \
+  "OpenTelemetry Operator CRD OpenTelemetryCollector present" \
+  "OpenTelemetry Operator CRDs missing — AIWB chart always creates an OpenTelemetryCollector, so helm install aiwb fails without them (INSTALL.md Tier 1)"
 
 # --- Gateway (default: 'https' in envoy-gateway-system) ---
 if kc get gateway.gateway.networking.k8s.io -A >/dev/null 2>&1; then
@@ -259,8 +269,6 @@ crd_check certificates.cert-manager.io "cert-manager present" \
 # Remaining Tier 1-3 dependencies from helm/INSTALL.md. Each is required for the full
 # platform; several are waivable on a local dev cluster or when substituting your own
 # service, so they are WARN rather than BLOCK — see references/preflight.md.
-crd_check opentelemetrycollectors.opentelemetry.io "OpenTelemetry Operator present" \
-  "OpenTelemetry Operator missing — AIWB deploys a vLLM metrics collector (INSTALL.md Tier 1)"
 crd_check scaledobjects.keda.sh "KEDA present" \
   "KEDA missing — required by KServe to autoscale InferenceService pods (INSTALL.md Tier 1)"
 crd_check servicemonitors.monitoring.coreos.com "Prometheus Operator CRDs present" \

@@ -36,8 +36,8 @@ helm upgrade --install eg oci://docker.io/envoyproxy/gateway-helm \
   --set crds.enabled=false
 ```
 
-A GPU cluster also needs the AMD GPU Operator, the Device Metrics Exporter,
-Kaiwo and the AIM Engine CRDs. A local development cluster can skip that tier.
+A GPU cluster also needs the AMD GPU Operator, the Device Metrics Exporter and
+Kaiwo. A local development cluster can skip those, but not the AIM Engine CRDs.
 
 ## Step 2: Create secrets
 
