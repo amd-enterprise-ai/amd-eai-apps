@@ -7,8 +7,8 @@ SPDX-License-Identifier: MIT
 # Preflight: what a "ready" cluster means
 
 This is an AI instruction file. Use it to interpret `scripts/preflight-check.sh` output
-and decide whether the cluster is ready to install AIWB. The authoritative list of
-components and versions is `helm/INSTALL.md` (Prerequisites + Step 1 Tiers 1–3); this file
+and decide whether the cluster is ready to install AIWB. The list of components and
+versions is in `helm/INSTALL.md` (Prerequisites + Step 1 Tiers 1–3); this file
 tells you which findings block the install and which are conditional on the chosen mode.
 
 ## Hard blockers — never install until these pass
@@ -70,9 +70,10 @@ tells you which findings block the install and which are conditional on the chos
   (`openBao.enabled: false`, next bullet). Tell preflight about Option B with
   `--manual-bootstrap-secrets`; alone it changes nothing, because the store is still the
   API-key store.
-- **Keycloak** — required for every real deployment and **not substitutable**: AIRM calls
-  the Keycloak Admin API at runtime for user/group/role management, so a generic OIDC
-  provider will not do. Also needs its realm configured (INSTALL.md "Keycloak Realm Setup").
+- **Keycloak** — **not substitutable for AIRM** (combined mode): AIRM calls the Keycloak
+  Admin API at runtime for user/group/role management, so a generic OIDC provider will not
+  do. Standalone AIWB logs in through any OIDC issuer (INSTALL.md "AIWB with another OIDC
+  issuer"). Keycloak also needs its realm configured (INSTALL.md "Keycloak Realm Setup").
 - **MinIO / S3-compatible storage** — required for AIWB dataset and model storage. Waivable
   only when substituting your own S3 (AWS S3, GCS, Azure Blob) and pointing the chart at it.
 - **OpenBao/ESO API-key store** — the configured `ClusterSecretStore` is the sole API-key

@@ -94,8 +94,8 @@ With `appDomain=<your-domain>` (from the app-chart install), the services resolv
 - **AIWB API**: `https://aiwbapi.<your-domain>`
 - **AIRM UI** (combined): `https://airmui.<your-domain>`
 - **AIRM API** (combined): `https://airmapi.<your-domain>`
-- **Keycloak**: `https://kc.<your-domain>`
+- **Keycloak**: `https://kc.<your-domain>`, only where a Keycloak HTTPRoute exists
 
 The subdomain prefixes come from the charts' gateway values (`aiwbapi`, `aiwbui`, `airmui`,
-`kc`, …). On a local dev cluster without real DNS/ingress, tell the user to
-`kubectl port-forward` to the API/UI services instead of using these URLs.
+`kc`, …). On a local dev cluster without real DNS/ingress these URLs do not work: see
+INSTALL.md "Local access without TLS".

@@ -65,10 +65,13 @@ Pods restart repeatedly, or readiness `/v1/health` never passes.
 
 - **Database not reachable.** Check the CNPG `aiwb` cluster is healthy and the
   `aiwb-cnpg-user` secret exists with the expected keys. The API can't start without its
-  DB. `kubectl logs deploy/aiwb-api -n aiwb` usually shows a DB connection error.
-- **Missing secret.** A required secret (Keycloak, NextAuth, MinIO, or the `aiwb-openbao-token`
-  the API uses to write API keys into OpenBao, not needed with `openBao.enabled: false`) is
-  absent or has the wrong key name.
+  DB: the pod waits in its `wait-for-db` init container (status `Init:`), so the API
+  container never runs. `kubectl logs deploy/aiwb-api -c wait-for-db -n aiwb` shows it
+  retrying when the DB is unreachable; a missing `aiwb-cnpg-user` secret shows as
+  `CreateContainerConfigError` instead.
+- **Missing secret.** A required secret (MinIO, or the `aiwb-openbao-token` the API uses to
+  write API keys into OpenBao, not needed with `openBao.enabled: false`) is absent or has
+  the wrong key name. The Keycloak and NextAuth secrets are read by `aiwb-ui`, not the API.
   INSTALL.md Step 2 lists exact secret names + keys; several use a specific key like `value`.
   Recreate the missing/misnamed secret and let the pod restart.
 - **OpenBao disabled on an installation that has API keys.** The pod starts, then exits
@@ -78,7 +81,9 @@ Pods restart repeatedly, or readiness `/v1/health` never passes.
   and `openbaoToken.enabled: true` (aiwb-external-secrets chart), delete every API key, and
   only then disable OpenBao again (INSTALL.md "Option A").
 - **Image pull failure.** `ImagePullBackOff` → the registry needs a pull secret or the
-  tag/repo is wrong. Check `backend.image` values and any `imagePullSecrets`.
+  tag/repo is wrong. On a git checkout an empty tag falls back to `Chart.appVersion`
+  `0.0.0`, which is not published (INSTALL.md shows `APP_IMAGE_TAG`). Check `backend.image`
+  values and any `imagePullSecrets`.
 
 ## HTTPRoute not attaching / services unreachable at their URLs
 
@@ -91,15 +96,17 @@ Pods restart repeatedly, or readiness `/v1/health` never passes.
   (the AIRM umbrella has no top-level `gateway` key, so a bare `--set gateway.*` is silently
   ignored by Helm). Confirm the referenced Gateway actually exists.
 - **No DNS / local dev cluster.** On kind/minikube there's no real ingress DNS. Use
-  `kubectl port-forward` to the `aiwb-api` / `aiwb-ui` services instead of the public URLs.
+  `kubectl port-forward` to the `aiwb-api` / `aiwb-ui` services for health checks only;
+  browser login still redirects to HTTPS (INSTALL.md "Local access without TLS").
 
-## Standalone AIWB: workloads not getting labeled
+## Standalone AIWB: `helm install aiwb` fails on `ClusterPolicy`
 
-Standalone mode installed but workload/project labels are missing.
+Error says no matches for kind `ClusterPolicy` in `kyverno.io/v1`.
 
-- **Kyverno not installed.** Standalone AIWB (`standAloneMode=true`) relies on a Kyverno
-  `ClusterPolicy` to auto-label workloads. Install Kyverno (INSTALL.md Optional
-  Dependencies) — it's only needed in standalone mode; combined mode uses AIRM instead.
+- **Kyverno not installed.** Standalone AIWB (`standAloneMode=true`) renders a Kyverno
+  `ClusterPolicy` that auto-labels workloads, so the install fails without the Kyverno
+  CRDs. Install Kyverno (INSTALL.md Optional Dependencies) and re-run — it's only needed
+  in standalone mode; combined mode uses AIRM instead.
 
 ## GPU workloads pending / no GPUs allocatable
 

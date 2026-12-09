@@ -13,8 +13,8 @@ This is an AI instruction file. Follow it to guide a user from a bare Kubernetes
 to a working, verified AI Workbench install — without assuming they have platform
 expertise.
 
-Your job is orchestration and interpretation, not re-documentation. The authoritative
-command-by-command runbook is **`helm/INSTALL.md`** in this repo. You add the layer it
+Your job is orchestration and interpretation, not re-documentation. The command-by-command
+runbook is **`helm/INSTALL.md`** in this repo. You add the layer it
 lacks: gate the install on preflight, verify health after each layer, and translate
 failures into plain language and a concrete fix. **Never report success you did not
 verify, and never leave a silent partial install** — when you cannot confirm health, say
@@ -48,9 +48,10 @@ from the repo root, but run the Helm install commands from inside `helm/`, becau
 chart paths `./aiwb`, `./airm`, `./infrastructure/...` (and INSTALL.md's commands) are
 relative to `helm/`. `cd helm` before the first `helm install`.
 
-Read `helm/INSTALL.md` now — it is the source of truth for exact chart names, values, and
-secret keys. This skill deliberately does not copy those command strings, because they would
-drift from the charts.
+Read `helm/INSTALL.md` now — it is the runbook for exact chart names, values, and secret
+keys. This skill deliberately does not copy those command strings, because they would drift
+from the charts. If INSTALL.md and a chart disagree, the chart is what gets installed: follow
+it and tell the user.
 
 **Legacy cluster-auth chart leftover.** The AIWB **app** chart (`helm/aiwb/`) no longer
 consumes cluster-auth and no longer applies its own access control to AIM serving routes. The
@@ -69,8 +70,7 @@ One live leftover remains — do not tell the operator it is unused: the ESO cha
 in the backend, or expect that single `ExternalSecret` to stay un-synced — a known chart
 leftover, not a failed install. Flag this so the operator is not blocked at INSTALL.md's "wait
 until all ExternalSecrets show `SecretSynced`" step. On Option B (manual secrets) the
-`cluster-auth-admin-token` secret is not needed. Follow the charts where they and INSTALL.md
-disagree.
+`cluster-auth-admin-token` secret is not needed.
 
 ## Step 1 — Establish what the user is installing
 

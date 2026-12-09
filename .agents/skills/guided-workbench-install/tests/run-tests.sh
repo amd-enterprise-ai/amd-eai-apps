@@ -544,6 +544,8 @@ ${PREFLIGHT_BASE}
   *\"get nodes\"*) echo 8 ;;" \
   bash "$preflight"
 check "non-default Gateways render comma-space joined" 1 "gwA (ns ns1), gwB (ns ns2)"
+# The AIRM umbrella ignores a bare gateway.*, so the WARN must name the airm-api-prefixed key.
+check "non-default Gateway WARN names the AIRM override key" 1 "airm-api.gateway.*"
 
 # A successful list that returns NO Gateways is a hard blocker, not the softer "present but not
 # the default" WARN. The join pipeline ends in `END{print ""}`, so it emits a lone newline for an
