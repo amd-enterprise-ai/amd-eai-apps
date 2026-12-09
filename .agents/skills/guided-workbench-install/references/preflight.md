@@ -25,6 +25,12 @@ tells you which findings block the install and which are conditional on the chos
 - **AIM Engine CRDs**, specifically `AIMClusterRuntimeConfig` (`aim.eai.amd.com/v1alpha1`).
   The AIWB app chart creates this resource, so the CRD must exist before `helm install aiwb`
   or the release fails. This is a blocker for every AIWB install regardless of mode.
+- **OpenTelemetry Operator CRDs**, specifically `OpenTelemetryCollector`
+  (`opentelemetry.io/v1beta1`). The AIWB app chart always creates one, even on a cluster that
+  serves no models, so without the CRDs `helm install aiwb` fails with `no matches for kind
+  "OpenTelemetryCollector"`. A blocker for every AIWB install regardless of mode. The probe
+  checks only the CRDs; the operator's webhook must also be Ready before the install, or Helm
+  fails calling it.
 - **Gateway.** A Gateway API implementation with a `Gateway` the charts can attach
   HTTPRoutes to. Defaults: a Gateway named `https` in namespace `envoy-gateway-system`.
   If the user's gateway differs, it's not a blocker but they must override
@@ -98,9 +104,9 @@ tells you which findings block the install and which are conditional on the chos
   request. After the first AIM route is deployed, verify (`scripts/verify-install.sh`) that the
   `workloads-extauth` policy is fail-closed and that an unauthenticated request is rejected; do
   not report serving-route security from preflight alone.
-- **OpenTelemetry Operator, KEDA, Prometheus Operator CRDs** — Tier 1 dependencies: the
-  vLLM metrics collector, KServe autoscaling, and the ServiceMonitor/PodMonitor CRDs the
-  observability stack needs. Skippable on a local dev cluster that isn't serving models.
+- **KEDA, Prometheus Operator CRDs** — Tier 1 dependencies: KServe autoscaling, and the
+  ServiceMonitor/PodMonitor CRDs the observability stack needs. Skippable on a local dev
+  cluster that isn't serving models.
 - **Kaiwo and KServe** — Tier 3 workload orchestration and model serving. Same rule as the
   rest of the GPU tier: required on a real GPU cluster, waivable on local dev.
 
@@ -137,7 +143,7 @@ install or a re-install.
 ## Deciding to proceed
 
 Proceed to Step 3 only when: cluster reachable, tooling present, a StorageClass is usable
-(with the right override planned), AIM Engine CRDs present, a Gateway available, and every
-mode-relevant dependency either present or explicitly waived as not-needed for this mode.
+(with the right override planned), AIM Engine and OpenTelemetry Operator CRDs present, a
+Gateway available, and every mode-relevant dependency either present or explicitly waived as not-needed for this mode.
 If anything hard is missing, list each gap with the specific thing to install (point at the
 matching INSTALL.md row) and wait — do not start installing.

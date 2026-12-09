@@ -85,8 +85,10 @@ later step:
      the user actually wants the workbench.
 2. **Cluster class** — real GPU cluster vs. local dev cluster (kind/minikube/Docker
    Desktop). On local dev clusters the GPU tier (AMD GPU Operator, Device Metrics
-   Exporter, Kaiwo, AIM Engine) can be skipped and the StorageClass is usually `standard`,
-   not `default`. See "Local Development Notes" in `helm/INSTALL.md`.
+   Exporter, Kaiwo) can be skipped and the StorageClass is usually `standard`, not
+   `default`. The AIM Engine and OpenTelemetry Operator CRDs cannot be skipped on any
+   cluster: `helm install aiwb` fails without them. See "Local Development Notes" in
+   `helm/INSTALL.md`.
 3. **Database mode** — one of:
    - **Chart-managed CNPG** — install the CNPG operator and `*-cnpg` infrastructure charts.
      The default.
@@ -177,7 +179,8 @@ Follow `helm/INSTALL.md` for the exact commands. The required order is:
 
 1. **Cluster dependencies** (Step 1 of INSTALL.md) — operators/CRDs must exist first.
    AIWB creates an `AIMClusterRuntimeConfig` (`aim.eai.amd.com/v1alpha1`), so **AIM Engine
-   CRDs must be installed before the AIWB app chart** or the install fails.
+   CRDs must be installed before the AIWB app chart** or the install fails. The same holds
+   for the OpenTelemetry Operator, whose webhook must also be Ready.
 2. **Bootstrap secrets** (Step 2) — sync through ESO (Option A) or create manually
    (Option B). With OpenBao enabled (the default), ESO/OpenBao remains required at runtime
    for AIWB API-key creation in either option; Option B only replaces bootstrap-secret

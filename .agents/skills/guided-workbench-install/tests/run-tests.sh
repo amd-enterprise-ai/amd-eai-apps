@@ -443,6 +443,7 @@ PREFLIGHT_BASE='
   *"auth can-i create namespaces") echo yes ;;
   *"get storageclass"*) echo default ;;
   *"get crd aimclusterruntimeconfigs.aim.eai.amd.com") exit 0 ;;
+  *"get crd opentelemetrycollectors.opentelemetry.io") exit 0 ;;
   *"get gateway"*) exit 0 ;;
   *"get clustersecretstores.external-secrets.io"*"Ready"*) echo True ;;
   *"get deploy -A"*"API_KEY_AUTH_ANNOTATION"*) echo "envoy-ai-gateway-system/ai-gateway-discovery=True|API_KEY_AUTH_ANNOTATION|WORKLOADS_AUTHZ_PORT" ;;
@@ -509,6 +510,24 @@ ${PREFLIGHT_BASE}
   *\"get nodes\"*) echo 8 ;;" \
   bash "$preflight"
 check "AIM CRD query failure is distinct from absent" 1 "cannot query AIM Engine CRD"
+
+# The AIWB chart always creates an OpenTelemetryCollector, so the OpenTelemetry Operator CRD is
+# a hard blocker like the AIM Engine CRD, and a failed query is a blocker that names access.
+run_with_stub "  *\"get crd opentelemetrycollectors.opentelemetry.io\"*) echo 'Error from server (NotFound): customresourcedefinition not found' >&2; exit 1 ;;
+${PREFLIGHT_BASE}
+  *\"get crd\"*) exit 0 ;;
+  *\"get nodes\"*unschedulable*) printf 'n1=/True/8\nn2=/True/8\nn3=/True/8\n' ;;
+  *\"get nodes\"*) echo 8 ;;" \
+  bash "$preflight"
+check "missing OpenTelemetry Operator CRD is a blocker" 1 "BLOCK OpenTelemetry Operator CRDs missing"
+
+run_with_stub "  *\"get crd opentelemetrycollectors.opentelemetry.io\"*) echo 'Error from server (Forbidden): customresourcedefinitions is forbidden' >&2; exit 1 ;;
+${PREFLIGHT_BASE}
+  *\"get crd\"*) exit 0 ;;
+  *\"get nodes\"*unschedulable*) printf 'n1=/True/8\nn2=/True/8\nn3=/True/8\n' ;;
+  *\"get nodes\"*) echo 8 ;;" \
+  bash "$preflight"
+check "OpenTelemetry CRD query failure is a blocker, distinct from absent" 1 "BLOCK cannot query OpenTelemetry Operator CRD"
 
 # Shared optional-CRD checks must distinguish a genuine NotFound from query failure. The
 # failure remains an INCOMPLETE WARN, but should not direct the operator to install a CRD that
