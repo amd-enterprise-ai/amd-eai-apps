@@ -13,7 +13,7 @@ from loguru import logger
 
 from api_common.exceptions import InconsistentStateException, ValidationException
 
-from ..config import CLUSTER_HOST, EAI_APPS_METADATA_PREFIX, SUBMITTER_ANNOTATION
+from ..config import AIM_ROUTING_ENABLED, CLUSTER_HOST, EAI_APPS_METADATA_PREFIX, SUBMITTER_ANNOTATION
 from ..dispatch.crds import K8sMetadata
 from ..workloads.constants import CANONICAL_NAME_LABEL, DISPLAY_NAME_ANNOTATION, MODEL_NAME_LABEL
 from ..workloads.enums import WorkloadType
@@ -21,6 +21,7 @@ from .config import AIM_CLUSTER_RUNTIME_CONFIG_NAME, AIM_GATEWAY_NAME, AIM_GATEW
 from .constants import (
     AIM_PROFILE_SET_RESOURCE,
     AIM_PROFILE_SOURCE_MODEL_LABEL,
+    CUSTOM_PROFILE_ANNOTATION,
     FINE_TUNED_LABEL,
     NAMESPACE_AIM_MODEL_LABEL,
     PROFILE_ORIGIN_LABEL,
@@ -456,6 +457,24 @@ def extract_endpoints(
     return endpoints
 
 
+def _routing_config() -> dict[str, Any]:
+    """Routing stanza for an AIMService, following the install-time ``aim.routing.enabled`` choice.
+
+    Off, the service gets no gateway reference at all, because aim-engine would otherwise create
+    an HTTPRoute for it from the explicit reference. That only keeps AIWB and aim-engine from
+    publishing it: ai-gateway-discovery, when installed, still publishes it through AI Gateway.
+    """
+    if not AIM_ROUTING_ENABLED:
+        return {"enabled": False}
+    return {
+        "enabled": True,
+        "gatewayRef": {
+            "name": AIM_GATEWAY_NAME,
+            "namespace": AIM_GATEWAY_NAMESPACE,
+        },
+    }
+
+
 def _build_aim_service_profile(
     deploy_request: "AIMDeployRequest",
     pinned_model_id: str | None = None,
@@ -620,13 +639,7 @@ def generate_namespace_aim_service_manifest(
     ``pinned_model_id``/``pinned_aim_id`` narrow selector resolution to the weights the requested
     adapters were built for; the caller resolves them, as this builds no state of its own.
     """
-    routing_config: dict[str, Any] = {
-        "enabled": True,
-        "gatewayRef": {
-            "name": AIM_GATEWAY_NAME,
-            "namespace": AIM_GATEWAY_NAMESPACE,
-        },
-    }
+    routing_config = _routing_config()
 
     spec_dict: dict[str, Any] = {
         "model": {"name": model_name},
@@ -700,8 +713,14 @@ def generate_aim_service_manifest(
     display_name: str | None = None,
     pinned_model_id: str | None = None,
     pinned_aim_id: str | None = None,
+    extra_profile_overrides: dict[str, Any] | None = None,
+    resources: dict[str, Any] | None = None,
 ) -> dict:
     """Generate AIMService CRD manifest for deploying an AIM using Pydantic models.
+
+    ``extra_profile_overrides`` (camelCase keys) are merged into spec.profileOverrides after the ones
+    the deploy request produces, and ``resources`` becomes spec.resources; both come from an uploaded
+    profile YAML.
 
     ``pinned_model_id``/``pinned_aim_id`` narrow selector resolution to the weights the requested
     adapters were built for; the caller resolves them, as this builds no state of its own.
@@ -716,13 +735,7 @@ def generate_aim_service_manifest(
         display_name: Optional user-visible display name stored as annotation
     """
     # Build spec using dict for complex fields that aren't fully modeled
-    routing_config: dict[str, Any] = {
-        "enabled": True,
-        "gatewayRef": {
-            "name": AIM_GATEWAY_NAME,
-            "namespace": AIM_GATEWAY_NAMESPACE,
-        },
-    }
+    routing_config = _routing_config()
 
     spec_dict: dict[str, Any] = {
         "model": {"name": aim.metadata.name},
@@ -733,6 +746,10 @@ def generate_aim_service_manifest(
     }
 
     _apply_deploy_profile_fields(spec_dict, deploy_request, pinned_model_id, pinned_aim_id)
+    if extra_profile_overrides:
+        spec_dict["profile_overrides"] = {**spec_dict.get("profile_overrides", {}), **extra_profile_overrides}
+    if resources:
+        spec_dict["resources"] = resources
     _apply_deploy_adapter_fields(spec_dict, deploy_request)
 
     # Add scaling policy if provided (validation handled by pydantic schema)
@@ -761,6 +778,7 @@ def generate_aim_service_manifest(
                 # TODO: drop once aim-engine removes v1alpha1 and the
                 # profile pipeline becomes the default dispatch.
                 RECONCILER_PIPELINE_ANNOTATION: RECONCILER_PIPELINE_PROFILE,
+                **({CUSTOM_PROFILE_ANNOTATION: "true"} if deploy_request.profile_yaml is not None else {}),
                 **({DISPLAY_NAME_ANNOTATION: display_name} if display_name else {}),
             },
             labels={

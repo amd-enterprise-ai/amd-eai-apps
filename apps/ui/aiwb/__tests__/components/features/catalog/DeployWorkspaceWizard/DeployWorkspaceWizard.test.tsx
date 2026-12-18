@@ -8,8 +8,10 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from '@testing-library/react';
 import '@testing-library/jest-dom';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { ComponentProps } from 'react';
 import { Mock, vi } from 'vitest';
 
@@ -322,6 +324,276 @@ describe('DeployWorkspaceWizard', () => {
           'deployModal.settings.resourceAllocation.cpuCoreCount',
         ),
       ).toBeInTheDocument();
+    });
+  });
+
+  it('starts the resource sliders at the allocation the wizard will request', async () => {
+    renderWizard();
+
+    await advanceToTargetStep();
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole('switch', {
+          name: 'deployModal.settings.resourceAllocation.label',
+        }),
+      );
+    });
+
+    const sliderValue = async (resource: string) =>
+      within(
+        await screen.findByTestId(`resource-allocation-${resource}-slider`),
+      ).getByRole('slider');
+    expect(await sliderValue('gpus')).toHaveValue('2');
+    expect(await sliderValue('memoryPerGpu')).toHaveValue('8');
+    expect(await sliderValue('cpuPerGpu')).toHaveValue('4');
+
+    const total = (resource: string) =>
+      screen.getByTestId(`resource-allocation-${resource}-total`);
+    expect(total('gpu')).toHaveAttribute('data-value', '2');
+    expect(total('ram')).toHaveAttribute('data-value', '16');
+    expect(total('cpu')).toHaveAttribute('data-value', '8');
+  });
+
+  it('requests no GPUs on a cluster without GPUs', async () => {
+    (getClusterResources as Mock).mockResolvedValue({
+      data: {
+        availableResources: {
+          ...mockClusterResources.availableResources,
+          gpuCount: 0,
+        },
+        totalNodeCount: mockClusterResources.totalNodeCount,
+      },
+    });
+    renderWizard();
+
+    await advanceToDeployStep();
+    fireEvent.click(
+      screen.getByRole('button', { name: 'actions.submit.title' }),
+    );
+
+    await waitFor(() => {
+      expect(deployWorkspace).toHaveBeenCalledWith(
+        'project1',
+        expect.objectContaining({ gpus: 0 }),
+      );
+    });
+  });
+
+  it('requests no GPUs from a customized allocation on a cluster without GPUs that loaded late', async () => {
+    // The form seeds its defaults before the cluster's GPU count is known, so
+    // the customized GPU count starts at the catalog's requirement.
+    const clusterRequest = deferred<{ data: ClusterResources }>();
+    (getClusterResources as Mock).mockReturnValue(clusterRequest.promise);
+    renderWizard();
+
+    await waitForSettingsStep();
+    await act(async () => {
+      clusterRequest.resolve({
+        data: {
+          availableResources: {
+            ...mockClusterResources.availableResources,
+            gpuCount: 0,
+          },
+          totalNodeCount: mockClusterResources.totalNodeCount,
+        },
+      });
+    });
+    await advanceToTargetStep();
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole('switch', {
+          name: 'deployModal.settings.resourceAllocation.label',
+        }),
+      );
+    });
+
+    const [gpuSlider] = await screen.findAllByRole('slider');
+    expect(gpuSlider).toBeDisabled();
+    expect(gpuSlider).toHaveValue('0');
+
+    clickWizardNext();
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'actions.submit.title' }),
+    );
+
+    await waitFor(() => {
+      expect(deployWorkspace).toHaveBeenCalledWith(
+        'project1',
+        expect.objectContaining({ gpus: 0 }),
+      );
+    });
+  });
+
+  it('waits for the cluster resources before deploying', async () => {
+    const clusterRequest = deferred<{ data: ClusterResources }>();
+    (getClusterResources as Mock).mockReturnValue(clusterRequest.promise);
+    renderWizard();
+
+    await advanceToTargetStep();
+    expect(screen.getByRole('button', { name: 'actions.next' })).toBeDisabled();
+
+    await act(async () => {
+      clusterRequest.resolve({
+        data: {
+          availableResources: {
+            ...mockClusterResources.availableResources,
+            gpuCount: 0,
+          },
+          totalNodeCount: mockClusterResources.totalNodeCount,
+        },
+      });
+    });
+    await waitFor(() => {
+      expect(
+        screen.getByRole('button', { name: 'actions.next' }),
+      ).not.toBeDisabled();
+    });
+    clickWizardNext();
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'actions.submit.title' }),
+    );
+
+    await waitFor(() => {
+      expect(deployWorkspace).toHaveBeenCalledWith(
+        'project1',
+        expect.objectContaining({ gpus: 0 }),
+      );
+    });
+  });
+
+  it('waits for stale cluster resources to refresh before deploying', async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    queryClient.setQueryData(['cluster', 'resources'], mockClusterResources, {
+      updatedAt: 0,
+    });
+    const clusterRequest = deferred<{ data: ClusterResources }>();
+    (getClusterResources as Mock).mockReturnValue(clusterRequest.promise);
+    render(
+      <DeployWorkspaceWizard
+        catalogItem={mockCatalogItem}
+        onClose={mockOnClose}
+      />,
+      {
+        wrapper: ({ children }) => (
+          <QueryClientProvider client={queryClient}>
+            {children}
+          </QueryClientProvider>
+        ),
+      },
+    );
+
+    await advanceToTargetStep();
+    expect(screen.getByRole('button', { name: 'actions.next' })).toBeDisabled();
+
+    await act(async () => {
+      clusterRequest.resolve({
+        data: {
+          availableResources: {
+            ...mockClusterResources.availableResources,
+            gpuCount: 0,
+          },
+          totalNodeCount: mockClusterResources.totalNodeCount,
+        },
+      });
+    });
+    await waitFor(() => {
+      expect(
+        screen.getByRole('button', { name: 'actions.next' }),
+      ).not.toBeDisabled();
+    });
+    clickWizardNext();
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'actions.submit.title' }),
+    );
+
+    await waitFor(() => {
+      expect(deployWorkspace).toHaveBeenCalledWith(
+        'project1',
+        expect.objectContaining({ gpus: 0 }),
+      );
+    });
+  });
+
+  it('requests no more memory or CPU than the sliders allow on a cluster short of both', async () => {
+    // Shared across the catalog's 2 GPUs, the cluster offers at most 4 GB and
+    // 3 CPU cores per GPU, below the catalog's 8 GB and 4 cores. Its 7 cores
+    // don't split evenly, and rounding up to 4 per GPU would request 8.
+    (getClusterResources as Mock).mockResolvedValue({
+      data: {
+        availableResources: {
+          ...mockClusterResources.availableResources,
+          memoryBytes: 8 * 1024 ** 3,
+          cpuMilliCores: 7000,
+        },
+        totalNodeCount: mockClusterResources.totalNodeCount,
+      },
+    });
+    renderWizard();
+
+    await advanceToTargetStep();
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole('switch', {
+          name: 'deployModal.settings.resourceAllocation.label',
+        }),
+      );
+    });
+
+    const slider = async (resource: string) =>
+      within(
+        await screen.findByTestId(`resource-allocation-${resource}-slider`),
+      ).getByRole('slider');
+    expect(await slider('memoryPerGpu')).toHaveValue('4');
+    expect(await slider('cpuPerGpu')).toHaveValue('3');
+    expect(screen.getByTestId('resource-allocation-ram-total')).toHaveAttribute(
+      'data-value',
+      '8',
+    );
+    expect(screen.getByTestId('resource-allocation-cpu-total')).toHaveAttribute(
+      'data-value',
+      '6',
+    );
+
+    clickWizardNext();
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'actions.submit.title' }),
+    );
+
+    await waitFor(() => {
+      expect(deployWorkspace).toHaveBeenCalledWith(
+        'project1',
+        expect.objectContaining({ gpus: 2, memoryPerGpu: 4, cpuPerGpu: 3 }),
+      );
+    });
+  });
+
+  it('deploys with the catalog resources when the cluster resources fail to load', async () => {
+    (getClusterResources as Mock).mockRejectedValue(new Error('unavailable'));
+    renderWizard();
+
+    await advanceToTargetStep();
+    await waitFor(() => {
+      expect(
+        screen.getByRole('button', { name: 'actions.next' }),
+      ).not.toBeDisabled();
+    });
+    expect(
+      screen.getByRole('switch', {
+        name: 'deployModal.settings.resourceAllocation.label',
+      }),
+    ).toBeDisabled();
+    clickWizardNext();
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'actions.submit.title' }),
+    );
+
+    await waitFor(() => {
+      expect(deployWorkspace).toHaveBeenCalledWith(
+        'project1',
+        expect.objectContaining({ gpus: 2 }),
+      );
     });
   });
 

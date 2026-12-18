@@ -63,7 +63,7 @@ router = APIRouter(tags=["Charts"])
 async def create_chart_endpoint(
     _: None = Depends(ensure_platform_administrator),
     chart: ChartCreate = Form(),
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_session, scope="function"),
     user: str = Depends(get_user_email),
 ) -> ChartResponse:
     try:
@@ -107,7 +107,7 @@ async def update_chart_endpoint(
     chart_id: UUID,
     _: None = Depends(ensure_platform_administrator),
     chart_update: ChartUpdate = Form(),
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_session, scope="function"),
     user: str = Depends(get_user_email),
 ) -> ChartResponse:
     try:
@@ -134,7 +134,7 @@ async def update_chart_endpoint(
     """),
 )
 async def get_charts(
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_session, scope="function"),
     chart_type: WorkloadType | None = Query(default=None, alias="type"),
 ) -> ListResponse[ChartListResponse]:
     charts = await list_charts(session, chart_type)
@@ -158,7 +158,7 @@ async def get_charts(
 )
 async def get_chart_endpoint(
     chart_id: UUID,
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_session, scope="function"),
 ) -> ChartResponse:
     chart = await get_chart(session, chart_id=chart_id)
     return chart
@@ -190,7 +190,7 @@ async def get_chart_endpoint(
 async def delete_chart_endpoint(
     chart_id: UUID,
     _: None = Depends(ensure_platform_administrator),
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_session, scope="function"),
 ) -> None:
     deleted = await delete_chart(session, chart_id)
     if not deleted:

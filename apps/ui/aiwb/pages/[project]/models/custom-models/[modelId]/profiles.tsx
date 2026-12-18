@@ -5,10 +5,6 @@
 import type { GetServerSidePropsContext } from 'next';
 import { getPageTranslations } from '@/lib/server/i18n';
 
-import {
-  DOCS_WORKBENCH_BASE,
-  type WithDocumentationLink,
-} from '@amdenterpriseai/utils/app';
 import type { PageBreadcrumbs } from '@amdenterpriseai/types';
 
 import { CustomProfilesPage } from '@/components/features/models/CustomProfiles';
@@ -18,9 +14,9 @@ interface Props {
   pageBreadcrumb?: PageBreadcrumbs;
 }
 
-const CustomModelProfilesRoute: React.FC<Props> & WithDocumentationLink = ({
-  modelId,
-}) => <CustomProfilesPage modelId={modelId} />;
+const CustomModelProfilesRoute: React.FC<Props> = ({ modelId }) => (
+  <CustomProfilesPage modelId={modelId} />
+);
 
 export async function getServerSideProps(context: GetServerSidePropsContext) {
   const locale = context.locale || 'en';
@@ -53,5 +49,3 @@ export async function getServerSideProps(context: GetServerSidePropsContext) {
 }
 
 export default CustomModelProfilesRoute;
-
-CustomModelProfilesRoute.documentationLink = `${DOCS_WORKBENCH_BASE}/models.html`;

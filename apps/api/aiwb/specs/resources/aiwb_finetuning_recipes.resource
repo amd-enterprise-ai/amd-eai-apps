@@ -14,7 +14,7 @@ Library             ModelCatalog
 
 
 *** Variables ***
-${FINETUNING_CHART_NAME}                    llm-finetune-silogen-engine
+${FINETUNING_CHART_NAME}                    aiworkload-llm-finetune-silogen-engine
 @{TEST_RECIPES_THE_CLUSTER_SHOULD_OFFER}
 
 

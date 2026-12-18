@@ -1,0 +1,200 @@
+[
+  {
+    "id": "agentic-rag",
+    "name": "Agentic RAG (MCP)",
+    "description": "Decoupled RAG blueprint with an MCP Knowledge Server and an agentic UI client.",
+    "chart": {
+      "repository": "oci://registry-1.docker.io/amdenterpriseai/aimsb-agentic-rag",
+      "version": "0.6.5"
+    },
+    "docs_url": "https://enterprise-ai.docs.amd.com/en/latest/solution-blueprints/agentic-rag/README.html",
+    "platforms": ["instinct", "radeon"]
+  },
+  {
+    "id": "agentic-testing",
+    "name": "Agentic Testing",
+    "description": "AI-powered UI testing with an LLM agent that interprets specs, automates browser tests, and generates CI-ready test code.",
+    "chart": {
+      "repository": "oci://registry-1.docker.io/amdenterpriseai/aimsb-agentic-testing",
+      "version": "0.5.1"
+    },
+    "docs_url": "https://enterprise-ai.docs.amd.com/en/latest/solution-blueprints/agentic-testing/README.html",
+    "platforms": ["instinct", "radeon"]
+  },
+  {
+    "id": "agentic-translation",
+    "name": "Agentic Translation",
+    "description": "Multi-agent translation workflow where LLM agents critique and refine outputs to improve translation quality.",
+    "chart": {
+      "repository": "oci://registry-1.docker.io/amdenterpriseai/aimsb-agentic-translation",
+      "version": "0.8.6"
+    },
+    "docs_url": "https://enterprise-ai.docs.amd.com/en/latest/solution-blueprints/agentic-translation/README.html",
+    "platforms": ["instinct", "radeon"]
+  },
+  {
+    "id": "autogen-studio",
+    "name": "AutoGen Studio Agentic Platform",
+    "description": "No-code visual platform to design, test, and deploy agentic AI workflows with language models and tools.",
+    "chart": {
+      "repository": "oci://registry-1.docker.io/amdenterpriseai/aimsb-autogenstudio",
+      "version": "0.5.6"
+    },
+    "docs_url": "https://enterprise-ai.docs.amd.com/en/latest/solution-blueprints/autogen-studio/README.html",
+    "platforms": ["instinct", "radeon"]
+  },
+  {
+    "id": "code-docs-builder",
+    "name": "Code Docs Builder",
+    "description": "Agentic documentation assistant that analyzes repositories and generates structured software architecture and component docs.",
+    "chart": {
+      "repository": "oci://registry-1.docker.io/amdenterpriseai/aimsb-codedocs",
+      "version": "0.2.4"
+    },
+    "docs_url": "https://enterprise-ai.docs.amd.com/en/latest/solution-blueprints/code-docs-builder/README.html",
+    "platforms": ["instinct"]
+  },
+  {
+    "id": "continuedev-assistant",
+    "name": "Continue.dev Coding Assistant",
+    "description": "Browser-based AI pair programmer with a local LLM for code completion, fixes, and interactive coding support.",
+    "chart": {
+      "repository": "oci://registry-1.docker.io/amdenterpriseai/aimsb-continuedev-assistant",
+      "version": "0.8.4"
+    },
+    "docs_url": "https://enterprise-ai.docs.amd.com/en/latest/solution-blueprints/continuedev-assistant/README.html",
+    "platforms": ["instinct"]
+  },
+  {
+    "id": "document-summarization",
+    "name": "Document Summarization",
+    "description": "Multimodal summarization service for text, PDF, DOCX, audio, and video content.",
+    "chart": {
+      "repository": "oci://registry-1.docker.io/amdenterpriseai/aimsb-docsum",
+      "version": "2.1.4"
+    },
+    "docs_url": "https://enterprise-ai.docs.amd.com/en/latest/solution-blueprints/document-summarization/README.html",
+    "platforms": ["instinct", "radeon"]
+  },
+  {
+    "id": "fintech-fraud-detection",
+    "name": "FinTech Fraud Detection",
+    "description": "Real-time financial transaction fraud detection using a GraphSAGE GNN and XGBoost ensemble with a configurable rules engine, served as ONNX artifacts on AMD GPUs with a live streaming frontend.",
+    "chart": {
+      "repository": "oci://registry-1.docker.io/amdenterpriseai/aimsb-fintech-fraud-detection",
+      "version": "0.1.1"
+    },
+    "docs_url": "https://enterprise-ai.docs.amd.com/en/latest/solution-blueprints/fintech-fraud-detection/README.html",
+    "platforms": ["instinct"]
+  },
+  {
+    "id": "fsi",
+    "name": "Financial Stock Intelligence",
+    "description": "Financial analysis assistant combining stock data, technical indicators, and LLM reasoning for market insights.",
+    "chart": {
+      "repository": "oci://registry-1.docker.io/amdenterpriseai/aimsb-fsi",
+      "version": "0.5.4"
+    },
+    "docs_url": "https://enterprise-ai.docs.amd.com/en/latest/solution-blueprints/fsi/README.html",
+    "platforms": ["instinct", "radeon"]
+  },
+  {
+    "id": "llm-chat",
+    "name": "LLM Chat Sandbox",
+    "description": "Sandbox chat interface to test prompts, evaluate outputs, and understand LLM behavior before production use.",
+    "chart": {
+      "repository": "oci://registry-1.docker.io/amdenterpriseai/aimsb-llm-chat",
+      "version": "0.9.0"
+    },
+    "docs_url": "https://enterprise-ai.docs.amd.com/en/latest/solution-blueprints/llm-chat/README.html",
+    "platforms": ["instinct", "radeon"]
+  },
+  {
+    "id": "llm-router",
+    "name": "LLM Router",
+    "description": "Prompt router that classifies requests and sends them to the best LLM endpoint using configurable routing rules.",
+    "chart": {
+      "repository": "oci://registry-1.docker.io/amdenterpriseai/aimsb-llm-router",
+      "version": "0.2.5"
+    },
+    "docs_url": "https://enterprise-ai.docs.amd.com/en/latest/solution-blueprints/llm-router/README.html",
+    "platforms": ["instinct", "radeon"]
+  },
+  {
+    "id": "medworkup",
+    "name": "MedWorkUp — Clinical Diagnostic Assistant",
+    "description": "Clinical NLP pipeline for SOAP note analysis and differential diagnosis generation using AMD MedGemma.",
+    "chart": {
+      "repository": "oci://registry-1.docker.io/amdenterpriseai/aimsb-medworkup",
+      "version": "0.1.1"
+    },
+    "docs_url": "https://enterprise-ai.docs.amd.com/en/latest/solution-blueprints/medworkup/README.html",
+    "platforms": ["instinct"]
+  },
+  {
+    "id": "mri-doc",
+    "name": "MRI Analysis Tool",
+    "description": "MRI analysis tool with a Gradio interface and LLM-generated reports.",
+    "chart": {
+      "repository": "oci://registry-1.docker.io/amdenterpriseai/aimsb-mri-doc",
+      "version": "0.2.4"
+    },
+    "docs_url": "https://enterprise-ai.docs.amd.com/en/latest/solution-blueprints/mri-doc/README.html",
+    "platforms": ["instinct", "radeon"]
+  },
+  {
+    "id": "pdf-to-podcast",
+    "name": "PDF to Podcast",
+    "description": "End-to-end pipeline that turns PDF documents into podcast-style audio using agentic orchestration, LLMs, and TTS.",
+    "chart": {
+      "repository": "oci://registry-1.docker.io/amdenterpriseai/aimsb-pdf-to-podcast",
+      "version": "0.2.4"
+    },
+    "docs_url": "https://enterprise-ai.docs.amd.com/en/latest/solution-blueprints/pdf-to-podcast/README.html",
+    "platforms": ["instinct", "radeon"]
+  },
+  {
+    "id": "preventative-healthcare",
+    "name": "Preventative Healthcare Application",
+    "description": "Multi-agent preventive healthcare outreach system that identifies screening candidates and drafts personalized emails.",
+    "chart": {
+      "repository": "oci://registry-1.docker.io/amdenterpriseai/aimsb-preventative-healthcare",
+      "version": "0.2.4"
+    },
+    "docs_url": "https://enterprise-ai.docs.amd.com/en/latest/solution-blueprints/preventative-healthcare/README.html",
+    "platforms": ["instinct", "radeon"]
+  },
+  {
+    "id": "report-generation-engine",
+    "name": "Report Generation Engine",
+    "description": "Multi-stage LLM engine that performs web research and produces structured, citation-backed technical reports.",
+    "chart": {
+      "repository": "oci://registry-1.docker.io/amdenterpriseai/aimsb-report-generation-engine",
+      "version": "0.2.4"
+    },
+    "docs_url": "https://enterprise-ai.docs.amd.com/en/latest/solution-blueprints/report-generation-engine/README.html",
+    "platforms": ["instinct", "radeon"]
+  },
+  {
+    "id": "talk-to-your-documents",
+    "name": "Talk to Your Documents",
+    "description": "RAG application for chatting with documents using ChromaDB retrieval and LLM-based answers.",
+    "chart": {
+      "repository": "oci://registry-1.docker.io/amdenterpriseai/aimsb-talk-to-your-documents",
+      "version": "0.6.3"
+    },
+    "docs_url": "https://enterprise-ai.docs.amd.com/en/latest/solution-blueprints/talk-to-your-documents/README.html",
+    "platforms": ["instinct", "radeon"]
+  },
+  {
+    "id": "video-search-and-summarization",
+    "name": "Video Search and Summarization",
+    "description": "Search and summarize archived video with grounded, timestamp-cited Q&A, hybrid retrieval, and object detection and tracking.",
+    "chart": {
+      "repository": "oci://registry-1.docker.io/amdenterpriseai/aimsb-video-search-and-summarization",
+      "version": "0.1.0"
+    },
+    "docs_url": "https://enterprise-ai.docs.amd.com/en/latest/solution-blueprints/video-search-and-summarization/README.html",
+    "platforms": ["instinct"]
+  }
+]

@@ -10,15 +10,11 @@ import {
   aiwbDocumentationMapping,
   RelevantDocs,
 } from '@amdenterpriseai/components';
-import {
-  DOCS_WORKBENCH_BASE,
-  type WithDocumentationLink,
-} from '@amdenterpriseai/utils/app';
 
 import AIMCatalog from '@/components/features/models/AIMCatalog';
 import { buildPageBreadcrumb } from '@/lib/app/breadcrumbs';
 
-const AIMCatalogPage: React.FC & WithDocumentationLink = () => (
+const AIMCatalogPage: React.FC = () => (
   <div className="min-h-full flex flex-col w-full">
     <div className="flex-1 flex flex-col min-h-0">
       <div className="mt-8">
@@ -51,7 +47,5 @@ export async function getServerSideProps(context: GetServerSidePropsContext) {
     },
   };
 }
-
-AIMCatalogPage.documentationLink = `${DOCS_WORKBENCH_BASE}/models.html`;
 
 export default AIMCatalogPage;

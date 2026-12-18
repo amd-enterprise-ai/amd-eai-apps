@@ -1,0 +1,27 @@
+{
+  "get --raw /api/v1/namespaces/airm/services/airm-ui/proxy/api/auth/providers": [
+    1,
+    "",
+    "Error from server (ServiceUnavailable): no endpoints available for service \"airm-ui\""
+  ],
+  "get --raw /api/v1/namespaces/airm/services/airm-ui/proxy/api/auth/session": [
+    1,
+    "",
+    "Error from server (ServiceUnavailable): no endpoints available for service \"airm-ui\""
+  ],
+  "get service airm-ui -n airm -o json": [
+    0,
+    "{\"spec\": {\"ports\": [{\"name\": \"web\", \"port\": 80, \"targetPort\": 8000}]}}",
+    ""
+  ],
+  "get --raw /api/v1/namespaces/airm/services/airm-ui:web/proxy/api/auth/providers": [
+    0,
+    "{\"keycloak\": {\"id\": \"keycloak\", \"signinUrl\": \"https://airm.example.com/api/auth/signin/keycloak\"}}",
+    ""
+  ],
+  "get --raw /api/v1/namespaces/airm/services/airm-ui:web/proxy/api/auth/session": [
+    0,
+    "{}",
+    ""
+  ]
+}

@@ -90,3 +90,17 @@ Delete api key
     ...    expected_status=${expected_status}
     Log    API Response: ${response.status_code}    DEBUG
     RETURN    ${response}
+
+Get api key metrics
+    [Documentation]    Get usage metrics for an API key over a start/end window (ISO 8601, UTC)
+    [Arguments]    ${key_id}    ${project}    ${start}    ${end}    ${expected_status}=any
+    Create api session    aiwb
+
+    ${endpoint}=    Api keys endpoint    ${project}    key_id=${key_id}
+    &{params}=    Create dictionary    start=${start}    end=${end}
+    ${response}=    Safe Get Request
+    ...    ${endpoint}/metrics
+    ...    params=${params}
+    ...    expected_status=${expected_status}
+    Log    API Response: ${response.status_code} - Body: ${response.text}    DEBUG
+    RETURN    ${response}

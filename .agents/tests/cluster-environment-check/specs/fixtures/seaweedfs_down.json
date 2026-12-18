@@ -1,0 +1,4 @@
+{
+  "get pods -n seaweedfs-instance -o json": [0, "{\"items\": []}", ""],
+  "get ns seaweedfs-instance": [0, "namespace/seaweedfs-instance", ""]
+}

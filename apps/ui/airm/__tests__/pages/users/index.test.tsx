@@ -11,9 +11,12 @@ import {
   waitFor,
 } from '@testing-library/react';
 import router from 'next/router';
+import { getServerSession } from 'next-auth';
+import { serverSideTranslations } from 'next-i18next/serverSideTranslations';
 import { deleteUser, resendInvitation } from '@/services/app';
+import { getInvitedUsers, getUsers } from '@/services/server';
 import { UsersResponse, InvitedUsersResponse } from '@/types/users';
-import UsersPage from '@/pages/users';
+import UsersPage, { getServerSideProps } from '@/pages/users';
 import wrapper from '@/__tests__/ProviderWrapper';
 import '@testing-library/jest-dom';
 import { type Mock } from 'vitest';
@@ -82,7 +85,31 @@ vi.mock('@/services/app', async (importOriginal) => {
   };
 });
 
+vi.mock('next-auth', () => ({
+  getServerSession: vi.fn(),
+}));
+
+vi.mock('next-i18next/serverSideTranslations', () => ({
+  serverSideTranslations: vi.fn(),
+}));
+
+vi.mock('@/services/server', () => ({
+  getUsers: vi.fn(),
+  getInvitedUsers: vi.fn(),
+}));
+
 describe('users', () => {
+  beforeEach(() => {
+    vi.mocked(getServerSession).mockResolvedValue({
+      accessToken: 'token-123',
+    } as any);
+    vi.mocked(serverSideTranslations).mockResolvedValue({ i18n: true } as any);
+    vi.mocked(getUsers).mockResolvedValue(mockUsersResponse as any);
+    vi.mocked(getInvitedUsers).mockResolvedValue(
+      mockInvitedUsersResponse as any,
+    );
+  });
+
   it('should not crash the page', async () => {
     const { container } = render(
       <UsersPage
@@ -515,6 +542,69 @@ describe('users', () => {
 
       // Should show invite button in active tab
       expect(screen.getByText('actions.addUser')).toBeInTheDocument();
+    });
+  });
+
+  describe('getServerSideProps', () => {
+    it('returns users and invited users props on success', async () => {
+      const result = await getServerSideProps({
+        req: {},
+        res: {},
+        locale: 'en',
+      } as any);
+
+      expect(getServerSession).toHaveBeenCalled();
+      expect(getUsers).toHaveBeenCalledWith('token-123');
+      expect(getInvitedUsers).toHaveBeenCalledWith('token-123');
+      expect(serverSideTranslations).toHaveBeenCalledWith('en', [
+        'common',
+        'sharedComponents',
+        'users',
+      ]);
+      expect(result).toEqual({
+        props: {
+          i18n: true,
+          invitedUsers: mockInvitedUsersResponse,
+          users: mockUsersResponse,
+        },
+      });
+    });
+
+    it('redirects to dashboard when server request fails', async () => {
+      vi.mocked(getUsers).mockRejectedValue(new Error('request failed'));
+
+      const result = await getServerSideProps({
+        req: {},
+        res: {},
+        locale: 'en',
+      } as any);
+
+      expect(result).toEqual({
+        redirect: {
+          destination: '/',
+          permanent: false,
+        },
+      });
+    });
+
+    it('falls back to en locale when context.locale is undefined', async () => {
+      const result = await getServerSideProps({
+        req: {},
+        res: {},
+      } as any);
+
+      expect(serverSideTranslations).toHaveBeenCalledWith('en', [
+        'common',
+        'sharedComponents',
+        'users',
+      ]);
+      expect(result).toEqual({
+        props: {
+          i18n: true,
+          invitedUsers: mockInvitedUsersResponse,
+          users: mockUsersResponse,
+        },
+      });
     });
   });
 });

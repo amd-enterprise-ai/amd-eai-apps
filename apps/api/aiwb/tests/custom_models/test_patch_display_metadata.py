@@ -19,6 +19,7 @@ from api_common.exceptions import ConflictException, ExternalServiceError, NotFo
 from app.aims.crds import AIMModelResource, AIMProfileResource
 from app.custom_models.constants import (
     CANONICAL_REPO_ID_ANNOTATION,
+    CAPABILITY_ANNOTATION,
     MODEL_DISPLAY_NAME_ANNOTATION,
     MODEL_PRECISION_ANNOTATION,
     SOURCE_DESCRIPTION_ANNOTATION,
@@ -29,6 +30,7 @@ from app.custom_models.manifest import write_manifest_to_s3
 from app.custom_models.schemas import CustomModelPatchRequest
 from app.custom_models.service import (
     _model_resource_to_manifest_document,
+    _to_custom_model_response,
     patch_onboarded_model,
 )
 from app.custom_models.utils import display_metadata_response_from_model, parse_source_tags
@@ -261,6 +263,50 @@ async def test_patch_tags_serialized_and_returned(
     patch_body = mock_kube_client.custom_objects.patch_namespaced_custom_object.call_args.kwargs["body"]
     assert json.loads(patch_body["metadata"]["annotations"][SOURCE_TAGS_ANNOTATION]) == ["llama", "chat"]
     assert result.tags == ["llama", "chat"]
+
+
+async def test_patch_tags_leave_the_recorded_capability_alone(
+    mock_kube_client: MagicMock,
+    mock_minio_client: MagicMock,
+) -> None:
+    """Tags are display metadata; the model keeps the runtime it was onboarded
+    with, so editing them must not change what it serves."""
+    existing = _make_custom_onboarded_model(tags=["automatic-speech-recognition"])
+    existing.metadata.annotations[CAPABILITY_ANNOTATION] = "transcription"
+    mock_kube_client.custom_objects.get_namespaced_custom_object = AsyncMock(
+        return_value=existing.model_dump(by_alias=True)
+    )
+    patched = _make_custom_onboarded_model(tags=["text-generation"])
+    patched.metadata.annotations[CAPABILITY_ANNOTATION] = "transcription"
+    mock_kube_client.custom_objects.patch_namespaced_custom_object = AsyncMock(
+        return_value=patched.model_dump(by_alias=True)
+    )
+
+    await patch_onboarded_model(
+        kube_client=mock_kube_client,
+        minio_client=mock_minio_client,
+        namespace="test-namespace",
+        name=existing.metadata.name,
+        request=CustomModelPatchRequest(tags=["text-generation"]),
+    )
+
+    patch_body = mock_kube_client.custom_objects.patch_namespaced_custom_object.call_args.kwargs["body"]
+    assert CAPABILITY_ANNOTATION not in patch_body["metadata"]["annotations"]
+    assert _to_custom_model_response(patched, profiles=[]).capability == "transcription"
+
+
+def test_custom_model_response_exposes_the_recorded_capability() -> None:
+    model = _make_custom_onboarded_model(tags=["text-generation"])
+    model.metadata.annotations[CAPABILITY_ANNOTATION] = "transcription"
+
+    assert _to_custom_model_response(model, profiles=[]).capability == "transcription"
+
+
+def test_custom_model_response_classifies_legacy_models_from_their_tags() -> None:
+    """A model onboarded before the capability was recorded keeps its tag-based classification."""
+    model = _make_custom_onboarded_model(tags=["speech-to-text"])
+
+    assert _to_custom_model_response(model, profiles=[]).capability == "transcription"
 
 
 def test_tags_round_trip_through_source_annotation() -> None:
@@ -839,11 +885,12 @@ async def test_patch_custom_profile_rewrites_overrides_and_merges_profile_spec(
     overrides = mock_kube_client.custom_objects.patch_namespaced_custom_object.call_args.kwargs["body"]["spec"][
         "profiles"
     ]["overrides"]
-    # Opaque runtime knobs flow into the overrides verbatim, alongside the
+    # Runtime knobs the overrides schema has flow into the overrides, alongside the
     # server-stamped reserved identity/image/weights keys.
-    assert overrides["engine"] == "vllm"
     assert overrides["engineArgs"] == {"max-model-len": 8192}
-    assert overrides["precision"] == "float16"
+    # The AIMModel overrides schema has neither field; they reach the live profile spec below.
+    assert "engine" not in overrides
+    assert "precision" not in overrides
     assert overrides["image"] == _EXISTING_IMAGE
     assert overrides["aimId"] == _REPO_ID
 
@@ -949,13 +996,21 @@ async def test_patch_persists_runtime_profile_fields_from_edit_wizard(
         "profiles"
     ]["overrides"]
     assert overrides["acceleratorModel"] == "MI300X"
-    assert overrides["precision"] == "fp16"
+    assert "precision" not in overrides
     assert overrides["engineArgs"] == {"max-model-len": 8192}
     assert overrides["engineEnv"] == {"VLLM_ROCM_USE_AITER": "1"}
 
+    # The live profile gets every wizard field its schema has; imageFamilyId is
+    # wizard-only, so sending it would fail admission after the AIMModel patch.
     profile_spec = patch_profile_mock.call_args.kwargs["custom_profile_spec"]
-    assert profile_spec["engineArgs"] == {"max-model-len": 8192}
-    assert profile_spec["engineEnv"] == {"VLLM_ROCM_USE_AITER": "1"}
+    assert profile_spec == {
+        "acceleratorType": "gpu",
+        "acceleratorModel": "MI300X",
+        "acceleratorCount": 1,
+        "precision": "fp16",
+        "engineArgs": {"max-model-len": 8192},
+        "engineEnv": {"VLLM_ROCM_USE_AITER": "1"},
+    }
 
 
 async def test_patch_custom_profile_null_field_preserved_for_reset(

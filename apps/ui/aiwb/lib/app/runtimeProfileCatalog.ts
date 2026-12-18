@@ -137,6 +137,32 @@ export function getFirstSelectableImageFamily(
   );
 }
 
+/**
+ * Naming pattern of the base-image repositories the server accepts for
+ * speech-to-text onboarding (`<name>-audio-base`); mirrors
+ * `AUDIO_CAPABLE_BASE_REPOSITORY_PATTERN` in
+ * apps/api/aiwb/app/custom_models/constants.py. Repositories an install adds
+ * through configuration are still accepted by the server, just not preselected.
+ */
+const AUDIO_CAPABLE_BASE_REPOSITORY_PATTERN =
+  /^[a-z0-9]+(?:[._-][a-z0-9]+)*-audio-base$/;
+
+/**
+ * First image family that ships the audio runtime speech-to-text models need.
+ * Only picks the wizard's default; the server's audio-capability check on
+ * onboard stays authoritative.
+ */
+export function getAudioCapableImageFamily(
+  families: AimImageFamily[],
+): AimImageFamily | undefined {
+  return families.find(
+    (family) =>
+      family.familyId !== AUTOMATIC_IMAGE_FAMILY_ID &&
+      family.repository &&
+      AUDIO_CAPABLE_BASE_REPOSITORY_PATTERN.test(family.familyId.toLowerCase()),
+  );
+}
+
 function parseVersionTagParts(tag: string): number[] {
   const normalized = tag.trim().replace(/^[vV]/, '');
   if (normalized === 'latest') {

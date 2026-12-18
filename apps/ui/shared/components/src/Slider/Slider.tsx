@@ -93,6 +93,11 @@ export const Slider: React.FC<SliderProps> = ({
       ? valueOrDefault.length
       : 1;
   const hasMarks = (marks?.length ?? 0) > 0;
+  // react-aria places the thumb at (value - min) / (max - min), which is NaN for
+  // a range with a single value, so dragging it would emit NaN. Omitted bounds
+  // take react-aria's defaults of 0 and 100.
+  const hasSingleValue = (rest.minValue ?? 0) >= (rest.maxValue ?? 100);
+  const isDisabled = rest.isDisabled || hasSingleValue;
 
   return (
     <div className={cn('flex w-full flex-col gap-1.5', className)}>
@@ -100,6 +105,7 @@ export const Slider: React.FC<SliderProps> = ({
         className={cn(hasMarks && 'mb-5')}
         onChange={onChange}
         {...rest}
+        isDisabled={isDisabled}
       >
         {label != null ? (
           <div className="flex items-center justify-between">
@@ -129,7 +135,7 @@ export const Slider: React.FC<SliderProps> = ({
                     key={`${mark.value}-${index}`}
                     mark={mark}
                     state={state}
-                    onChange={onChange}
+                    onChange={isDisabled ? undefined : onChange}
                   />
                 ))}
               </>

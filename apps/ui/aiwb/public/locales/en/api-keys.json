@@ -92,6 +92,7 @@
     "breadcrumb": "API Key Details",
     "back": "Back to API Keys",
     "usageMetrics": "Usage metrics",
+    "nonChatUsageNotMetered": "These metrics may not include speech-to-text or video generation requests.",
     "filters": {
       "inferenceService": "Inference service",
       "allServices": "All services"
@@ -166,7 +167,8 @@
         "modelDeployment": {
           "label": "Model deployments",
           "placeholder": "Select model deployments",
-          "description": "Select which model deployments this API key can access"
+          "description": "Select which model deployments this API key can access",
+          "loadError": "Model deployments could not be loaded. Close the form and try again."
         }
       },
       "section": {
@@ -179,6 +181,7 @@
     },
     "edit": {
       "title": "Edit API key",
+      "detailsLoadError": "The API key's current access could not be loaded. Close the form and try again.",
       "action": {
         "save": "Save API key",
         "cancel": "Cancel"

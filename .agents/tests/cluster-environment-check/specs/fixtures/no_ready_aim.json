@@ -1,0 +1,7 @@
+{
+  "get aimclustermodels.aim.eai.amd.com -A -o json": [
+    0,
+    "{\"items\": [{\"metadata\": {\"name\": \"model-example\"}, \"status\": {\"status\": \"NotAvailable\", \"conditions\": [{\"type\": \"ManagedProfilesReady\", \"status\": \"True\"}]}}]}",
+    ""
+  ]
+}

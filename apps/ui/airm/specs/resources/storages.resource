@@ -87,6 +87,7 @@ The user creates a new S3 storage with bucket URL and secret
 The user assigns the storage to the project
     [Documentation]    Opens the assignment dialog for the storage and selects the project.
 
+    Filter storages by name    ${TEST_STORAGE_NAME}
     Open storage actions menu    ${TEST_STORAGE_NAME}
     Click edit assignment action
     Assignment dialog should be visible
@@ -96,6 +97,7 @@ The user assigns the storage to the project
 The user deletes the storage and confirms
     [Documentation]    Deletes the test storage through the actions menu and confirms.
 
+    Filter storages by name    ${TEST_STORAGE_NAME}
     Open storage actions menu    ${TEST_STORAGE_NAME}
     Click delete action
     Delete confirmation dialog should be visible
@@ -118,6 +120,7 @@ Storages should be listed with type and status columns
 The new storage should appear in the storages list
     [Documentation]    Verifies that the newly created storage appears in the table.
 
+    Filter storages by name    ${TEST_STORAGE_NAME}
     Storage row should exist    ${TEST_STORAGE_NAME}
     Log    Storage ${TEST_STORAGE_NAME} is visible in the list    INFO
 

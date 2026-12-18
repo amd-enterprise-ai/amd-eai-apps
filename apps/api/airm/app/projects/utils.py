@@ -69,11 +69,6 @@ def ensure_project_safe_to_delete(project):
 
 
 def resolve_project_status(namespace: Namespace, quota: Quota, project: Project) -> tuple[ProjectStatus, str]:
-    if project.status == ProjectStatus.DELETING:
-        return ProjectStatus.DELETING, "Project is being deleted."
-
-    component_states = [("namespace", namespace.status), ("quota", quota.status)]
-
     # Build reason text from components
     reasons = []
     if namespace.status_reason:
@@ -81,6 +76,12 @@ def resolve_project_status(namespace: Namespace, quota: Quota, project: Project)
     if quota.status_reason:
         reasons.append(f"quota: {quota.status_reason}")
     reason_text = "; ".join(reasons)
+
+    if project.status == ProjectStatus.DELETING:
+        # A deletion that cannot finish (e.g. the cluster cannot remove the quota) must say why.
+        return ProjectStatus.DELETING, f"Project is being deleted. {reason_text}".strip()
+
+    component_states = [("namespace", namespace.status), ("quota", quota.status)]
 
     # Priority 1: Any component failed -> Project failed
     if namespace.status == NamespaceStatus.FAILED or quota.status == QuotaStatus.FAILED:

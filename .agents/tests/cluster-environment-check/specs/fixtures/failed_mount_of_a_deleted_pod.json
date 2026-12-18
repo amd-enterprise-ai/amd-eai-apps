@@ -1,0 +1,7 @@
+{
+  "get events -A --field-selector reason=FailedMount -o json": [
+    0,
+    "{\"items\": [{\"involvedObject\": {\"namespace\": \"project-example\", \"name\": \"model-adapter-reap-gone\"}}]}",
+    ""
+  ]
+}

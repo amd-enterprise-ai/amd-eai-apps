@@ -16,16 +16,20 @@ Resource            resources/airm_secrets.resource
 Resource            aiwb_secrets.resource
 Resource            aiwb_storages.resource
 Resource            aiwb_common.resource
+Library             libraries/HuggingFaceAccess.py
 Resource            aiwb_aims.resource
 Resource            api/cluster.resource
 Library             Collections
 Library             String
 Library             AIMModelHelper
+Library             CustomModelSelection
 Library             Process
 Library             TestPrefix
 
 
 *** Variables ***
+${CUSTOM_MODEL_STATUS_TIMEOUT}    10 min
+${CUSTOM_MODEL_STATUS_INTERVAL}    10 sec
 # A small ungated public repo used as the default source across the suite.
 # Keep this model inference-compatible on cluster accelerators so deploy tests
 # exercise runtime behavior instead of failing on backend incompatibility.
@@ -84,6 +88,33 @@ Use discovered cluster onboarding image for custom model tests
     ${resolved_image}=    Build Catalog Image Ref    ${repository}    ${tag}
     Set Suite Variable    ${CUSTOM_MODELS_ONBOARD_IMAGE}    ${resolved_image}
     Log    Using discovered custom model onboard image: ${CUSTOM_MODELS_ONBOARD_IMAGE}    INFO
+
+Custom model onboard image is resolved for this cluster
+    [Documentation]    Resolves the cluster's onboard image once per suite. Onboarding pins the
+    ...    project's base-model family to the image it is given, and suites share one
+    ...    namespace in CI, so a fallback tag the cluster does not publish would make every
+    ...    later onboard on the published tag — including the import wizard's — a 409.
+    ...    A cluster that publishes no catalog keeps the default image for scenarios that do not
+    ...    need one; scenarios tagged needs-aim-images still fail here, as that is the regression
+    ...    they report.
+    ${resolved}=    Get Variable Value    ${CUSTOM_MODELS_ONBOARD_IMAGE_RESOLVED}    ${FALSE}
+    ${missing}=    Get Variable Value    ${CUSTOM_MODELS_ONBOARD_CATALOG_MISSING}    ${EMPTY}
+    ${step}=    Onboard Image Resolution Step    ${resolved}    ${missing}    ${TEST TAGS}
+    IF    $step == 'discover'
+        TRY
+            Use discovered cluster onboarding image for custom model tests
+            VAR    ${CUSTOM_MODELS_ONBOARD_IMAGE_RESOLVED}    ${TRUE}    scope=SUITE
+            RETURN
+        EXCEPT    No discovered base-image*    No base image families found*    type=GLOB    AS    ${error}
+            VAR    ${missing}    ${error}
+            VAR    ${CUSTOM_MODELS_ONBOARD_CATALOG_MISSING}    ${error}    scope=SUITE
+            ${step}=    Onboard Image Resolution Step    ${FALSE}    ${missing}    ${TEST TAGS}
+        END
+    END
+    IF    $step == 'fail'    Fail    ${missing}
+    IF    $step == 'keep_default'
+        Log    No AIM image catalog is published; keeping ${CUSTOM_MODELS_ONBOARD_IMAGE}    WARN
+    END
 
 Minio credentials and project S3 storage are ready for custom model tests
     [Documentation]    Assigns minio-credentials-fetcher, waits for the synced
@@ -145,8 +176,14 @@ Project S3 storage name should be set
     ...    msg=TEST_S3_STORAGE_K8S_NAME not set; register project S3 storage first
 
 A custom model preview is requested for "${source}"
+    [Documentation]    Previews ``source``. The shared public test repo is previewed with the
+    ...    project's Hugging Face token secret when HF_TOKEN is provided: the API otherwise calls
+    ...    the Hub anonymously and a shared runner IP gets rate limited (HTTP 429, surfaced as 502).
+    ...    Other sources, such as the gated repo that must be refused, stay anonymous.
+    A HuggingFace token is available for AIM deployment
     ${namespace}=    Get Project Namespace
-    ${response}=    Preview Custom Model Source    ${namespace}    ${source}
+    ${hf_secret}=    Token Secret For Public Source    ${source}    ${CUSTOM_MODELS_PUBLIC_REPO}    ${TEST_HF_TOKEN_SECRET}
+    ${response}=    Preview Custom Model Source    ${namespace}    ${source}    hf_token_secret_name=${hf_secret}
     Set Test Variable    ${TEST_RESPONSE}    ${response}
     IF    ${response.status_code} == 200
         VAR    ${TEST_PREVIEW_JSON}    ${response.json()}    scope=TEST
@@ -236,13 +273,28 @@ An object-storage model derived from "${base_model}" is prepared for custom mode
     ${source}=    Prepare Base-Model-Derived S3 Source For Custom Model Preview    ${namespace}    ${base_model}
     VAR    ${TEST_S3_PREVIEW_SOURCE}    ${source}    scope=TEST
 
+Onboard previewed custom model and record its name
+    [Documentation]    Onboards from a preview body and, on success, remembers the display name
+    ...    so later lookups can tell this test's model from another suite's in the shared namespace.
+    ...    Sets: CUSTOM_MODEL_ONBOARDED_DISPLAY_NAME
+    ...    The shared public test repo is onboarded with the project's token secret unless the
+    ...    caller names one, so the onboard's Hub re-verification is not anonymous either.
+    [Arguments]    ${project}    ${preview_json}    ${image}    &{options}
+    &{options}=    Onboard Options With Token Secret
+    ...    ${options}    ${preview_json}[repoId]    ${CUSTOM_MODELS_PUBLIC_REPO}    ${TEST_HF_TOKEN_SECRET}
+    ${response}=    Onboard Custom Model From Preview    ${project}    ${preview_json}    ${image}    &{options}
+    IF    ${response.status_code} < 300
+        VAR    ${CUSTOM_MODEL_ONBOARDED_DISPLAY_NAME}    ${preview_json}[displayName]    scope=TEST
+    END
+    RETURN    ${response}
+
 The previewed custom model is onboarded with image "${image}"
     ${namespace}=    Get Project Namespace
     ${preview_json}=    Get Variable Value    ${TEST_PREVIEW_JSON}    ${None}
     IF    $preview_json is None
         VAR    ${preview_json}    ${TEST_RESPONSE.json()}
     END
-    ${response}=    Onboard Custom Model From Preview    ${namespace}    ${preview_json}    ${image}
+    ${response}=    Onboard previewed custom model and record its name    ${namespace}    ${preview_json}    ${image}
     Set Test Variable    ${TEST_RESPONSE}    ${response}
 
 The previewed custom model is onboarded with image "${image}" and secret "${secret_name}"
@@ -251,7 +303,7 @@ The previewed custom model is onboarded with image "${image}" and secret "${secr
     IF    $preview_json is None
         VAR    ${preview_json}    ${TEST_RESPONSE.json()}
     END
-    ${response}=    Onboard Custom Model From Preview
+    ${response}=    Onboard previewed custom model and record its name
     ...    ${namespace}
     ...    ${preview_json}
     ...    ${image}
@@ -265,7 +317,7 @@ The previewed custom model is onboarded from S3 with image "${image}"
     IF    $preview_json is None
         VAR    ${preview_json}    ${TEST_RESPONSE.json()}
     END
-    ${response}=    Onboard Custom Model From Preview
+    ${response}=    Onboard previewed custom model and record its name
     ...    ${namespace}
     ...    ${preview_json}
     ...    ${image}
@@ -285,7 +337,7 @@ An S3 custom model onboard request is sent for source "${source}" with image "${
     ...    sha=s3
     ...    displayName=Onboard S3 Negative
     ...    description=${EMPTY}
-    ${response}=    Onboard Custom Model From Preview
+    ${response}=    Onboard previewed custom model and record its name
     ...    ${namespace}
     ...    ${preview_like}
     ...    ${image}
@@ -308,7 +360,7 @@ The previewed custom model is onboarded with image "${image}" and runtime profil
     IF    $preview_json is None
         VAR    ${preview_json}    ${TEST_RESPONSE.json()}
     END
-    ${response}=    Onboard Custom Model From Preview
+    ${response}=    Onboard previewed custom model and record its name
     ...    ${namespace}
     ...    ${preview_json}
     ...    ${image}
@@ -326,7 +378,7 @@ The previewed custom model is onboarded with image "${image}" overriding display
     END
     &{overridden_preview}=    Copy Dictionary    ${preview_json}
     Set To Dictionary    ${overridden_preview}    displayName=${display_name}
-    ${response}=    Onboard Custom Model From Preview    ${namespace}    ${overridden_preview}    ${image}
+    ${response}=    Onboard previewed custom model and record its name    ${namespace}    ${overridden_preview}    ${image}
     Set Test Variable    ${TEST_RESPONSE}    ${response}
 
 The previewed custom model is onboarded with image "${image}" and a conflicting profile image "${profile_image}"
@@ -339,7 +391,7 @@ The previewed custom model is onboarded with image "${image}" and a conflicting 
         VAR    ${preview_json}    ${TEST_RESPONSE.json()}
     END
     &{conflicting_profile}=    Create Dictionary    image=${profile_image}
-    ${response}=    Onboard Custom Model From Preview
+    ${response}=    Onboard previewed custom model and record its name
     ...    ${namespace}
     ...    ${preview_json}
     ...    ${image}
@@ -687,16 +739,17 @@ Custom AIMModel for source "${expected_repo_id}" should exist in the namespace
     ${response}=    List Custom Models    ${namespace}    expected_status=200
     ${models}=    Get From Dictionary    ${response.json()}    data
     Should Not Be Empty    ${models}    msg=No custom AIMModel CRs found in namespace ${namespace}
-    FOR    ${model}    IN    @{models}
-        ${annotations}=    Get From Dictionary    ${model}[metadata]    annotations    default=&{EMPTY}
-        ${canonical}=    Get From Dictionary    ${annotations}    aiwb.apps.eai.amd.com/canonical-repo-id    default=${EMPTY}
-        IF    "${canonical}" == "${expected_repo_id}"
-            Set Test Variable    ${CUSTOM_MODEL_AIM_CR}    ${model}
-            Stamp Custom Model With This Run    ${namespace}    ${model}[metadata][name]
-            RETURN
-        END
+    # Suites share one namespace in CI, so another suite's model of the same source can
+    # still exist; the display name this test onboarded with tells its own model apart.
+    # An onboard that records no name (a preview-less path) falls back to the most recently
+    # created match.
+    ${onboarded_name}=    Get Variable Value    ${CUSTOM_MODEL_ONBOARDED_DISPLAY_NAME}    ${EMPTY}
+    ${newest}=    Select Custom Model For Source    ${models}    ${expected_repo_id}    ${onboarded_name}
+    IF    $newest is None
+        Fail    No custom AIMModel CR with canonical-repo-id '${expected_repo_id}' found in namespace ${namespace}
     END
-    Fail    No custom AIMModel CR with canonical-repo-id '${expected_repo_id}' found in namespace ${namespace}
+    VAR    ${CUSTOM_MODEL_AIM_CR}    ${newest}    scope=TEST
+    Stamp Custom Model With This Run    ${namespace}    ${newest}[metadata][name]
 
 No custom AIMModel for source "${expected_repo_id}" should exist in the namespace
     [Documentation]    Verifies a rejected onboard request did not persist a custom model.
@@ -1033,16 +1086,35 @@ A custom model is onboarded in the project
     Onboard the public custom model with accelerator "${accelerator}"
 
 Onboard the public custom model with accelerator "${accelerator}"
-    When a custom model preview is requested for "${CUSTOM_MODELS_PUBLIC_REPO}"
+    Custom model onboard image is resolved for this cluster
+    Onboard custom model "${CUSTOM_MODELS_PUBLIC_REPO}" on image "${CUSTOM_MODELS_ONBOARD_IMAGE}" with accelerator "${accelerator}"
+
+Onboard custom model "${source}" on image "${image}" with accelerator "${accelerator}"
+    [Documentation]    Previews and onboards ``source`` on ``image``, narrowed to ``accelerator``
+    ...    when one is given, and records the created model for cleanup. When HF_TOKEN is
+    ...    provided, both the preview and the onboard carry the project's Hugging Face token
+    ...    secret: the API otherwise calls the Hub anonymously, and a shared runner IP gets
+    ...    rate limited (HTTP 429, surfaced as 502).
+    ...    Sets: TEST_CUSTOM_MODEL_NAME
+    A HuggingFace token is available for AIM deployment
+    ${hf_secret}=    Optional Hugging Face Token Secret Name    ${TEST_HF_TOKEN_SECRET}
+    ${namespace}=    Get Project Namespace
+    ${preview}=    Preview Custom Model Source    ${namespace}    ${source}    hf_token_secret_name=${hf_secret}
+    Set Test Variable    ${TEST_RESPONSE}    ${preview}
     Then custom model preview response status should be "200"
+    VAR    ${TEST_PREVIEW_JSON}    ${preview.json()}    scope=TEST
     IF    "${accelerator}" != ""
-        When the previewed custom model is onboarded with image "${CUSTOM_MODELS_ONBOARD_IMAGE}" and runtime profile overrides
-        ...    acceleratorModel=${accelerator}
+        &{profile}=    Create Dictionary    acceleratorModel=${accelerator}
+        ${response}=    Onboard previewed custom model and record its name
+        ...    ${namespace}    ${TEST_PREVIEW_JSON}    ${image}
+        ...    hf_token_secret_name=${hf_secret}    custom_profile=${profile}
     ELSE
-        When the previewed custom model is onboarded with image "${CUSTOM_MODELS_ONBOARD_IMAGE}"
+        ${response}=    Onboard previewed custom model and record its name
+        ...    ${namespace}    ${TEST_PREVIEW_JSON}    ${image}    hf_token_secret_name=${hf_secret}
     END
+    Set Test Variable    ${TEST_RESPONSE}    ${response}
     Then custom model onboard response status should be "204"
-    And custom AIMModel for source "${CUSTOM_MODELS_PUBLIC_REPO}" should exist in the namespace
+    And custom AIMModel for source "${source}" should exist in the namespace
     ${metadata}=    Get From Dictionary    ${CUSTOM_MODEL_AIM_CR}    metadata
     ${model_name}=    Get From Dictionary    ${metadata}    name
     Set Test Variable    ${TEST_CUSTOM_MODEL_NAME}    ${model_name}
@@ -1054,6 +1126,7 @@ The cluster's GPU accelerator model
     ...    no GPU. A model onboarded without one derives profiles for every accelerator aim-engine
     ...    knows, most of which can never run here, so the Default can resolve to an unrunnable
     ...    profile; the import wizard avoids this by always sending the cluster's accelerator.
+    Custom model onboard image is resolved for this cluster
     ${response}=    List cluster accelerators    expected_status=200
     ${accelerator}=    Cluster Gpu Accelerator Model    ${response.json()}[data]    ${CUSTOM_MODELS_ONBOARD_IMAGE}
     RETURN    ${accelerator}
@@ -1155,6 +1228,27 @@ The onboarded model's Default profile is ready
     VAR    ${TEST_PROFILE_ACCELERATOR_COUNT}    ${spec}[acceleratorCount]    scope=TEST
     VAR    ${TEST_PROFILE_PRECISION}    ${spec}[precision]    scope=TEST
     VAR    ${TEST_PROFILE_METRIC}    ${spec}[metric]    scope=TEST
+
+The onboarded model's Default profile should be ready on image "${expected_image}"
+    [Documentation]    The model can serve on the selected tag: its base has produced profiles
+    ...    for that tag and the model's Default has reconciled from them to a ready profile
+    ...    that runs the selected image. A base that moved to a new tag has to rediscover its
+    ...    profiles first, so this allows longer than the plain readiness wait.
+    ${namespace}=    Get Project Namespace
+    Wait Until Keyword Succeeds    5 min    10 sec
+    ...    Custom model profiles with an effective Default are available
+    ${response}=    Get Custom Model Profile    ${namespace}    ${TEST_CUSTOM_MODEL_NAME}    default    expected_status=200
+    VAR    ${actual_image}    ${response.json()}[profile][spec][image]
+    Should Be Equal    ${actual_image}    ${expected_image}
+    ...    msg=Default profile of '${TEST_CUSTOM_MODEL_NAME}' runs '${actual_image}', expected '${expected_image}'
+
+The project has quota for the custom model's Default profile
+    [Documentation]    Sizes the project's GPU quota to the accelerator count the onboarded
+    ...    model's Default profile is emitted at, so the deploy fits whatever the cluster offers
+    ...    instead of a fixed count the cluster may not have.
+    ...    Requires: TEST_CUSTOM_MODEL_NAME
+    The onboarded model's Default profile is ready
+    Set project quota for model GPU count    ${TEST_PROFILE_ACCELERATOR_COUNT}
 
 The user adds a profile named "${display_name}" to the onboarded custom model
     [Documentation]    Creates a named profile narrowed to the Default's hardware point (so it
@@ -1572,7 +1666,8 @@ Onboarded model overrides should drop the removed runtime keys
 Get onboarded model overrides
     [Documentation]    Resolve the onboarded AIMModel CR fresh from the cluster and
     ...    return its ``spec.profiles.overrides`` block (camelCase keys).
-    Custom AIMModel for source "${CUSTOM_MODELS_PUBLIC_REPO}" should exist in the namespace
+    [Arguments]    ${source}=${CUSTOM_MODELS_PUBLIC_REPO}
+    Custom AIMModel for source "${source}" should exist in the namespace
     ${spec}=    Get From Dictionary    ${CUSTOM_MODEL_AIM_CR}    spec
     ${profiles}=    Get From Dictionary    ${spec}    profiles    default=&{EMPTY}
     ${overrides}=    Get From Dictionary    ${profiles}    overrides    default=&{EMPTY}
@@ -1582,7 +1677,8 @@ Get onboarded model annotations
     [Documentation]    Resolve the onboarded AIMModel CR fresh from the cluster and return its
     ...    ``metadata.annotations``. Precision is pruned from spec.profiles.overrides by the
     ...    AIMModel CRD, so the chosen precision is read back from an annotation here.
-    Custom AIMModel for source "${CUSTOM_MODELS_PUBLIC_REPO}" should exist in the namespace
+    [Arguments]    ${source}=${CUSTOM_MODELS_PUBLIC_REPO}
+    Custom AIMModel for source "${source}" should exist in the namespace
     ${metadata}=    Get From Dictionary    ${CUSTOM_MODEL_AIM_CR}    metadata
     ${annotations}=    Get From Dictionary    ${metadata}    annotations    default=&{EMPTY}
     RETURN    ${annotations}
@@ -1617,7 +1713,7 @@ A custom model is onboarded with a non-default runtime profile
     IF    $preview_json is None
         VAR    ${preview_json}    ${TEST_RESPONSE.json()}
     END
-    ${response}=    Onboard Custom Model From Preview
+    ${response}=    Onboard previewed custom model and record its name
     ...    ${namespace}
     ...    ${preview_json}
     ...    ${CUSTOM_MODELS_ONBOARD_IMAGE}
@@ -2048,15 +2144,20 @@ Custom model onboarding status should be "${target_status}"
     Should Not Be Empty    ${TEST_CUSTOM_MODEL_NAME}
     ...    msg=No custom model name set — call "A custom model is onboarded in the project" first
     ${namespace}=    Get Project Namespace
-    Wait Until Keyword Succeeds    10 min    10 sec
+    VAR    ${wait_key}    ${namespace}/${TEST_CUSTOM_MODEL_NAME}/${target_status}
+    Wait Once Per Suite    ${wait_key}    Custom model ${TEST_CUSTOM_MODEL_NAME} reaching ${target_status}
+    ...    Wait Until Keyword Succeeds    ${CUSTOM_MODEL_STATUS_TIMEOUT}    ${CUSTOM_MODEL_STATUS_INTERVAL}
     ...    Custom model status should be    ${namespace}    ${TEST_CUSTOM_MODEL_NAME}    ${target_status}
 
 Custom model status should be
-    [Documentation]    Single-poll helper for onboarding status checks.
+    [Documentation]    Single-poll helper for onboarding status checks. Ends the wait at once
+    ...    when the model reaches a state that never recovers (Failed, or the controller's
+    ...    NoSupportedProfiles condition) instead of polling it for the whole timeout.
     [Arguments]    ${namespace}    ${model_name}    ${target_status}
     ${response}=    Get Custom Model    ${namespace}    ${model_name}    expected_status=200
     ${phase}=    Get From Dictionary    ${response.json()}    phase
     ${state}=    Get From Dictionary    ${phase}    state
+    Fail Without Retry If Custom Model Onboarding Is Terminal    ${state}    ${target_status}    ${model_name}    ${namespace}
     Should Be Equal    ${state}    ${target_status}
     ...    msg=Custom model onboarding state is ${state} (waiting for ${target_status})
 
@@ -2064,6 +2165,8 @@ Custom model is deployed as an AIM service
     [Documentation]    Deploys the onboarded custom model through the shared inference endpoint.
     ...    Sends only non-profile deploy fields (e.g. replicas). Runtime settings were
     ...    written to the namespace AIMProfile via model settings at onboard/edit time.
+    ...    A deployment it creates is recorded as created by this suite; one it reuses is not,
+    ...    so a suite that removes its recorded deployments never deletes one it did not create.
     ...    Requires: TEST_CUSTOM_MODEL_NAME
     ...    Sets: TEST_AIM_ID
     Should Not Be Empty    ${TEST_CUSTOM_MODEL_NAME}
@@ -2080,6 +2183,7 @@ Custom model is deployed as an AIM service
     VAR    ${json}    ${response.json()}
     ${service_id}=    Get From Dictionary    ${json}    id
     VAR    ${TEST_AIM_ID}    ${service_id}    scope=TEST
+    AIM deployment is recorded as created by this suite    ${service_id}    ${namespace}
 
 Custom model is deployed as an AIM service with display name
     [Documentation]    Deploys the onboarded custom model with a user-entered display name.
@@ -2094,6 +2198,7 @@ Custom model is deployed as an AIM service with display name
     VAR    ${json}    ${response.json()}
     ${service_id}=    Get From Dictionary    ${json}    id
     VAR    ${TEST_AIM_ID}    ${service_id}    scope=TEST
+    AIM deployment is recorded as created by this suite    ${service_id}    ${namespace}
     VAR    ${TEST_AIM_DISPLAY_NAME}    ${display_name}    scope=TEST
 
 Custom model is deployed with the profile the user selected
@@ -2107,6 +2212,7 @@ Custom model is deployed with the profile the user selected
     ${response}=    Deploy AIM    ${TEST_CUSTOM_MODEL_NAME}    ${deploy_data}    ${namespace}    expected_status=202
     ${service_id}=    Get From Dictionary    ${response.json()}    id
     VAR    ${TEST_AIM_ID}    ${service_id}    scope=TEST
+    AIM deployment is recorded as created by this suite    ${service_id}    ${namespace}
 
 Custom model is deployed and running on profile "${profile}"
     [Documentation]    Deploys the onboarded custom model on the given profile identifier and waits
@@ -2120,6 +2226,7 @@ Custom model is deployed and running on profile "${profile}"
     ${response}=    Deploy AIM    ${TEST_CUSTOM_MODEL_NAME}    ${deploy_data}    ${namespace}    expected_status=202
     ${service_id}=    Get From Dictionary    ${response.json()}    id
     VAR    ${TEST_AIM_ID}    ${service_id}    scope=TEST
+    AIM deployment is recorded as created by this suite    ${service_id}    ${namespace}
     Deployed AIM reaches Running state
 
 The deployment should serve the profile the user chose
@@ -2138,6 +2245,7 @@ The user deploys the custom model asking for a profile that does not exist
     VAR    ${TEST_RESPONSE}    ${response}    scope=TEST
     IF    ${response.status_code} == 202
         VAR    ${TEST_AIM_ID}    ${response.json()}[id]    scope=TEST
+        AIM deployment is recorded as created by this suite    ${TEST_AIM_ID}    ${namespace}
     END
 
 The deploy should be refused as an unknown profile
@@ -2186,7 +2294,7 @@ Project quota covers every offered precision
     ...    that endpoint is fail-open and its combinations omit tuples that do not resolve to a
     ...    single base profile, either of which would quietly under-size the quota.
     ...    Requires: TEST_REQUIRED_GPU_COUNT
-    Project quota is set to    gpu_count=${TEST_REQUIRED_GPU_COUNT}
+    Set project quota for model GPU count    ${TEST_REQUIRED_GPU_COUNT}
 
 The base template's offered precisions
     [Documentation]    Single-poll helper: returns the precisions the base template emits, once
@@ -2449,6 +2557,9 @@ The user attempts to deploy custom model with name "${model_name}"
     ${deploy_data}=    Create Dictionary    replicas=${1}
     ${response}=    Deploy AIM    ${model_name}    ${deploy_data}    ${namespace}    expected_status=any
     VAR    ${TEST_RESPONSE}    ${response}    scope=TEST
+    IF    ${response.status_code} == 202
+        AIM deployment is recorded as created by this suite    ${response.json()}[id]    ${namespace}
+    END
 
 The custom model deploy response status should be "${expected_status}"
     Should Be Equal As Integers    ${TEST_RESPONSE.status_code}    ${expected_status}
@@ -2468,18 +2579,12 @@ Deployed AIMService should show the deploy display name
     ...    msg=AIMService display-name annotation is '${shown_name}' (expected '${TEST_AIM_DISPLAY_NAME}')
 
 Find Existing Custom AIM Service
-    [Documentation]    Returns an existing AIMService for the custom model, if present.
+    [Documentation]    Returns an existing AIMService for the custom model, if present. Pages through
+    ...    the whole deployment list: a match missed on a later page of a busy shared project would
+    ...    read as absent and deploy a second copy, which can exhaust the project's GPU quota.
     [Arguments]    ${namespace}    ${model_name}
-    ${services_response}=    List AIM Services    ${namespace}    expected_status=200
-    ${services}=    Get From Dictionary    ${services_response.json()}    data
-    FOR    ${service}    IN    @{services}
-        ${resolved}=    Get From Dictionary    ${service}[spec]    model
-        ${resolved_name}=    Get From Dictionary    ${resolved}    name
-        IF    "${resolved_name}" == "${model_name}"
-            RETURN    ${service}
-        END
-    END
-    RETURN    ${None}
+    ${service}=    Find Existing AIM Service    ${namespace}    ${model_name}
+    RETURN    ${service}
 
 Deployed AIMService should reference the custom model
     [Documentation]    Verifies service spec.model.name points at TEST_CUSTOM_MODEL_NAME.
@@ -2565,8 +2670,8 @@ Remove custom model deployment if present
     IF    ${service.status_code} == 404
         # Already gone from the API, so its Kubernetes name can no longer be read back and is
         # only known if an earlier step captured it. Without a name there is nothing to check
-        # against — Verify AIM deployment gone would match on a "None-" prefix and pass
-        # vacuously — and failing here would mask the test's own failure, which is exactly the
+        # against — Verify AIM deployment gone would select no predictor for a "None" service
+        # and pass vacuously — and failing here would mask the test's own failure, which is exactly the
         # tolerance this keyword documents.
         IF    $service_name is None
             Log    Custom model AIM service ${aim_id} was already gone and its Kubernetes name was never captured; skipping predictor verification    WARN
@@ -2611,7 +2716,7 @@ The predictor Deployment for the deployed custom model should no longer exist in
     Wait Until Keyword Succeeds    2 min    5 sec
     ...    Verify AIM deployment gone    ${TEST_AIM_SERVICE_NAME}    ${namespace}
 
-Predictor absence verification should fail while the predictor exists
+Custom model predictor absence verification should fail while the predictor exists
     [Documentation]    Negative check proving the Kubernetes-level absence assertion has teeth:
     ...    called while the captured custom model's predictor Deployment is still genuinely
     ...    running, it must raise the specific "still exists" error the polling wraps — not
@@ -2619,7 +2724,7 @@ Predictor absence verification should fail while the predictor exists
     ...    this check without ever proving the leak-detection logic itself works. Requires "The
     ...    deployed custom model's Kubernetes name is captured" to have run first.
     Run Keyword And Expect Error
-    ...    *The last error was: Deployment matching ${TEST_AIM_SERVICE_NAME}-*-predictor still exists in namespace *
+    ...    *The last error was: Predictor deployment for AIM ${TEST_AIM_SERVICE_NAME} still exists in namespace *
     ...    The predictor Deployment for the deployed custom model should no longer exist in kubernetes
 
 A second ready project with user access exists

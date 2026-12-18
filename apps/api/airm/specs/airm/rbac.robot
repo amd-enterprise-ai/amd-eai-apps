@@ -77,7 +77,7 @@ Team member can access assigned project via API
     [Documentation]    Verifies that a team member can access their assigned project's
     ...    details through the API. The team member should receive a successful response
     ...    with project data when requesting a project they belong to.
-    [Tags]    rbac    access-control    projects    smoke
+    [Tags]    rbac    access-control    projects    smoke    needs-team-member
 
     Given a team member API session exists
     And the member project exists
@@ -91,7 +91,7 @@ Team member cannot perform admin-only API operations
     [Documentation]    Verifies that a team member is denied access to admin-only API
     ...    endpoints. Operations like creating clusters, deleting projects, updating
     ...    project settings, and listing users require Platform Administrator role.
-    [Tags]    rbac    access-control    negative    smoke
+    [Tags]    rbac    access-control    negative    smoke    needs-team-member
 
     Given a team member API session exists
 
@@ -112,7 +112,7 @@ Team member cannot access unassigned project via API
     ...    project list endpoint returns all organization projects, access control
     ...    is enforced at the resource detail level. A team member requesting details
     ...    of a project they are not assigned to should be denied.
-    [Tags]    rbac    access-control    cross-project    negative
+    [Tags]    rbac    access-control    cross-project    negative    needs-team-member
 
     Given a team member API session exists
     And the admin-only project exists

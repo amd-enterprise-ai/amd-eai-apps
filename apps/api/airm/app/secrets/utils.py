@@ -298,11 +298,9 @@ def calculate_assignment_changes(current_project_ids: set, new_project_ids: set)
 
 
 def build_secret_response(secret: OrganizationScopedSecret | ProjectScopedSecret) -> SecretWithProjects:
-    project_secrets = []
-
     if secret.scope == SecretScope.PROJECT:
         project_secrets = [ProjectAssignment.model_validate(secret)]
-    elif secret.scope == SecretScope.ORGANIZATION:
+    else:
         project_secrets = [
             ProjectAssignment.model_validate(assignment) for assignment in secret.organization_secret_assignments
         ]

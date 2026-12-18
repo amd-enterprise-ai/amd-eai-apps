@@ -16,6 +16,7 @@ Resource            resources/custom_model_edit.resource
 Resource            resources/airm_projects.resource
 
 Suite Teardown      Run Keywords    Clean Up All Created Custom Models    AND    Clean Up All Created Projects
+Test Tags           needs-aim-images    requires-base-image-family
 Test Setup          Open test browser
 Test Teardown       Close test browser
 
@@ -29,7 +30,7 @@ Edit deep link for a missing model shows a clear error and a path back to the li
     [Documentation]    When someone opens the edit URL for a model that does not exist,
     ...                the UI explains that loading failed and offers navigation back to
     ...                the Custom Models tab without leaving a broken shell.
-    [Tags]    ui    models    custom-models    edit    smoke
+    [Tags]    ui    models    custom-models    edit    smoke    -needs-aim-images    -requires-base-image-family
 
     Given a ready project with user access exists
     And user is logged in

@@ -70,7 +70,7 @@ The custom model card should still be visible
     [Documentation]    Confirms the model card is still present after the delete
     ...                confirmation was dismissed without confirming.
 
-    Wait For Elements State    ${CUSTOM_MODEL_CARD_SELECTOR}    visible    timeout=15s
+    Wait For Elements State    ${CUSTOM_MODEL_CARD_SELECTOR} >> nth=0    visible    timeout=15s
 
 The deleted model should no longer exist in the project
     [Documentation]    Polls the cluster via kubectl until the AIMModel CR is fully removed,

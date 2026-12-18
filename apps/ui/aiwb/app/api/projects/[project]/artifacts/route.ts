@@ -2,4 +2,4 @@
 //
 // SPDX-License-Identifier: MIT
 
-export { GET } from '@/lib/server/proxy-handler';
+export { GET, POST } from '@/lib/server/proxy-handler';

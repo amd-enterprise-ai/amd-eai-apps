@@ -12,15 +12,24 @@ the client-facing surface consistent regardless of which path is called.
 
 from typing import Annotated, Any
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from api_common.collections import BasePaginationList, PaginationConditions
 from api_common.schemas import BaseModel
 
+from ..aims.constants import MAX_ADAPTERS
 from ..aims.crds import AIMProfileResource
 from ..aims.enums import AcceleratorType, AIMModelStatus, AIMServiceStatus
 from ..aims.schemas import AIMDeployRequest, AIMResponse, AIMServicePatchRequest, AIMServiceResponse
+from ..artifacts.schemas import ArtifactName
 from .enums import InferenceCapability
+
+
+class InferenceProfileExportResponse(BaseModel):
+    """The profile a deployment runs, as an editable aim-build YAML document."""
+
+    profile_name: str = Field(description="Resource name of the profile the deployment resolved.")
+    content: str = Field(description="The profile in the aim-build YAML format accepted by `profileYaml`.")
 
 
 class InferenceDeployRequest(AIMDeployRequest):
@@ -33,7 +42,48 @@ class InferenceDeployRequest(AIMDeployRequest):
 
 
 class InferencePatchRequest(AIMServicePatchRequest):
-    """Patch an inference deployment: its adapter set, its scaling policy, or both."""
+    """Patch an inference deployment: its adapter set, its scaling policy, or both.
+
+    `adapters` replaces the whole adapter set; `addAdapters` adds to it. `expectedGeneration` makes
+    a change made from an earlier view of the deployment fail instead of overwriting newer edits.
+    """
+
+    add_adapters: list[ArtifactName] | None = Field(
+        None,
+        min_length=1,
+        max_length=MAX_ADAPTERS,
+        description=(
+            "Names of adapter artifacts in this project to add to the adapters the deployment serves "
+            "at the moment the change is applied, so adapters attached by someone else in the "
+            "meantime are kept. Names already attached are left as they are. Entries must be "
+            "unique and the deployment may serve at most 64 adapters in total. Cannot be combined "
+            "with `adapters`."
+        ),
+        examples=[["my-lora-adapter"]],
+    )
+    expected_generation: int | None = Field(
+        None,
+        ge=1,
+        description=(
+            "Send back the `metadata.generation` of the deployment as it was read, so the request "
+            "is based on that version. When the "
+            "deployment has changed since, the request is refused with a 409 carrying the current "
+            "generation in `additionalInfo.currentGeneration`. When omitted, the change is applied "
+            "over whatever the deployment currently holds."
+        ),
+        examples=[3],
+    )
+
+    @model_validator(mode="after")
+    def _add_adapters_are_unique_and_exclusive(self) -> "InferencePatchRequest":
+        if self.add_adapters is None:
+            return self
+        if self.adapters is not None:
+            raise ValueError("adapters and addAdapters cannot be combined: replace the set or add to it, not both")
+        duplicates = sorted({name for name in self.add_adapters if self.add_adapters.count(name) > 1})
+        if duplicates:
+            raise ValueError(f"addAdapters entries must be unique, repeated: {', '.join(duplicates)}")
+        return self
 
 
 class InferenceDeploymentResponse(AIMServiceResponse):
@@ -129,11 +179,12 @@ class ListInferenceDeploymentsQuery(PaginationConditions):
         description=(
             "Filter deployments by capability, derived from the model's catalog "
             "tags. `chat` returns chat-completion deployments; `transcription` "
-            "returns speech-to-text (Whisper-style) catalog deployments. "
-            "Custom-onboarded (namespace) models are currently classified as "
-            "chat only. Only fully-ready deployments are returned."
+            "returns speech-to-text (Whisper-style) deployments; `diffusion` "
+            "returns text-to-video catalog deployments. "
+            "Custom-onboarded (namespace) models are classified as chat or "
+            "transcription only. Only fully-ready deployments are returned."
         ),
-        examples=["chat", "transcription"],
+        examples=["chat", "transcription", "diffusion"],
     )
     status_filter: list[AIMServiceStatus] | None = Field(
         default=None,

@@ -248,4 +248,25 @@ describe('CustomModelCard', () => {
       screen.queryByTestId('custom-model-card-default-profile'),
     ).not.toBeInTheDocument();
   });
+
+  it('labels a model onboarded as speech-to-text', () => {
+    const speechAim: AggregatedAIM = {
+      ...readyAim,
+      aggregated: {
+        ...readyAim.aggregated,
+        capability: 'transcription',
+      },
+    };
+    render(<CustomModelCard aggregatedAim={speechAim} {...handlers} />);
+    expect(
+      screen.getByTestId('custom-model-card-capability'),
+    ).toHaveTextContent('customModels.card.capability.transcription');
+  });
+
+  it('shows no capability label for a chat model', () => {
+    render(<CustomModelCard aggregatedAim={readyAim} {...handlers} />);
+    expect(
+      screen.queryByTestId('custom-model-card-capability'),
+    ).not.toBeInTheDocument();
+  });
 });

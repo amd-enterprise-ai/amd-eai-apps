@@ -7,6 +7,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createCustomProfile,
   customModelNamesFromServices,
+  customModelServiceCapabilities,
   customModelServices,
   CustomProfileConflictError,
   deleteCustomProfile,
@@ -19,6 +20,7 @@ import {
 import {
   FINE_TUNED_LABEL,
   NAMESPACE_AIM_MODEL_LABEL,
+  type AggregatedAIM,
   type AIMService,
 } from '@/types/aims';
 
@@ -455,6 +457,76 @@ describe('customModelServices', () => {
     ];
 
     expect(customModelServices(services)).toEqual([custom]);
+  });
+});
+
+describe('customModelServiceCapabilities', () => {
+  const customModel = (name: string, capability: 'chat' | 'transcription') =>
+    ({
+      repository: name,
+      aggregated: { capability },
+    }) as unknown as AggregatedAIM;
+
+  it('classifies custom deployments by their model recorded capability', () => {
+    const services = [
+      buildService('svc-whisper', 'whisper', {
+        [NAMESPACE_AIM_MODEL_LABEL]: 'true',
+      }),
+      buildService('svc-llama', 'llama', {
+        [NAMESPACE_AIM_MODEL_LABEL]: 'true',
+      }),
+    ];
+    const models = [
+      customModel('whisper', 'transcription'),
+      customModel('llama', 'chat'),
+    ];
+
+    expect(customModelServiceCapabilities(services, models)).toEqual(
+      new Map([
+        ['svc-whisper', 'transcription'],
+        ['svc-llama', 'chat'],
+      ]),
+    );
+  });
+
+  it('follows the recorded capability even when the tags were edited', () => {
+    // The tags no longer look like speech, but the runtime is still transcription.
+    const services = [
+      buildService('svc-whisper', 'whisper', {
+        [NAMESPACE_AIM_MODEL_LABEL]: 'true',
+      }),
+    ];
+    const models = [
+      {
+        repository: 'whisper',
+        aggregated: { tags: ['text-generation'], capability: 'transcription' },
+      } as unknown as AggregatedAIM,
+    ];
+
+    expect(customModelServiceCapabilities(services, models)).toEqual(
+      new Map([['svc-whisper', 'transcription']]),
+    );
+  });
+
+  it('leaves out a deployment whose model is not in the list instead of guessing chat', () => {
+    // The model may be deleted or not visible to this user; it could be a
+    // speech model, so it stays unresolved.
+    const services = [
+      buildService('svc-orphan', 'deleted-model', {
+        [NAMESPACE_AIM_MODEL_LABEL]: 'true',
+      }),
+    ];
+
+    expect(customModelServiceCapabilities(services, []).size).toBe(0);
+  });
+
+  it('ignores catalog deployments that share a speech model name', () => {
+    // A catalog model is classified from its own catalog tags elsewhere; a
+    // same-named custom model must not reclassify it.
+    const services = [buildService('svc-catalog', 'whisper', {})];
+    const models = [customModel('whisper', 'transcription')];
+
+    expect(customModelServiceCapabilities(services, models).size).toBe(0);
   });
 });
 

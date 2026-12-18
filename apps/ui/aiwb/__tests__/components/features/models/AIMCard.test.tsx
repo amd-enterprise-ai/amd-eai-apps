@@ -2,10 +2,15 @@
 //
 // SPDX-License-Identifier: MIT
 
-import { render, screen, waitFor } from '@testing-library/react';
+import { render as rtlRender, screen, waitFor } from '@testing-library/react';
+import type { ReactElement } from 'react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import userEvent from '@testing-library/user-event';
 import { AIMCard } from '@/components/features/models/AIMCard';
 import { AggregatedAIM, AIMWorkloadStatus } from '@/types/aims';
+import { getAimClusterProfiles } from '@/lib/app/aims';
+import { AIM_PROFILE_SOURCE_MODEL_LABEL } from '@/lib/app/aims/filterProfilesBySourceModel';
+import { getInferenceProfileYaml } from '@/lib/app/inference';
 import {
   mockAggregatedAims,
   mockAggregatedAimWithMultipleDeployments,
@@ -85,6 +90,32 @@ vi.mock('next-i18next', () => ({
   }),
 }));
 
+const mockDownloadProfile = vi.fn();
+
+vi.mock('@/hooks/useDownloadProfile', () => ({
+  useDownloadProfile: () => mockDownloadProfile,
+}));
+
+vi.mock('@/lib/app/inference', () => ({
+  getInferenceProfileYaml: vi.fn(),
+}));
+
+vi.mock('@/lib/app/aims', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/app/aims')>()),
+  getAimClusterProfiles: vi.fn(),
+}));
+
+const render = (ui: ReactElement) =>
+  rtlRender(
+    <QueryClientProvider
+      client={
+        new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      }
+    >
+      {ui}
+    </QueryClientProvider>,
+  );
+
 vi.mock('@/components/shared/ModelIcons', () => ({
   ModelIcon: ({ iconName }: { iconName?: string }) => (
     <div data-testid={`model-icon-${iconName || 'default'}`} />
@@ -130,17 +161,27 @@ vi.mock('@amdenterpriseai/components', async (importOriginal) => ({
       {icon}
     </button>
   ),
-  ActionsDropdown: ({ children, actions }: any) => (
+  ActionsDropdown: ({ children, actions, onOpenChange }: any) => (
     <div data-testid="nested-dropdown">
-      {children}
+      {/* biome-ignore lint/a11y/useKeyWithClickEvents: test double */}
+      <div onClick={() => onOpenChange?.(true)}>{children}</div>
       <div data-testid="dropdown-content">
         {actions?.map((action: any) => (
           <div key={action.key}>
-            <div>{action.label}</div>
+            {action.actions ? (
+              <div>{action.label}</div>
+            ) : (
+              <button type="button" onClick={() => action.onPress?.()}>
+                {action.startContent}
+                {action.label}
+              </button>
+            )}
             {action.description && <div>{action.description}</div>}
             {action.actions?.map((subAction: any) => (
               <div key={subAction.key}>
-                <div>{subAction.label}</div>
+                <button type="button" onClick={() => subAction.onPress?.()}>
+                  {subAction.label}
+                </button>
                 {subAction.description && <div>{subAction.description}</div>}
                 {subAction.actions?.map((nestedAction: any) => (
                   <div key={nestedAction.key}>
@@ -645,6 +686,36 @@ describe('AIMCard', () => {
       expect(screen.queryByText('Chat with model')).not.toBeInTheDocument();
     });
 
+    it('omits the Chat action for a diffusion deployment', async () => {
+      const user = userEvent.setup();
+      const base = mockAggregatedAims[0];
+      const diffusionAim: AggregatedAIM = {
+        ...base,
+        parsedAIMs: base.parsedAIMs.map((aim) => ({
+          ...aim,
+          tags: ['text-to-video', 'diffusion'],
+        })),
+      };
+
+      render(
+        <AIMCard
+          aggregatedAim={diffusionAim}
+          onDeploy={onDeploy}
+          onOpenDetails={onOpenDetails}
+          onChatWithModel={onChatWithModel}
+          onConnectToModel={onConnectToModel}
+          onUndeploy={onUndeploy}
+        />,
+      );
+
+      await user.click(screen.getByRole('button', { name: /actions menu/i }));
+
+      await waitFor(() => {
+        expect(screen.getByText('Connect to model')).toBeInTheDocument();
+      });
+      expect(screen.queryByText('Chat with model')).not.toBeInTheDocument();
+    });
+
     it('shows multiple deployments correctly', async () => {
       const user = userEvent.setup();
       const aggregatedAim = mockAggregatedAimWithMultipleDeployments;
@@ -803,7 +874,7 @@ describe('AIMCard', () => {
       });
     });
 
-    it('disables actions dropdown when no deployments exist', () => {
+    it('keeps the actions dropdown enabled when no deployments exist, so profiles can be downloaded', () => {
       const aggregatedAim = mockAggregatedAims[1];
 
       render(
@@ -820,7 +891,7 @@ describe('AIMCard', () => {
       const actionsButton = screen.getByRole('button', {
         name: /actions menu/i,
       });
-      expect(actionsButton).toBeDisabled();
+      expect(actionsButton).toBeEnabled();
     });
 
     it('shows actions menu for pending deployments', async () => {
@@ -846,6 +917,216 @@ describe('AIMCard', () => {
       // The deployments section should appear
       await waitFor(() => {
         expect(screen.getByText(/Deployments \(1\)/i)).toBeInTheDocument();
+      });
+    });
+  });
+
+  describe('Profiles in the actions dropdown', () => {
+    const catalogProfile = (name: string, status: string) => ({
+      metadata: { name },
+      spec: {
+        acceleratorModel: 'MI300X',
+        acceleratorCount: 2,
+        precision: 'fp8',
+        metric: 'latency',
+        type: 'optimized',
+      },
+      status: { status },
+    });
+    const renderUndeployedCard = () =>
+      render(
+        <AIMCard
+          aggregatedAim={mockAggregatedAims[1]}
+          onDeploy={onDeploy}
+          onOpenDetails={onOpenDetails}
+          onChatWithModel={onChatWithModel}
+          onConnectToModel={onConnectToModel}
+          onUndeploy={onUndeploy}
+        />,
+      );
+
+    it('does not load profiles until the menu is opened', () => {
+      renderUndeployedCard();
+
+      expect(getAimClusterProfiles).not.toHaveBeenCalled();
+    });
+
+    it('lists the Ready profiles of a model that has no deployment', async () => {
+      const user = userEvent.setup();
+      vi.mocked(getAimClusterProfiles).mockResolvedValue([
+        catalogProfile('ready-profile', 'Ready'),
+        catalogProfile('pending-profile', 'Pending'),
+      ] as never);
+      renderUndeployedCard();
+
+      await user.click(screen.getByRole('button', { name: /actions menu/i }));
+
+      await waitFor(() => {
+        expect(screen.getByText('MI300X × 2')).toBeInTheDocument();
+      });
+      expect(screen.getAllByText('MI300X × 2')).toHaveLength(1);
+      expect(getAimClusterProfiles).toHaveBeenCalledWith(
+        'aim-stable-diffusion-xl',
+      );
+    });
+
+    it('lists the profiles directly, with no submenu, when the model has no deployments', () => {
+      renderUndeployedCard();
+
+      expect(
+        screen.queryByText('aimCatalog.card.profilesTitle'),
+      ).not.toBeInTheDocument();
+    });
+
+    it('puts the profiles in a Profile downloads submenu when the model has deployments', () => {
+      render(
+        <AIMCard
+          aggregatedAim={mockAggregatedAims[0]}
+          onDeploy={onDeploy}
+          onOpenDetails={onOpenDetails}
+          onChatWithModel={onChatWithModel}
+          onConnectToModel={onConnectToModel}
+          onUndeploy={onUndeploy}
+        />,
+      );
+
+      expect(screen.getAllByText('aimCatalog.card.profilesTitle')).toHaveLength(
+        1,
+      );
+    });
+
+    it('shows a spinner beside the loading row while profiles load', async () => {
+      const user = userEvent.setup();
+      vi.mocked(getAimClusterProfiles).mockReturnValue(
+        new Promise(() => {}) as never,
+      );
+      renderUndeployedCard();
+
+      await user.click(screen.getByRole('button', { name: /actions menu/i }));
+
+      const loadingRow = (
+        await screen.findByText('aimCatalog.card.profilesLoading')
+      ).closest('button');
+      expect(
+        loadingRow?.querySelector('svg, [class*="spinner"]'),
+      ).not.toBeNull();
+    });
+
+    it('downloads the profile that was pressed', async () => {
+      const user = userEvent.setup();
+      vi.mocked(getAimClusterProfiles).mockResolvedValue([
+        catalogProfile('ready-profile', 'Ready'),
+      ] as never);
+      renderUndeployedCard();
+      await user.click(screen.getByRole('button', { name: /actions menu/i }));
+
+      await user.click(await screen.findByText('MI300X × 2'));
+
+      expect(mockDownloadProfile).toHaveBeenCalledTimes(1);
+      const [fetchProfile] = mockDownloadProfile.mock.calls[0] as [
+        () => Promise<unknown>,
+      ];
+      await fetchProfile();
+      expect(getInferenceProfileYaml).toHaveBeenCalledWith('ready-profile');
+    });
+
+    it('says so when the profiles cannot be loaded', async () => {
+      const user = userEvent.setup();
+      vi.mocked(getAimClusterProfiles).mockRejectedValue(new Error('boom'));
+      renderUndeployedCard();
+
+      await user.click(screen.getByRole('button', { name: /actions menu/i }));
+
+      expect(
+        await screen.findByText('aimCatalog.card.profilesError'),
+      ).toBeInTheDocument();
+    });
+
+    it('says so when no profile is Ready', async () => {
+      const user = userEvent.setup();
+      vi.mocked(getAimClusterProfiles).mockResolvedValue([
+        catalogProfile('pending-profile', 'Pending'),
+      ] as never);
+      renderUndeployedCard();
+
+      await user.click(screen.getByRole('button', { name: /actions menu/i }));
+
+      expect(
+        await screen.findByText('aimCatalog.card.profilesNone'),
+      ).toBeInTheDocument();
+      expect(screen.queryByText('MI300X × 2')).not.toBeInTheDocument();
+    });
+
+    describe('with several model versions', () => {
+      const [firstVersion] = mockAggregatedAims[1].parsedAIMs;
+      const version = (model: string, imageVersion: string) => ({
+        ...firstVersion,
+        model,
+        imageVersion,
+      });
+      const versionProfile = (
+        name: string,
+        model: string,
+        acceleratorCount: number,
+        status = 'Ready',
+      ) => ({
+        ...catalogProfile(name, status),
+        metadata: {
+          name,
+          labels: { [AIM_PROFILE_SOURCE_MODEL_LABEL]: model },
+        },
+        spec: { ...catalogProfile(name, status).spec, acceleratorCount },
+      });
+      const renderMultiVersionCard = () =>
+        render(
+          <AIMCard
+            aggregatedAim={{
+              ...mockAggregatedAims[1],
+              parsedAIMs: [
+                version('aim-v1', '1.0.0'),
+                version('aim-v2', '2.0.0'),
+                version('aim-v3', '3.0.0'),
+              ],
+            }}
+            onDeploy={onDeploy}
+            onOpenDetails={onOpenDetails}
+            onChatWithModel={onChatWithModel}
+            onConnectToModel={onConnectToModel}
+            onUndeploy={onUndeploy}
+          />,
+        );
+
+      it('groups each version own Ready profiles under its version and leaves out a version with none', async () => {
+        const user = userEvent.setup();
+        vi.mocked(getAimClusterProfiles).mockResolvedValue([
+          versionProfile('p-v1', 'aim-v1', 2),
+          versionProfile('p-v2', 'aim-v2', 4),
+          versionProfile('p-v3', 'aim-v3', 8, 'Pending'),
+        ] as never);
+        renderMultiVersionCard();
+
+        await user.click(screen.getByRole('button', { name: /actions menu/i }));
+
+        expect(await screen.findByText('1.0.0')).toBeInTheDocument();
+        expect(screen.getByText('2.0.0')).toBeInTheDocument();
+        expect(screen.queryByText('3.0.0')).not.toBeInTheDocument();
+        expect(screen.getAllByText('MI300X × 2')).toHaveLength(1);
+        expect(screen.getAllByText('MI300X × 4')).toHaveLength(1);
+        expect(screen.queryByText('MI300X × 8')).not.toBeInTheDocument();
+      });
+
+      it('shows no version heading when only one version has Ready profiles', async () => {
+        const user = userEvent.setup();
+        vi.mocked(getAimClusterProfiles).mockResolvedValue([
+          versionProfile('p-v1', 'aim-v1', 2),
+          versionProfile('p-v2', 'aim-v2', 4, 'Pending'),
+        ] as never);
+        renderMultiVersionCard();
+
+        await user.click(screen.getByRole('button', { name: /actions menu/i }));
+
+        expect(await screen.findByText('MI300X × 2')).toBeInTheDocument();
+        expect(screen.queryByText('1.0.0')).not.toBeInTheDocument();
       });
     });
   });

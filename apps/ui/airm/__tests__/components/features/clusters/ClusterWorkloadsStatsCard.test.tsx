@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 import { render, screen } from '@testing-library/react';
+import type { ReactNode } from 'react';
 
 import { WorkloadStatus } from '@/types/enums/workloads';
 
@@ -17,18 +18,40 @@ const mockData = [
   { status: WorkloadStatus.FAILED, count: 2 },
 ];
 
+let lastSplitCardProps:
+  | {
+      isLoading?: boolean;
+      data?: { values?: unknown[] } | null;
+    }
+  | undefined;
+
+vi.mock('@amdenterpriseai/components', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('@amdenterpriseai/components')>();
+  return {
+    ...actual,
+    CategorySplitStatsCard: (props: {
+      title: ReactNode;
+      total: ReactNode;
+      isLoading?: boolean;
+      data?: { values?: unknown[] } | null;
+    }) => {
+      lastSplitCardProps = props;
+      return (
+        <div>
+          <div>{props.title}</div>
+          <div>{props.total}</div>
+          <span>{props.isLoading ? 'stats-loading' : 'stats-ready'}</span>
+          <span>{props.data ? 'stats-has-data' : 'stats-no-data'}</span>
+        </div>
+      );
+    },
+  };
+});
+
 describe('ClusterWorkloadsStatsCard', () => {
-  it('renders component with data', () => {
-    const { container } = render(
-      <ClusterWorkloadsStatsCard
-        clusterName="Test Cluster"
-        totalWorkloads={20}
-        data={mockData}
-        isLoading={false}
-      />,
-      { wrapper },
-    );
-    expect(container).toBeTruthy();
+  beforeEach(() => {
+    lastSplitCardProps = undefined;
   });
 
   it('renders cluster name', () => {
@@ -55,10 +78,11 @@ describe('ClusterWorkloadsStatsCard', () => {
       { wrapper },
     );
     expect(screen.getByText('20')).toBeInTheDocument();
+    expect(screen.getByText('stats-has-data')).toBeInTheDocument();
   });
 
-  it('renders loading state', () => {
-    const { container } = render(
+  it('passes loading state through to the stats card', () => {
+    render(
       <ClusterWorkloadsStatsCard
         clusterName="Test Cluster"
         totalWorkloads={20}
@@ -67,11 +91,12 @@ describe('ClusterWorkloadsStatsCard', () => {
       />,
       { wrapper },
     );
-    expect(container).toBeTruthy();
+    expect(screen.getByText('stats-loading')).toBeInTheDocument();
+    expect(lastSplitCardProps?.isLoading).toBe(true);
   });
 
   it('renders with empty data', () => {
-    const { container } = render(
+    render(
       <ClusterWorkloadsStatsCard
         clusterName="Test Cluster"
         totalWorkloads={0}
@@ -80,8 +105,24 @@ describe('ClusterWorkloadsStatsCard', () => {
       />,
       { wrapper },
     );
-    expect(container).toBeTruthy();
     expect(screen.getByText('Test Cluster')).toBeInTheDocument();
     expect(screen.getByText('0')).toBeInTheDocument();
+    expect(screen.getByText('stats-has-data')).toBeInTheDocument();
+    expect(lastSplitCardProps?.data?.values).toEqual([]);
+  });
+
+  it('passes null chart data when data prop is null', () => {
+    render(
+      <ClusterWorkloadsStatsCard
+        clusterName="Test Cluster"
+        totalWorkloads={0}
+        data={null as any}
+        isLoading={false}
+      />,
+      { wrapper },
+    );
+    expect(screen.getByText('Test Cluster')).toBeInTheDocument();
+    expect(screen.getByText('stats-no-data')).toBeInTheDocument();
+    expect(lastSplitCardProps?.data).toBeNull();
   });
 });

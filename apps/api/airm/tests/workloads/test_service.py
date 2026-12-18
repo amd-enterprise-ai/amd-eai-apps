@@ -115,6 +115,7 @@ async def test_submit_delete_workload_success(db_session: AsyncSession) -> None:
     assert cluster_id == env.cluster.id
     assert isinstance(message, DeleteWorkloadMessage)
     assert message.workload_id == workload.id
+    assert message.namespace == env.project.name
 
     await db_session.refresh(workload)
     assert workload.status == WorkloadStatus.DELETING.value
@@ -1021,3 +1022,197 @@ async def test_get_workload_details_no_time_summaries(
 
     assert result.queue_time == 0
     assert result.running_time == 0
+
+
+@pytest.mark.asyncio
+async def test_submit_delete_workload_uses_fallback_duration_when_timestamps_out_of_order(
+    db_session: AsyncSession,
+) -> None:
+    env = await factory.create_basic_test_environment(db_session)
+    workload = await factory.create_workload(
+        db_session, env.cluster, env.project, status=WorkloadStatus.RUNNING.value, display_name="Timing Test"
+    )
+    workload.last_status_transition_at = datetime.now(UTC)
+    workload.updated_at = datetime.now(UTC) - timedelta(minutes=2)
+    await db_session.flush()
+
+    sender = AsyncMock()
+    await submit_delete_workload(db_session, workload, "user@example.com", sender)
+
+    summary = await get_workload_time_summary_by_workload_id_and_status(db_session, workload.id, WorkloadStatus.RUNNING)
+    assert summary is not None
+    assert summary.total_elapsed_seconds > 0
+
+
+@pytest.mark.asyncio
+async def test_update_workload_component_status_when_workload_missing_returns(db_session: AsyncSession) -> None:
+    env = await factory.create_basic_test_environment(db_session)
+    message = WorkloadComponentStatusMessage(
+        message_type="workload_component_status_update",
+        id=uuid4(),
+        name="missing",
+        kind=WorkloadComponentKind.DEPLOYMENT,
+        api_version="apps/v1",
+        workload_id=uuid4(),
+        status=JobStatus.RUNNING,
+        status_reason="n/a",
+        updated_at=datetime.now(UTC),
+    )
+
+    with patch("app.workloads.service.get_workload_components_by_workload_id") as mock_get_components:
+        await update_workload_component_status(db_session, env.cluster, message)
+
+    mock_get_components.assert_not_called()
+    assert (
+        await get_workload_time_summary_by_workload_id_and_status(
+            db_session, message.workload_id, WorkloadStatus.RUNNING
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_update_workload_component_status_when_no_components_returns(db_session: AsyncSession) -> None:
+    env = await factory.create_basic_test_environment(db_session)
+    workload = await factory.create_workload(db_session, env.cluster, env.project, display_name="No Components")
+    message = WorkloadComponentStatusMessage(
+        message_type="workload_component_status_update",
+        id=uuid4(),
+        name="missing",
+        kind=WorkloadComponentKind.DEPLOYMENT,
+        api_version="apps/v1",
+        workload_id=workload.id,
+        status=JobStatus.RUNNING,
+        status_reason="n/a",
+        updated_at=datetime.now(UTC),
+    )
+
+    prior_transition_at = workload.last_status_transition_at
+    with patch("app.workloads.service.get_workload_component_for_status_update") as mock_match:
+        await update_workload_component_status(db_session, env.cluster, message)
+
+    mock_match.assert_not_called()
+    await db_session.refresh(workload)
+    assert workload.status == WorkloadStatus.PENDING
+    assert workload.last_status_transition_at == prior_transition_at
+    assert (
+        await get_workload_time_summary_by_workload_id_and_status(db_session, workload.id, WorkloadStatus.PENDING)
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_update_workload_component_status_when_matching_component_not_found_returns(
+    db_session: AsyncSession,
+) -> None:
+    env = await factory.create_basic_test_environment(db_session)
+    workload = await factory.create_workload(db_session, env.cluster, env.project, display_name="Mismatch")
+    component = await factory.create_workload_component(
+        db_session,
+        workload,
+        name="real-component",
+        kind=WorkloadComponentKind.DEPLOYMENT,
+        api_version="apps/v1",
+        status=JobStatus.PENDING.value,
+    )
+    message = WorkloadComponentStatusMessage(
+        message_type="workload_component_status_update",
+        id=uuid4(),
+        name="not-present",
+        kind=WorkloadComponentKind.DEPLOYMENT,
+        api_version="apps/v1",
+        workload_id=workload.id,
+        status=JobStatus.RUNNING,
+        status_reason="n/a",
+        updated_at=datetime.now(UTC),
+    )
+
+    await update_workload_component_status(db_session, env.cluster, message)
+    await db_session.refresh(component)
+    await db_session.refresh(workload)
+
+    assert component.status == JobStatus.PENDING
+    assert workload.status == WorkloadStatus.PENDING
+    assert (
+        await get_workload_time_summary_by_workload_id_and_status(db_session, workload.id, WorkloadStatus.PENDING)
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_update_workload_component_status_ignores_outdated_component_message(db_session: AsyncSession) -> None:
+    env = await factory.create_basic_test_environment(db_session)
+    workload = await factory.create_workload(db_session, env.cluster, env.project, display_name="Outdated")
+    component = await factory.create_workload_component(
+        db_session,
+        workload,
+        name="component",
+        kind=WorkloadComponentKind.DEPLOYMENT,
+        api_version="apps/v1",
+        status=JobStatus.PENDING.value,
+    )
+    component.updated_at = datetime.now(UTC)
+    await db_session.flush()
+    prior_status = component.status
+
+    message = WorkloadComponentStatusMessage(
+        message_type="workload_component_status_update",
+        id=component.id,
+        name=component.name,
+        kind=component.kind,
+        api_version=component.api_version,
+        workload_id=workload.id,
+        status=JobStatus.RUNNING,
+        status_reason="old",
+        updated_at=component.updated_at - timedelta(minutes=1),
+    )
+
+    await update_workload_component_status(db_session, env.cluster, message)
+    await db_session.refresh(component)
+
+    assert component.status == prior_status
+
+
+@pytest.mark.asyncio
+async def test_update_workload_component_status_no_workload_status_transition_when_unchanged(
+    db_session: AsyncSession,
+) -> None:
+    env = await factory.create_basic_test_environment(db_session)
+    workload = await factory.create_workload(
+        db_session,
+        env.cluster,
+        env.project,
+        display_name="No Transition",
+        status=WorkloadStatus.RUNNING.value,
+    )
+    component = await factory.create_workload_component(
+        db_session,
+        workload,
+        name="component",
+        kind=WorkloadComponentKind.DEPLOYMENT,
+        api_version="apps/v1",
+        status=JobStatus.RUNNING.value,
+    )
+    message_time = datetime.now(UTC)
+    message = WorkloadComponentStatusMessage(
+        message_type="workload_component_status_update",
+        id=component.id,
+        name=component.name,
+        kind=component.kind,
+        api_version=component.api_version,
+        workload_id=workload.id,
+        status=JobStatus.RUNNING,
+        status_reason="still running",
+        updated_at=message_time,
+    )
+    prior_transition_at = workload.last_status_transition_at
+
+    await update_workload_component_status(db_session, env.cluster, message)
+    await db_session.refresh(workload)
+
+    assert workload.status == WorkloadStatus.RUNNING
+    assert workload.last_status_transition_at == prior_transition_at
+    assert (
+        await get_workload_time_summary_by_workload_id_and_status(db_session, workload.id, WorkloadStatus.RUNNING)
+        is None
+    )

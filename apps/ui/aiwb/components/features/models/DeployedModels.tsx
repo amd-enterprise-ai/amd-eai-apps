@@ -32,7 +32,7 @@ import { getWorkloadStatusVariants } from '@/utils/workloads';
 import { getWorkloadTypeVariants } from '@amdenterpriseai/utils/app';
 
 import { TableColumns } from '@amdenterpriseai/types';
-import { FilterComponentType } from '@amdenterpriseai/types';
+import { ErrorCodes, FilterComponentType } from '@amdenterpriseai/types';
 import { SortDirection } from '@amdenterpriseai/types';
 import type { ResourceStatus } from '@/types/workloads';
 import { ClientSideDataFilter, FilterValueMap } from '@amdenterpriseai/types';
@@ -53,12 +53,12 @@ import { useProject } from '@/contexts/ProjectContext';
 import {
   aimParser,
   getMaxSupportedLoraRank,
-  getModelCapability,
   resolveAIMServiceDisplay,
   resolveBaseModelSource,
 } from '@/lib/app/aims';
 import { useDeletedWorkloadsOptIn } from '@/hooks/useDeletedWorkloadsOptIn';
 import { useCustomProfileDeployments } from '@/hooks/useCustomProfileDeployments';
+import { useServiceCapability } from '@/hooks/useServiceCapability';
 import { useProfileSpecsForServices } from '@/hooks/useProfileSpecsForServices';
 import {
   deleteInferenceDeployment,
@@ -73,6 +73,7 @@ import {
 import type { AIMService, AIMServiceStatus } from '@/types/aims';
 import { SUBMITTER_ANNOTATION_KEY } from '@/components/features/secrets/constants';
 import AIMConnectModal from './AIMConnectModal';
+import ErrorMessage from '@/components/shared/PageErrorHandler/ErrorMessage';
 
 const WorkloadsTableFields = {
   DISPLAY_NAME: 'displayName',
@@ -201,6 +202,9 @@ const DeployedModels: React.FC = ({}) => {
   const {
     data: allWorkloads,
     isLoading: isWorkloadsLoading,
+    // isError rather than isLoadingError: these queries poll, and a failed poll
+    // keeps cached rows that are no longer known to be current.
+    isError: isWorkloadsError,
     isRefetching: isWorkloadsRefetching,
     refetch: refetchWorkloads,
     error: workloadsError,
@@ -222,8 +226,10 @@ const DeployedModels: React.FC = ({}) => {
   const {
     data: allAimServices = [],
     isLoading: isAimServicesLoading,
+    isError: isAimServicesError,
     isRefetching: isAimServicesRefetching,
     refetch: refetchAimServices,
+    error: aimServicesError,
   } = useQuery<AIMService[]>({
     queryKey: ['project', activeProject, 'aim-services'],
     queryFn: () => listAllInferenceDeployments(activeProject!),
@@ -322,6 +328,16 @@ const DeployedModels: React.FC = ({}) => {
     () => Array.from(clusterAimsByName.values()).map((m) => aimParser(m)),
     [clusterAimsByName],
   );
+
+  const {
+    getServiceCapability,
+    isFetching: isCapabilityFetching,
+    refetch: refetchCapabilities,
+  } = useServiceCapability({
+    services: allAimServices,
+    project: activeProject,
+    parsedAIMs: aims,
+  });
 
   // Raw FT model CRs — kept around so we can derive both the simplified
   // `Model[]` shape consumed downstream AND each model's `status.aimId` for
@@ -430,16 +446,16 @@ const DeployedModels: React.FC = ({}) => {
     if (!workloadForConnect?.aimId || !allAimServices) return undefined;
     const service = allAimServices.find((s) => s.id === workloadForConnect.id);
     if (!service) return undefined;
+    const capability = getServiceCapability(service);
+    if (!capability) return undefined;
     const modelName = service.status?.resolvedModel?.name ?? undefined;
     return {
       serviceId: service.id ?? undefined,
       endpoints: service.endpoints,
       modelName,
-      capability: getModelCapability(
-        resolveAIMServiceDisplay(service, aims).tags,
-      ),
+      capability,
     };
-  }, [workloadForConnect, allAimServices, aims]);
+  }, [workloadForConnect, allAimServices, getServiceCapability]);
 
   const columns: TableColumns<WorkloadsTableFields | null> = [
     {
@@ -595,11 +611,14 @@ const DeployedModels: React.FC = ({}) => {
       const service = item.aimId
         ? allAimServices?.find((s) => s.id === item.id)
         : undefined;
-      const capability = service
-        ? getModelCapability(resolveAIMServiceDisplay(service, aims).tags)
+      // An AIM row whose deployment cannot be found is as unresolved as one
+      // whose model is still loading; only non-AIM inference rows are chat.
+      const capability = item.aimId
+        ? service && getServiceCapability(service)
         : 'chat';
-      // Transcription deployments have no chat surface; omit the chat action.
-      if (capability !== 'transcription') {
+      // Transcription deployments have no chat surface, and an unresolved one
+      // may be transcription; offer chat only for a known chat deployment.
+      if (capability === 'chat') {
         actionsList.push({
           key: 'chat',
           label: t('list.actions.chat.label'),
@@ -609,7 +628,8 @@ const DeployedModels: React.FC = ({}) => {
           },
         });
       }
-      if (item.aimId) {
+      // Connect's snippet depends on the capability, so wait until it resolves.
+      if (item.aimId && capability) {
         actionsList.push({
           key: 'connect',
           label: t('aimCatalog.actions.connect.label', { ns: 'models' }),
@@ -678,6 +698,7 @@ const DeployedModels: React.FC = ({}) => {
     refetchWorkloads();
     refetchModels();
     refetchAimServices();
+    refetchCapabilities();
     // Cluster-catalog models are fetched via per-name useQueries entries; nuking
     // the shared key invalidates every entry so a refetch picks up changes.
     queryClient.invalidateQueries({ queryKey: ['inferenceModel'] });
@@ -689,11 +710,19 @@ const DeployedModels: React.FC = ({}) => {
     isAimsLoading ||
     isAimServicesLoading;
 
+  // Deployments that could not be read must not be shown as no deployments.
+  const loadError = isWorkloadsError
+    ? workloadsError
+    : isAimServicesError
+      ? aimServicesError
+      : null;
+
   const isFetching =
     isWorkloadsRefetching ||
     isModelsRefetching ||
     isAimServicesRefetching ||
-    isAimsFetching;
+    isAimsFetching ||
+    isCapabilityFetching;
 
   return (
     <div className="flex flex-col w-full" data-testid="deployed-models">
@@ -705,19 +734,27 @@ const DeployedModels: React.FC = ({}) => {
         onRefresh={handleRefresh}
         updatedTimestamp={dataUpdatedAt}
       />
-      <ClientSideDataTable
-        data={tableRows}
-        className="flex-1 overflow-y-auto"
-        columns={columns}
-        rowActions={actions}
-        defaultSortByField={WorkloadsTableFields.CREATED_AT}
-        defaultSortDirection={SortDirection.DESC}
-        translation={t}
-        customRenderers={customRenderers}
-        isLoading={isDataLoading}
-        isFetching={isFetching}
-        idKey={'id'}
-      />
+      {loadError ? (
+        <ErrorMessage
+          code={ErrorCodes.FETCH_FAILED}
+          message={loadError.message}
+          onRefresh={handleRefresh}
+        />
+      ) : (
+        <ClientSideDataTable
+          data={tableRows}
+          className="flex-1 overflow-y-auto"
+          columns={columns}
+          rowActions={actions}
+          defaultSortByField={WorkloadsTableFields.CREATED_AT}
+          defaultSortDirection={SortDirection.DESC}
+          translation={t}
+          customRenderers={customRenderers}
+          isLoading={isDataLoading}
+          isFetching={isFetching}
+          idKey={'id'}
+        />
+      )}
       <ConfirmationModal
         isOpen={isDeleteWorkloadModalOpen}
         onConfirm={() =>

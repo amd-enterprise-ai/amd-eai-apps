@@ -19,7 +19,7 @@ Resource            resources/airm_projects.resource
 Suite Setup         Initialize Dataset UI Suite
 Suite Teardown      Clean Up Dataset UI Suite
 Test Setup          Open test browser
-Test Teardown       Close test browser
+Test Teardown       Tear down dataset test
 
 
 *** Test Cases ***
@@ -34,7 +34,7 @@ Dataset uploaded through UI appears in dataset list
     And user is on datasets page
     When user uploads a dataset through the UI
     Then the uploaded dataset should appear in the dataset list
-    [Teardown]    Run Keywords    Track UI uploaded dataset for cleanup    AND    Close test browser
+    [Teardown]    Run Keywords    Track UI uploaded dataset for cleanup    AND    Tear down dataset test
 
 Datasets page displays all datasets with metadata
     [Documentation]    Verify that the datasets page lists existing datasets showing their
@@ -69,6 +69,7 @@ Download indicator appears when dataset download starts
     And user is logged in
     And project "${TEST_PROJECT}[name]" is selected
     And user is on datasets page
+    And Dataset downloads are slow to start
     When user triggers download for dataset "${TEST_DATASET}[name]"
     Then download indicator should be in preparing state
 
@@ -84,6 +85,7 @@ Download indicator can be manually dismissed during preparing state
     And user is logged in
     And project "${TEST_PROJECT}[name]" is selected
     And user is on datasets page
+    And Dataset downloads are slow to start
     And user triggers download for dataset "${TEST_DATASET}[name]"
     And download indicator should be in preparing state
     When user dismisses the download indicator
@@ -115,6 +117,7 @@ Download indicator auto-dismisses after download completes
     And user is logged in
     And project "${TEST_PROJECT}[name]" is selected
     And user is on datasets page
+    And Dataset downloads are slow to start
     When user triggers download for dataset "${TEST_DATASET}[name]"
     Then download indicator should be in preparing state
     And download indicator should be in done state
@@ -128,9 +131,3 @@ Initialize Dataset UI Suite
 
     @{empty_list}=    Create List
     Set Suite Variable    ${CREATED_DATASET_IDS}    ${empty_list}
-
-Clean Up Dataset UI Suite
-    [Documentation]    Deletes all datasets and projects created during this suite.
-
-    Clean Up Dataset Test Resources
-    Clean Up All Created Projects

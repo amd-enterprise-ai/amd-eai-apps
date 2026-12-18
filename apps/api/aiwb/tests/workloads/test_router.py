@@ -243,8 +243,8 @@ def test_list_workloads_rejects_invalid_page_size() -> None:
             params={"pageSize": 101},
         )
 
-    assert too_small.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
-    assert too_large.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert too_small.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert too_large.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies(SESSION_OVERRIDES)
@@ -312,7 +312,7 @@ def test_chattable_filter_is_removed() -> None:
     with TestClient(app) as client:
         response = client.get("/v1/projects/test-project/workloads/chattable")
 
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies(SESSION_OVERRIDES)
@@ -575,7 +575,7 @@ def test_get_workload_metrics_invalid_metric_name() -> None:
         )
 
     # FastAPI should return 422 for invalid enum value
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies(PROMETHEUS_OVERRIDES)
@@ -748,7 +748,7 @@ def test_endpoint_invalid_uuid_format() -> None:
     with TestClient(app) as client:
         # Test GET workload endpoint
         response = client.get(f"/v1/projects/test-project/workloads/{invalid_uuid}")
-        assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+        assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
         assert "detail" in response.json()
 
 
@@ -882,7 +882,7 @@ def test_list_workloads_invalid_status_filter() -> None:
         )
 
     # FastAPI should return 422 for invalid enum value
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
     assert "detail" in response.json()
 
 
@@ -902,7 +902,7 @@ def test_metrics_invalid_datetime_format() -> None:
         )
 
     # FastAPI should return 422 for validation errors
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
     assert "detail" in response.json()
 
     with TestClient(app) as client:
@@ -916,7 +916,7 @@ def test_metrics_invalid_datetime_format() -> None:
         )
 
     # FastAPI should return 422 for validation errors
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
     assert "detail" in response.json()
 
 
@@ -1237,11 +1237,11 @@ def test_stream_workload_logs_delay_validation(mock_get_workload: AsyncMock) -> 
     with TestClient(app) as client:
         # Test delay too low
         response = client.get(f"/v1/projects/test-project/workloads/{workload_id}/logs/stream", params={"delay": 0})
-        assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+        assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
         # Test delay too high
         response = client.get(f"/v1/projects/test-project/workloads/{workload_id}/logs/stream", params={"delay": 31})
-        assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+        assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
         # Verify get_workload was never called for invalid requests
         mock_get_workload.assert_not_called()
@@ -1325,7 +1325,7 @@ def test_stream_workload_logs_invalid_start_time(mock_get_workload: AsyncMock) -
         )
 
     # FastAPI returns 422 for validation errors
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 # ============================================================================
@@ -1479,13 +1479,13 @@ def test_get_project_workload_metrics_invalid_pagination() -> None:
                 "/v1/projects/test-namespace/workloads/metrics",
                 params={"page": 0},
             )
-            assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+            assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
             response = client.get(
                 "/v1/projects/test-namespace/workloads/metrics",
                 params={"pageSize": 0},
             )
-            assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+            assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 def test_get_project_metric() -> None:

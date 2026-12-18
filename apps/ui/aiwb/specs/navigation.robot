@@ -55,7 +55,7 @@ Selecting AIM catalog opens the catalog
     When user selects AIM Catalog from Models in the menu
     Then AIM catalog should be shown
     And Models menu group should be expanded
-    And AIM catalog should be highlighted in the menu
+    And AIM Catalog should be highlighted in the menu
 
 Tabbing past a collapsed menu group skips its hidden sub-items
     [Tags]    ui    navigation    models    accessibility    smoke
@@ -120,16 +120,16 @@ Datasets shows the Fine-tuning group it belongs to
     Then Datasets should be shown
     And the page location should be shown as    Fine-tuning    Datasets
 
-Fine-tune models shows the Fine-tuning group it belongs to
+Fine-tuned models shows the Fine-tuning group it belongs to
     [Tags]    ui    navigation    fine-tuning    models    smoke
 
     Given a ready project with user access exists
     And user is logged in
     And project "${TEST_PROJECT}[name]" is selected
     And user is on the dashboard page
-    When user selects Fine-tune models in the menu
-    Then Fine-tune models should be shown
-    And the page location should be shown as    Fine-tuning    Fine-tune models
+    When user selects Fine-tuned models in the menu
+    Then Fine-tuned models should be shown
+    And the page location should be shown as    Fine-tuning    Fine-tuned models
 
 Hovering the collapsed menu reveals it without moving the page
     [Tags]    ui    navigation    smoke
@@ -151,7 +151,7 @@ Selected item fits within the collapsed menu
     And user is logged in
     And project "${TEST_PROJECT}[name]" is selected
     And user is on the dashboard page
-    When user selects Chat in the menu
+    When user opens Chat from the menu
     And the menu is collapsed
     Then the selected menu item should fit within the collapsed menu
 

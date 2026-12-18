@@ -35,6 +35,7 @@ func setupReconciler(objs ...client.Object) *Reconciler {
 
 func setupReconcilerWithPublisher(publisher messaging.MessagePublisher, objs ...client.Object) *Reconciler {
 	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
 	_ = appsv1.AddToScheme(scheme)
 
 	fakeClient := fake.NewClientBuilder().

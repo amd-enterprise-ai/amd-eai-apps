@@ -130,9 +130,13 @@ async def get_session() -> AsyncGenerator[AsyncSession]:
     """
     FastAPI dependency that provides a database session with transaction management.
 
+    Declare it with ``scope="function"``. A yield dependency's exit code otherwise runs after the
+    response has been sent, so the client is told a write succeeded before it is committed: a
+    follow-up request can miss the row, and a commit that fails is reported as success.
+
     Usage:
         @router.post("/workloads")
-        async def create(session: AsyncSession = Depends(get_session)):
+        async def create(session: AsyncSession = Depends(get_session, scope="function")):
             ...
     """
     async with session_scope() as session:

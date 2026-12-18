@@ -12,17 +12,21 @@ import { useRouter } from 'next/router';
 
 import nextI18NextConfig from '../next-i18next.config.js';
 
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 
 import { AppLayout } from '@amdenterpriseai/layouts';
 import { SystemToastContainer } from '@amdenterpriseai/components';
 import { useAirmLinkMenuItem } from '@/hooks/useAirmLinkMenuItem';
+import { LoraUploadIndicator } from '@/components/features/loras/LoraUploadIndicator';
 import { PageErrorHandler } from '@/components/shared/PageErrorHandler/PageErrorHandler';
+import { LoraUploadsProvider } from '@/contexts/LoraUploadsContext';
 import { ProjectProvider, useProject } from '@/contexts/ProjectContext';
 
 import '@/styles/globals.css';
-import { aiWorkbenchMenuItems } from '@amdenterpriseai/utils/app';
-import { WithDocumentationLink } from '@amdenterpriseai/utils/app';
+import {
+  aiWorkbenchMenuItems,
+  DOCS_WORKBENCH_INDEX,
+} from '@amdenterpriseai/utils/app';
 import {
   ProjectSelect,
   ProjectSelectPrompt,
@@ -32,7 +36,7 @@ function AppContent({
   Component,
   pageProps,
 }: {
-  Component: AppProps['Component'] & WithDocumentationLink;
+  Component: AppProps['Component'];
   pageProps: Record<string, unknown>;
 }) {
   const router = useRouter();
@@ -62,8 +66,9 @@ function AppContent({
         }
         menuItems={menuItems}
         toolbarEndContent={<ProjectSelect />}
+        toolbarActionsContent={<LoraUploadIndicator />}
         appTitle="sections.aiWorkbench.title"
-        documentationHref={Component.documentationLink}
+        documentationHref={DOCS_WORKBENCH_INDEX}
         additionalMenuItems={additionalMenuItems}
         projectPrefix={project}
       >
@@ -79,13 +84,19 @@ function AppContent({
 }
 
 function App({ Component, pageProps: { session, ...pageProps } }: AppProps) {
-  const queryClient = new QueryClient();
+  // A lazy initializer keeps one client for the mounted app. App re-renders on every
+  // client-side navigation, and a new client per render would orphan the cache that
+  // long-running upload completion callbacks invalidate, and drop the install configuration
+  // the menu waits for.
+  const [queryClient] = useState(() => new QueryClient());
 
   return (
     <SessionProvider session={session} refetchInterval={10 * 60}>
       <QueryClientProvider client={queryClient}>
         <ProjectProvider>
-          <AppContent Component={Component} pageProps={pageProps} />
+          <LoraUploadsProvider>
+            <AppContent Component={Component} pageProps={pageProps} />
+          </LoraUploadsProvider>
         </ProjectProvider>
       </QueryClientProvider>
     </SessionProvider>

@@ -40,7 +40,9 @@ Library             Collections
 Library             RequestsLibrary
 
 Suite Setup         Initialize AIMS API key test environment
-Suite Teardown      Clean Up All Tracked Resources
+Suite Teardown      Run Keywords    AIM deployments created by this suite are removed
+...                 AND    Clean Up All Tracked Resources
+...                 AND    Release quota held by shared projects
 
 
 *** Test Cases ***
@@ -81,7 +83,7 @@ Revoke api key
     ...    1. Create API key
     ...    2. Revoke key
     ...    3. Verify key is revoked (deleted from system)
-    [Tags]    api-keys    revoke    management
+    [Tags]    api-keys    revoke    management    pr-smoke
 
     Given a ready project with user access exists
     And user is authenticated
@@ -89,6 +91,16 @@ Revoke api key
     When api key is revoked
     Then revocation should succeed
     And key status should show as revoked
+
+Usage metrics are reported for an api key
+    [Documentation]    A user can view request and token usage statistics for a newly created API key.
+    [Tags]    api-keys    metrics    usage
+
+    Given a ready project with user access exists
+    And user is authenticated
+    And api key exists for user
+    When usage metrics are requested for the api key
+    Then usage metrics should be reported for the api key
 
 # Phase 2 — Single AIM (deployed once, reused by all)
 
@@ -103,7 +115,7 @@ Assign api key to deployed AIMS model
     ...    1. Deploy a test AIMS model
     ...    2. Assign API key to AIMS model
     ...    3. Verify key-model mapping
-    [Tags]    api-keys    assign    aims    gpu
+    [Tags]    api-keys    assign    aims    requires-gpu    needs-aim-images    requires-gpu-unallocated:1
 
     Given a ready project with user access exists
     And the project has GPU quota available
@@ -126,7 +138,7 @@ Manage api key model bindings
     ...    1. Create key — verify groups is initially empty
     ...    2. Bind to running AIM via PATCH aimIds — verify AIM appears in groups
     ...    3. Unbind (set aimIds=[]) — verify groups is empty again
-    [Tags]    api-keys    bindings    management    gpu
+    [Tags]    api-keys    bindings    management    requires-gpu    needs-aim-images    requires-gpu-unallocated:1
 
     Given a ready project with user access exists
     And the project has GPU quota available
@@ -147,7 +159,7 @@ Access AIMS model with valid api key
     ...    1. Deploy AIMS model with API key assigned
     ...    2. Make request to AIMS model with API key
     ...    3. Verify successful access
-    [Tags]    api-keys    access    aims    positive    gpu
+    [Tags]    api-keys    access    aims    positive    requires-gpu    needs-aim-images    requires-gpu-unallocated:1
 
     Given a ready project with user access exists
     And the project has GPU quota available
@@ -171,7 +183,7 @@ Access AIMS model with invalid api key
     ...    2. Prove model is reachable with a valid key (guards against spurious 404)
     ...    3. Make request with INVALID API key
     ...    4. Verify request fails with 401/403/404 (access denied)
-    [Tags]    api-keys    access    aims    negative    gpu
+    [Tags]    api-keys    access    aims    negative    requires-gpu    needs-aim-images    requires-gpu-unallocated:1
 
     Given a ready project with user access exists
     And the project has GPU quota available
@@ -191,7 +203,7 @@ Access AIMS model without api key
     ...    1. Deploy AIMS model with API key assigned
     ...    2. Make request to AIMS model without any API key
     ...    3. Verify the request is rejected as unauthorized
-    [Tags]    api-keys    access    aims    negative    gpu
+    [Tags]    api-keys    access    aims    negative    requires-gpu    needs-aim-images    requires-gpu-unallocated:1
 
     Given a ready project with user access exists
     And the project has GPU quota available
@@ -200,9 +212,21 @@ Access AIMS model without api key
     Then request should be rejected as unauthorized
     And error message should indicate missing api key
 
+Api key usage metrics increase after gateway traffic
+    [Documentation]    An API key's usage metrics (requests and input/output tokens) go up
+    ...    after chat requests are made with that key.
+    [Tags]    api-keys    metrics    aims    requires-gpu    needs-aim-images    requires-gpu-unallocated:1
+
+    Given a ready project with user access exists
+    And the project has GPU quota available
+    And an AIM model is running with api key
+    And a warm-up chat request is already visible in the api key usage metrics
+    When 3 chat requests are made with the api key
+    Then the api key usage metrics should reflect the requests
+
 Assign multiple keys to single AIMS model
     [Documentation]    Verify that multiple API keys can be assigned to one AIMS model
-    [Tags]    api-keys    assign    aims    multiple    gpu
+    [Tags]    api-keys    assign    aims    multiple    requires-gpu    needs-aim-images    requires-gpu-unallocated:1
 
     Given a ready project with user access exists
     And the project has GPU quota available
@@ -251,7 +275,7 @@ Access AIMS model with revoked api key
     ...    The gateway returns 404 for unknown credentials (revoked or never-existed keys)
     ...    to avoid leaking whether a key ever existed. 401/403 may still be observed
     ...    depending on which enforcement layer rejects the request.
-    [Tags]    api-keys    access    aims    negative    revoke    gpu
+    [Tags]    api-keys    access    aims    negative    revoke    requires-gpu    needs-aim-images    requires-gpu-unallocated:1
 
     Given a ready project with user access exists
     And the project has GPU quota available
@@ -267,7 +291,7 @@ Model redeployment preserves key but breaks binding
     [Documentation]    Verify that AIM redeployment breaks the key-to-model binding.
     ...    Redeployment creates a new AIM (new workload id). The key remains bound to
     ...    the OLD id, so the binding is stale.
-    [Tags]    api-keys    deployment    mapping    aims    gpu
+    [Tags]    api-keys    deployment    mapping    aims    requires-gpu    needs-aim-images    requires-gpu-unallocated:1
 
     Given a ready project with user access exists
     And the project has GPU quota available
@@ -292,7 +316,7 @@ Remove AIMS model with active key mapping
     ...
     ...    Note: Known limitation - API key cleanup after AIM deletion may have edge cases.
     ...    This is tracked for future improvements.
-    [Tags]    api-keys    deployment    aims    cleanup    gpu
+    [Tags]    api-keys    deployment    aims    cleanup    requires-gpu    needs-aim-images    requires-gpu-unallocated:1
 
     Given a ready project with user access exists
     And the project has GPU quota available
@@ -319,7 +343,7 @@ Inference is authorized per model when two AIMs share the workloads host
     ...    The test deliberately deploys a second AIM so that both AIMs are live on
     ...    the workloads.* hostname simultaneously — the bug only manifests when
     ...    cluster-auth has two HTTPRoute candidates for the same hostname.
-    [Tags]    api-keys    inference    negative    positive    gpu
+    [Tags]    api-keys    inference    negative    positive    requires-gpu    requires-gpu-total:2    needs-aim-images    requires-gpu-unallocated:2
 
     Given a ready project with user access exists
     And the project has GPU quota available

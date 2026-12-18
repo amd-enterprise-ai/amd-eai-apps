@@ -5,12 +5,12 @@
 import {
   act,
   fireEvent,
-  prettyDOM,
   render,
   screen,
   waitFor,
   within,
 } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { AssignOrgSecretToProject } from '@/components/features/secrets';
 import { SecretScope } from '@/types/enums/secrets';
 import { SecretStatus } from '@/types/enums/secrets';
@@ -339,6 +339,36 @@ describe('AssignOrgSecretToProject', () => {
     expect(
       screen.getByText(`secretStatus.${SecretStatus.SYNCED}`),
     ).toBeInTheDocument();
+  });
+
+  it('shows the status reason when the selected secret status is clicked', async () => {
+    const mockSecrets = generateMockSecrets(1);
+    mockSecrets[0].scope = SecretScope.ORGANIZATION;
+    mockSecrets[0].status = SecretStatus.SYNCED;
+    mockSecrets[0].statusReason = 'sync failed';
+    mockSecrets[0].projectSecrets = [];
+
+    (fetchSecrets as Mock).mockResolvedValueOnce({ data: mockSecrets });
+
+    act(() => {
+      renderComponent();
+    });
+
+    await waitFor(() => {
+      expect(
+        screen.getByText('form.assignOrgSecret.title'),
+      ).toBeInTheDocument();
+      expect(fetchSecrets).toHaveBeenCalledTimes(1);
+    });
+
+    await selectSecretByName('My Secret 1');
+    expect(screen.queryByText('sync failed')).not.toBeInTheDocument();
+
+    await userEvent.click(
+      screen.getByText(`secretStatus.${SecretStatus.SYNCED}`),
+    );
+
+    expect(await screen.findByText('sync failed')).toBeInTheDocument();
   });
 
   it('should call assign with correct payload', async () => {

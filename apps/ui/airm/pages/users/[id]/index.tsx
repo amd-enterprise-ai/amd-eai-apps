@@ -17,10 +17,6 @@ import { getProjects } from '@/services/server';
 import { getUser } from '@/services/server';
 
 import { APIRequestError } from '@amdenterpriseai/utils/app';
-import {
-  DOCS_RESOURCE_MANAGER_BASE,
-  WithDocumentationLink,
-} from '@amdenterpriseai/utils/app';
 import { authOptions } from '@amdenterpriseai/utils/server';
 
 import { ProjectWithResourceAllocation } from '@/types/projects';
@@ -45,10 +41,7 @@ interface Props {
   projects: ProjectWithResourceAllocation[];
 }
 
-const UserPage: React.FC<Props> & WithDocumentationLink = ({
-  user,
-  projects,
-}) => {
+const UserPage: React.FC<Props> = ({ user, projects }) => {
   const router = useRouter();
   const { id } = router.query;
   const { t } = useTranslation(translationKeySet);
@@ -83,16 +76,16 @@ const UserPage: React.FC<Props> & WithDocumentationLink = ({
         firstName: z
           .string()
           .trim()
-          .min(2, t('detail.form.firstName.validation.length') || '')
-          .max(64, t('detail.form.firstName.validation.length') || '')
-          .nonempty(t('detail.form.firstName.validation.required') || ''),
+          .min(2, t('detail.form.firstName.validation.length'))
+          .max(64, t('detail.form.firstName.validation.length'))
+          .nonempty(t('detail.form.firstName.validation.required')),
         lastName: z
           .string()
           .trim()
-          .min(2, t('detail.form.lastName.validation.length') || '')
-          .max(64, t('detail.form.lastName.validation.length') || '')
-          .nonempty(t('detail.form.lastName.validation.required') || ''),
-        email: z.string().email(t('detail.form.email.validation.format') || ''),
+          .min(2, t('detail.form.lastName.validation.length'))
+          .max(64, t('detail.form.lastName.validation.length'))
+          .nonempty(t('detail.form.lastName.validation.required')),
+        email: z.string().email(t('detail.form.email.validation.format')),
       }),
     [t],
   );
@@ -126,8 +119,8 @@ const UserPage: React.FC<Props> & WithDocumentationLink = ({
                     lastName: (data.lastName as string).trim(),
                   })
                 }
-                submitButtonText={t('detail.form.actions.submit') || ''}
-                resetButtonText={t('detail.form.actions.reset') || ''}
+                submitButtonText={t('detail.form.actions.submit')}
+                resetButtonText={t('detail.form.actions.reset')}
                 renderFields={(form) => (
                   <div className="flex flex-col gap-4">
                     <div className="flex gap-4 w-full">
@@ -190,8 +183,6 @@ const UserPage: React.FC<Props> & WithDocumentationLink = ({
   );
 };
 
-UserPage.documentationLink = `${DOCS_RESOURCE_MANAGER_BASE}/users/manage-users.html`;
-
 export default UserPage;
 
 export const getServerSideProps = async (context: any) => {
@@ -216,7 +207,8 @@ export const getServerSideProps = async (context: any) => {
         href: '/users',
       },
       {
-        title: `${userResponse?.firstName} ${userResponse?.lastName}` || '',
+        title:
+          `${userResponse?.firstName ?? ''} ${userResponse?.lastName ?? ''}`.trim(),
       },
     ];
 

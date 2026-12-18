@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 from kubernetes_asyncio.client import ApiException, V1ConfigMap, V1ObjectMeta, V1Secret
+from tenacity import wait_none
 
 from api_common.exceptions import (
     ExternalServiceError,
@@ -23,6 +24,8 @@ from api_common.secrets import SecretUseCase
 from app.aims.crds import AIMProfileResource
 from app.custom_models.constants import (
     AIM_DEPLOYMENT_IMAGE_REF_ANNOTATION,
+    HF_CONNECT_ATTEMPTS,
+    HF_CONNECT_RETRY_MAX_WAIT_SECONDS,
     HF_MAX_RESPONSE_BYTES,
     SOURCE_METADATA_MAX_BYTES,
 )
@@ -30,6 +33,7 @@ from app.custom_models.schemas import PreviewRequest
 from app.custom_models.service import (
     _fetch_hub_model,
     _profile_resource_to_manifest_document,
+    _stream_hub_response,
     finalize_aim_profile_for_onboarded_model,
     preview_model_source,
 )
@@ -1379,6 +1383,87 @@ async def test_fetch_hub_model_timeout_raises_external_service_error() -> None:
             await _fetch_hub_model("org/model", "main", None)
 
 
+def _mock_hub_client_failing_then(responses: list) -> MagicMock:  # type: ignore[type-arg]
+    """An httpx.AsyncClient whose ``stream`` raises or yields each entry of ``responses`` in turn."""
+    mock_client = MagicMock(spec=httpx.AsyncClient)
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=False)
+    mock_client.stream = MagicMock(side_effect=responses)
+    return mock_client
+
+
+def _hub_stream_ctx(status_code: int, body: bytes) -> MagicMock:
+    async def _aiter_bytes():
+        yield body
+
+    mock_response = MagicMock(spec_set=["status_code", "aiter_bytes"])
+    mock_response.status_code = status_code
+    mock_response.aiter_bytes = MagicMock(side_effect=_aiter_bytes)
+    ctx = MagicMock(spec_set=["__aenter__", "__aexit__"])
+    ctx.__aenter__ = AsyncMock(return_value=mock_response)
+    ctx.__aexit__ = AsyncMock(return_value=False)
+    return ctx
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "connect_failure",
+    [httpx.ConnectTimeout("connect timeout"), httpx.ConnectError("refused"), httpx.PoolTimeout("pool")],
+)
+async def test_fetch_hub_model_recovers_from_a_transient_connect_failure(connect_failure: Exception) -> None:
+    """A Hub connection that fails once and then succeeds is answered, not reported as a 502."""
+    mock_client = _mock_hub_client_failing_then([connect_failure, _hub_stream_ctx(200, b'{"id": "org/model"}')])
+    with (
+        patch("httpx.AsyncClient", return_value=mock_client),
+        patch.object(_stream_hub_response.retry, "wait", wait_none()),
+    ):
+        payload = await _fetch_hub_model("org/model", "main", None)
+    assert payload == {"id": "org/model"}
+    assert mock_client.stream.call_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("connect_failure", "message"),
+    [
+        (httpx.ConnectTimeout("connect timeout"), "Timed out"),
+        (httpx.PoolTimeout("pool"), "Timed out"),
+        (httpx.ConnectError("refused"), "Network error .*ConnectError"),
+    ],
+)
+async def test_fetch_hub_model_gives_up_after_repeated_connect_failures(
+    connect_failure: Exception, message: str
+) -> None:
+    mock_client = _mock_hub_client_failing_then([connect_failure] * HF_CONNECT_ATTEMPTS)
+    with (
+        patch("httpx.AsyncClient", return_value=mock_client),
+        patch.object(_stream_hub_response.retry, "wait", wait_none()),
+    ):
+        with pytest.raises(ExternalServiceError, match=message):
+            await _fetch_hub_model("org/model", "main", None)
+    assert mock_client.stream.call_count == HF_CONNECT_ATTEMPTS
+
+
+def test_hub_connect_retry_backoff_is_capped() -> None:
+    """Raising the attempt count must not let the wait between attempts grow without bound."""
+    wait = _stream_hub_response.retry.wait
+    waits = [wait(MagicMock(spec_set=["attempt_number"], attempt_number=n)) for n in range(1, 20)]
+    assert max(waits) == HF_CONNECT_RETRY_MAX_WAIT_SECONDS
+
+
+@pytest.mark.asyncio
+async def test_fetch_hub_model_does_not_retry_a_read_timeout() -> None:
+    """A read timeout means the Hub already received the request, so it is reported, not repeated."""
+    mock_client = _mock_hub_client_failing_then([httpx.ReadTimeout("read timeout"), _hub_stream_ctx(200, b"{}")])
+    with (
+        patch("httpx.AsyncClient", return_value=mock_client),
+        patch.object(_stream_hub_response.retry, "wait", wait_none()),
+    ):
+        with pytest.raises(ExternalServiceError, match="Timed out"):
+            await _fetch_hub_model("org/model", "main", None)
+    assert mock_client.stream.call_count == 1
+
+
 @pytest.mark.asyncio
 async def test_fetch_hub_model_request_error_does_not_leak_token_repr() -> None:
     """When httpx raises a RequestError the user-facing message must not contain the token."""
@@ -1386,7 +1471,10 @@ async def test_fetch_hub_model_request_error_does_not_leak_token_repr() -> None:
     mock_client.__aenter__ = AsyncMock(return_value=mock_client)
     mock_client.__aexit__ = AsyncMock(return_value=False)
     mock_client.stream = MagicMock(side_effect=httpx.ConnectError("boom token=hf_secret"))
-    with patch("httpx.AsyncClient", return_value=mock_client):
+    with (
+        patch("httpx.AsyncClient", return_value=mock_client),
+        patch.object(_stream_hub_response.retry, "wait", wait_none()),
+    ):
         with pytest.raises(ExternalServiceError) as exc_info:
             await _fetch_hub_model("org/model", "main", "hf_secret")
     assert "hf_secret" not in str(exc_info.value)

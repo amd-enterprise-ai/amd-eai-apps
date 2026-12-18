@@ -10,15 +10,11 @@ import {
   aiwbDocumentationMapping,
   RelevantDocs,
 } from '@amdenterpriseai/components';
-import {
-  DOCS_WORKBENCH_BASE,
-  type WithDocumentationLink,
-} from '@amdenterpriseai/utils/app';
 
 import FineTuneModels from '@/components/features/models/FineTuneModels';
 import { buildPageBreadcrumb } from '@/lib/app/breadcrumbs';
 
-const FineTuningModelsPage: React.FC & WithDocumentationLink = () => (
+const FineTuningModelsPage: React.FC = () => (
   <div className="min-h-full flex flex-col w-full">
     <FineTuneModels />
     <RelevantDocs docs={aiwbDocumentationMapping[AiwbDocsPage.MODELS]} />
@@ -46,7 +42,5 @@ export async function getServerSideProps(context: GetServerSidePropsContext) {
     },
   };
 }
-
-FineTuningModelsPage.documentationLink = `${DOCS_WORKBENCH_BASE}/models.html`;
 
 export default FineTuningModelsPage;

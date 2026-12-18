@@ -21,6 +21,7 @@ from app.secrets.enums import ProjectSecretStatus, SecretKind, SecretScope, Secr
 from app.secrets.messaging import (
     AutoDiscoveredSecretMessage,
     ExternalSecretManifest,
+    KubernetesSecretManifest,
     ProjectSecretsCreateMessage,
     ProjectSecretsUpdateMessage,
 )
@@ -39,6 +40,7 @@ from app.secrets.service import (
     add_organization_secret_assignments,
     create_organization_scoped_secret,
     create_project_scoped_secret,
+    ensure_can_remove_secret_from_projects,
     get_project_secrets_in_project,
     get_secrets_with_assigned_project_secrets,
     register_auto_discovered_secret,
@@ -2137,3 +2139,283 @@ async def test_auto_discovered_secret_deletion_for_nonexistent_secret(db_session
 
     # Should not raise - just logs and returns
     await update_project_secret_status(db_session, env.cluster, delete_msg)
+
+
+@pytest.mark.asyncio
+async def test_submit_delete_secret_unknown_type_raises_validation(db_session: AsyncSession) -> None:
+    _ = await factory.create_basic_test_environment(db_session)
+    with pytest.raises(ValidationException, match="Unknown secret type for deletion"):
+        await submit_delete_secret(db_session, MagicMock(spec=SecretModel), "user@example.com", AsyncMock())
+
+
+@pytest.mark.asyncio
+@patch("app.secrets.service.logger.error")
+async def test_update_project_secret_status_unknown_scope_logs_error(
+    mock_logger_error: MagicMock,
+    db_session: AsyncSession,
+) -> None:
+    env = await factory.create_basic_test_environment(db_session)
+    message = ProjectSecretsUpdateMessage.model_construct(
+        message_type="project_secrets_update",
+        project_secret_id=uuid4(),
+        secret_scope="Unknown",
+        status=ProjectSecretStatus.SYNCED,
+        status_reason=None,
+        updated_at=datetime.now(UTC),
+    )
+
+    await update_project_secret_status(db_session, env.cluster, message)
+    mock_logger_error.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_update_project_secret_status_project_scope_cluster_mismatch_no_update(
+    db_session: AsyncSession,
+) -> None:
+    env1 = await factory.create_basic_test_environment(db_session, cluster_name="cluster-a", project_name="project-a")
+    env2 = await factory.create_basic_test_environment(db_session, cluster_name="cluster-b", project_name="project-b")
+    secret = await factory.create_project_scoped_secret(
+        db_session, env1.project, name="proj-secret", secret_status=SecretStatus.PENDING.value
+    )
+    message = ProjectSecretsUpdateMessage(
+        message_type="project_secrets_update",
+        project_secret_id=secret.id,
+        secret_scope=SecretScope.PROJECT,
+        status=ProjectSecretStatus.SYNCED,
+        status_reason="ok",
+        updated_at=datetime.now(UTC),
+    )
+
+    await update_project_secret_status(db_session, env2.cluster, message)
+    await db_session.refresh(secret)
+    assert secret.status == SecretStatus.PENDING
+
+
+@pytest.mark.asyncio
+async def test_update_project_secret_status_project_scope_updates_non_deleted_status(
+    db_session: AsyncSession,
+) -> None:
+    env = await factory.create_basic_test_environment(db_session)
+    secret = await factory.create_project_scoped_secret(
+        db_session, env.project, name="proj-secret-update", secret_status=SecretStatus.PENDING.value
+    )
+    message = ProjectSecretsUpdateMessage(
+        message_type="project_secrets_update",
+        project_secret_id=secret.id,
+        secret_scope=SecretScope.PROJECT,
+        status=ProjectSecretStatus.SYNCED,
+        status_reason="synced now",
+        updated_at=datetime.now(UTC),
+    )
+
+    await update_project_secret_status(db_session, env.cluster, message)
+    await db_session.refresh(secret)
+    assert secret.status == SecretStatus.SYNCED
+
+
+@pytest.mark.asyncio
+@patch("app.secrets.service.logger.error")
+async def test_update_project_secret_status_org_assignment_not_found_logs_error(
+    mock_logger_error: MagicMock,
+    db_session: AsyncSession,
+) -> None:
+    env = await factory.create_basic_test_environment(db_session)
+    message = ProjectSecretsUpdateMessage(
+        message_type="project_secrets_update",
+        project_secret_id=uuid4(),
+        secret_scope=SecretScope.ORGANIZATION,
+        status=ProjectSecretStatus.SYNCED,
+        status_reason=None,
+        updated_at=datetime.now(UTC),
+    )
+
+    await update_project_secret_status(db_session, env.cluster, message)
+    mock_logger_error.assert_called()
+
+
+@pytest.mark.asyncio
+@patch("app.secrets.service.logger.error")
+async def test_update_project_secret_status_org_assignment_cluster_mismatch_logs_error(
+    mock_logger_error: MagicMock,
+    db_session: AsyncSession,
+) -> None:
+    env1 = await factory.create_basic_test_environment(db_session, cluster_name="cluster-a", project_name="project-a")
+    env2 = await factory.create_basic_test_environment(db_session, cluster_name="cluster-b", project_name="project-b")
+    secret = await factory.create_secret(
+        db_session,
+        name="org-secret-cluster",
+        secret_scope=SecretScope.ORGANIZATION.value,
+        status=SecretStatus.SYNCED.value,
+    )
+    assignment = await factory.create_organization_secret_assignment(db_session, env1.project, secret)
+    message = ProjectSecretsUpdateMessage(
+        message_type="project_secrets_update",
+        project_secret_id=assignment.id,
+        secret_scope=SecretScope.ORGANIZATION,
+        status=ProjectSecretStatus.SYNCED,
+        status_reason=None,
+        updated_at=datetime.now(UTC),
+    )
+
+    await update_project_secret_status(db_session, env2.cluster, message)
+    mock_logger_error.assert_called()
+
+
+@pytest.mark.asyncio
+@patch("app.secrets.service.update_org_assignment_status_in_db")
+async def test_update_project_secret_status_skips_non_terminal_update_while_deleting(
+    mock_update_assignment: AsyncMock,
+    db_session: AsyncSession,
+) -> None:
+    env = await factory.create_basic_test_environment(db_session)
+    secret = await factory.create_secret(
+        db_session,
+        name="org-secret-deleting",
+        secret_scope=SecretScope.ORGANIZATION.value,
+        status=SecretStatus.SYNCED.value,
+    )
+    assignment = await factory.create_organization_secret_assignment(
+        db_session, env.project, secret, status=ProjectSecretStatus.DELETING.value
+    )
+    message = ProjectSecretsUpdateMessage(
+        message_type="project_secrets_update",
+        project_secret_id=assignment.id,
+        secret_scope=SecretScope.ORGANIZATION,
+        status=ProjectSecretStatus.SYNCED,
+        status_reason=None,
+        updated_at=datetime.now(UTC),
+    )
+
+    await update_project_secret_status(db_session, env.cluster, message)
+    mock_update_assignment.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_ensure_can_remove_secret_from_projects_raises_when_storage_depends_on_secret(
+    db_session: AsyncSession,
+) -> None:
+    env = await factory.create_basic_test_environment(db_session)
+    secret = await factory.create_secret(db_session, secret_scope=SecretScope.ORGANIZATION.value)
+    await factory.create_storage_with_project_assignment(
+        db_session,
+        env.project,
+        secret=secret,
+        name="s3-storage-bound",
+    )
+
+    with pytest.raises(ValidationException, match="still referenced by one or more storages"):
+        await ensure_can_remove_secret_from_projects(db_session, [env.project.id], secret.id)
+
+
+@pytest.mark.asyncio
+@patch("app.secrets.service.validate_and_patch_secret_manifest")
+async def test_create_organization_scoped_secret_rejects_non_external_manifest_model(
+    mock_validate_manifest: AsyncMock,
+    db_session: AsyncSession,
+) -> None:
+    _ = await factory.create_basic_test_environment(db_session)
+    secret_in = OrganizationSecretIn(
+        name="org-secret-non-external",
+        type=SecretKind.EXTERNAL_SECRET,
+        scope=SecretScope.ORGANIZATION,
+        manifest="apiVersion: external-secrets.io/v1beta1\nkind: ExternalSecret\nmetadata:\n  name: x",
+        project_ids=[],
+    )
+    mock_validate_manifest.return_value = KubernetesSecretManifest(
+        apiVersion="v1",
+        kind="Secret",
+        metadata=KubernetesMetadata(name="x"),
+        data={"k": "dmFsdWU="},
+    )
+
+    with pytest.raises(ValidationException, match="must be ExternalSecrets"):
+        await create_organization_scoped_secret(db_session, "user@example.com", secret_in, AsyncMock())
+
+
+@pytest.mark.asyncio
+@patch("app.secrets.service.logger.warning")
+@patch("app.secrets.service.get_organization_secret_assignment", return_value=None)
+@patch("app.secrets.service.parse_manifest_yaml_to_model")
+@patch("app.secrets.service.assign_organization_secret_to_projects")
+async def test_add_organization_secret_assignments_skips_publish_when_assignment_not_found(
+    _mock_assign: AsyncMock,
+    _mock_parse_manifest: AsyncMock,
+    _mock_get_assignment: AsyncMock,
+    mock_logger_warning: MagicMock,
+    db_session: AsyncSession,
+) -> None:
+    env = await factory.create_basic_test_environment(db_session)
+    org_secret = await factory.create_secret(
+        db_session,
+        secret_scope=SecretScope.ORGANIZATION.value,
+        status=SecretStatus.UNASSIGNED.value,
+        manifest="apiVersion: external-secrets.io/v1beta1\nkind: ExternalSecret\nmetadata:\n  name: org-secret",
+    )
+    project1 = await factory.create_project(
+        db_session, env.cluster, name="project-ready-1", project_status=ProjectStatus.READY
+    )
+    project2 = await factory.create_project(
+        db_session, env.cluster, name="project-ready-2", project_status=ProjectStatus.READY
+    )
+
+    await add_organization_secret_assignments(
+        db_session,
+        org_secret,
+        [project1.id, project2.id],
+        "user@example.com",
+        AsyncMock(),
+    )
+
+    assert mock_logger_warning.call_count == 2
+
+
+@pytest.mark.asyncio
+@patch("app.secrets.service.get_organization_secret_assignment")
+async def test_remove_organization_secret_assignments_raises_when_assignment_project_not_loaded(
+    mock_get_assignment: AsyncMock,
+    db_session: AsyncSession,
+) -> None:
+    env = await factory.create_basic_test_environment(db_session)
+    org_secret = await factory.create_secret(
+        db_session,
+        secret_scope=SecretScope.ORGANIZATION.value,
+        status=SecretStatus.UNASSIGNED.value,
+    )
+    assignment = MagicMock()
+    assignment.id = uuid4()
+    assignment.project = None
+    mock_get_assignment.return_value = assignment
+
+    with pytest.raises(ValueError, match="data could not be loaded"):
+        await remove_organization_secret_assignments(
+            db_session,
+            org_secret,
+            [env.project.id],
+            AsyncMock(),
+        )
+
+
+@pytest.mark.asyncio
+@patch("app.secrets.service.update_project_scoped_secret_status")
+@patch("app.secrets.service.get_project_scoped_secret")
+async def test_update_project_secret_status_project_scope_same_status_is_noop(
+    mock_get_project_secret: AsyncMock,
+    mock_update_project_secret: AsyncMock,
+    db_session: AsyncSession,
+) -> None:
+    env = await factory.create_basic_test_environment(db_session)
+    secret = await factory.create_project_scoped_secret(
+        db_session, env.project, name="noop-secret", secret_status=SecretStatus.SYNCED.value
+    )
+    mock_get_project_secret.return_value = secret
+    message = ProjectSecretsUpdateMessage(
+        message_type="project_secrets_update",
+        project_secret_id=secret.id,
+        secret_scope=SecretScope.PROJECT,
+        status=ProjectSecretStatus.SYNCED,
+        status_reason=None,
+        updated_at=datetime.now(UTC),
+    )
+
+    await update_project_secret_status(db_session, env.cluster, message)
+    mock_update_project_secret.assert_not_called()

@@ -14,6 +14,10 @@ Resource            resources/aiwb_adapter_serving.resource
 Resource            resources/aiwb_aims.resource
 Resource            resources/aiwb_secrets.resource
 Library             TestPrefix
+Library             libraries/VersionDefault.py
+Library             libraries/DeployWizardAimSelector.py
+Library             libraries/E2EResilience.py
+Library             libraries/AimDisplayName.py
 
 
 *** Variables ***
@@ -31,6 +35,16 @@ User is on models page
 
     Navigate to models page    ${UI_BASE_URL}    ${TEST_PROJECT}[name]
 
+User retries loading the catalog
+    [Documentation]    Uses the catalog's retry action after a failed load.
+
+    Click retry in    ${AIM_CATALOG_SELECTOR}
+
+User retries loading deployed models
+    [Documentation]    Uses the Deployed Models retry action after a failed load.
+
+    Click retry in    ${DEPLOYED_MODELS_SELECTOR}
+
 User is on deployed models page
     [Documentation]    Navigates to the Deployed Models tab on the models page.
     ...                Expects ${UI_BASE_URL} and ${TEST_PROJECT} to be set.
@@ -42,6 +56,46 @@ An image pull secret "${name}" exists in the project
     ...                Sets: TEST_AIWB_SECRET_NAME (display name), TEST_AIWB_SECRET_K8S_NAME
 
     A secret "${name}" with use case "ImagePullSecret" is created via AIWB
+
+A model with two openly deployable versions exists
+    [Documentation]    Selects a catalog model offering two Ready versions that need no
+    ...                HuggingFace token and each publish Ready serving profiles of their own,
+    ...                so the deploy wizard can tell what each version is tuned for.
+    ...                Sets: TEST_AIM_VERSIONS (both resource names), TEST_AIM_NAME and TEST_AIM
+    ...                from the first version, and TEST_AIM_DISPLAY_NAME as the catalog card's
+    ...                title, which follows the model's latest release rather than either version.
+
+    ${aims_list}=    All Ready AIMs
+    ${profiles}=    All inference profiles
+    ${model}=    Find aim versions with their own profiles    ${aims_list}    ${profiles}
+    Should Not Be Equal    ${model}    ${None}
+    ...    msg=No catalog model with a Ready release has two Ready, ungated versions that each publish a Ready profile labelled with their name.
+    VAR    ${TEST_AIM_VERSIONS}    ${model}[versions]    scope=TEST
+    Select AIM    ${model}[versions][0]
+    VAR    ${TEST_AIM_DISPLAY_NAME}    ${model}[card_title]    scope=TEST
+
+# Test clusters do not reliably carry a model with these profile mixes, so the keywords below
+# shape them from a real model in the user's browser only (serving_profiles.js); the cluster
+# and other users keep seeing the published profiles.
+
+The model is only tuned for ${metric}
+    [Documentation]    Every serving profile the user's browser sees publishes only ${metric}
+    ...                ("latency" or "throughput") as its performance metric.
+
+    serveProfilesWithMetric    ${EMPTY}    ${metric}
+
+The model is tuned for neither latency nor throughput
+    [Documentation]    No serving profile the user's browser sees publishes a performance metric.
+
+    serveProfilesWithMetric    ${EMPTY}    ${EMPTY}
+
+Its ${ordinal:first|second} version is only tuned for ${metric}
+    [Documentation]    Every serving profile one of the model's versions publishes reports only
+    ...                ${metric} as its performance metric, in the user's browser.
+    ...                Requires: TEST_AIM_VERSIONS
+
+    VAR    ${index}    ${{ ['first', 'second'].index($ordinal) }}
+    serveProfilesWithMetric    ${TEST_AIM_VERSIONS}[${index}]    ${metric}
 
 # =============================================================================
 # When keywords (actions)
@@ -59,6 +113,15 @@ User deploys "${aim_name}" with image pull secret "${secret_name}"
     Select deploy wizard image pull secret    ${display_name}
     Advance deploy wizard to review and submit
     The deployment created through the wizard is tracked
+
+User opens deploy wizard for the model
+    [Documentation]    Opens the deploy wizard from the catalog card of the model an earlier step
+    ...                chose.
+    ...                Requires: TEST_AIM_DISPLAY_NAME
+
+    ${aim_name}=    Get Variable Value    ${TEST_AIM_DISPLAY_NAME}    ${None}
+    Should Not Be Empty    ${aim_name}    msg=No model chosen yet: an earlier Given step must pick one.
+    User opens deploy wizard for "${aim_name}"
 
 User opens deploy wizard for "${aim_name}"
     [Documentation]    Clicks the Deploy button on a specific AIM card.
@@ -92,7 +155,7 @@ User filters catalog by accelerator "${label}"
 User expands advanced profile parameters in the deploy wizard
     [Documentation]    Navigates to the performance step and expands advanced profile parameters.
 
-    Click deploy wizard next
+    User continues to the deployment step in the deploy wizard
     Expand advanced profile parameters
 
 User selects deploy precision override "${precision}"
@@ -105,6 +168,27 @@ User completes the performance step in the deploy wizard
     ...                its collapsed summary is rendered.
 
     Click deploy wizard next
+
+User continues to the deployment step in the deploy wizard
+    [Documentation]    Advances the deploy wizard from the Model step to the Deployment step,
+    ...                where the performance metric is chosen, passing personalization for
+    ...                versions that offer it.
+
+    Advance until    Click deploy wizard next    Deploy wizard performance modes should be visible
+
+User picks the ${ordinal:first|second} version in the deploy wizard
+    [Documentation]    Chooses one of the model's versions on the deploy wizard's Model step.
+    ...                Requires: TEST_AIM_VERSIONS
+
+    VAR    ${index}    ${{ ['first', 'second'].index($ordinal) }}
+    Select deploy wizard version    ${TEST_AIM_VERSIONS}[${index}]
+
+User returns to the model step and picks the ${ordinal:first|second} version in the deploy wizard
+    [Documentation]    Returns from the Deployment step to the Model step and chooses another
+    ...                version, keeping the choices already made in the wizard.
+
+    Return deploy wizard to model step
+    User picks the ${ordinal} version in the deploy wizard
 
 # =============================================================================
 # Then keywords (verification)
@@ -121,6 +205,31 @@ The deployed model should use the selected image pull secret
     ...                Requires: TEST_AIM_ID, TEST_AIWB_SECRET_K8S_NAME
 
     The running inference pod should use image pull secret "${TEST_AIWB_SECRET_K8S_NAME}"
+
+The deploy wizard should target ${metric:latency|throughput}
+    [Documentation]    Verifies the Deployment step has ${metric} chosen as the performance
+    ...                metric the model will be deployed for.
+
+    Wait Until Keyword Succeeds    15s    1s    Deploy wizard performance mode should be chosen    ${metric}
+
+The deploy wizard should use advanced profile selection
+    [Documentation]    Verifies the Deployment step has advanced profile selection chosen, which
+    ...                pins no performance metric and leaves the profile to the cluster.
+
+    Wait Until Keyword Succeeds    15s    1s    Deploy wizard performance mode should be chosen    advanced
+
+The deploy wizard should not offer ${metric:latency|throughput}
+    [Documentation]    Verifies the Deployment step does not let the user choose ${metric}.
+
+    ${enabled}=    Get deploy wizard performance mode enabled state    ${metric}
+    Should Not Be True    ${enabled}    msg=The deploy wizard offers ${metric} although the model is not tuned for it
+
+Deploy wizard performance mode should be chosen
+    [Documentation]    Verifies the given performance mode is the one chosen in the Deployment step.
+    [Arguments]    ${mode}
+
+    ${checked}=    Get deploy wizard performance mode checked state    ${mode}
+    Should Be True    ${checked}    msg=Expected performance mode "${mode}" to be chosen in the deploy wizard
 
 Version selector should be visible in deploy wizard
     [Documentation]    Verifies the version selector dropdown is present in the deploy wizard.
@@ -146,6 +255,24 @@ Selected version should contain "${text}"
     ${version}=    Get version selector text
     Should Contain    ${version}    ${text}
 
+Selected version should be marked "${text}" when it is an official release
+    [Documentation]    Verifies the wizard preselects the newest Ready official release (labelled)
+    ...                or, when none exists, the newest Ready version (unlabelled).
+
+    ${selected}=    Get version selector text
+    ${options}=    Get version selector option texts
+    Verify Default Version    ${selected}    ${options}    ${text}
+
+Deployment friendly name for AIM
+    [Documentation]    The model's catalog name, which is how the drawer lists a deployment
+    ...                instead of its resource name. Falls back to the resource name when the
+    ...                catalog publishes none.
+    [Arguments]    ${aim_resource_name}
+
+    ${response}=    Get AIM    ${aim_resource_name}    expected_status=200
+    ${friendly_name}=    Canonical name or fallback    ${response.json()}    ${aim_resource_name}
+    RETURN    ${friendly_name}
+
 Deployed model "${aim_name}" should show version
     [Documentation]    Verifies a deployed model row contains a semver version string.
 
@@ -169,6 +296,28 @@ Catalog should display AIM cards
 
     ${count}=    Get AIM card count
     Should Be True    ${count} > 0    msg=AIM catalog should display at least one model card
+
+Catalog should report that it could not be loaded
+    [Documentation]    Verifies the catalog tells the user its models could not be loaded.
+
+    Wait for load error in    ${AIM_CATALOG_SELECTOR}
+
+Catalog should not claim that no models are available
+    [Documentation]    Verifies the catalog does not present an unreadable catalog as an
+    ...                empty one, which would tell the user the cluster has no models.
+
+    ${empty}=    Get element count in    ${AIM_CATALOG_SELECTOR}    ${AIM_CATALOG_EMPTY_SELECTOR}
+    Should Be Equal As Integers    ${empty}    0    msg=Catalog shows its empty state for a read failure
+    ${cards}=    Get AIM card count
+    Should Be Equal As Integers    ${cards}    0    msg=Catalog shows model cards despite a read failure
+
+Deployed models should report that they could not be loaded
+    [Documentation]    Verifies the Deployed Models page tells the user its deployments could
+    ...                not be loaded instead of showing an empty table.
+
+    Wait for load error in    ${DEPLOYED_MODELS_SELECTOR}
+    ${tables}=    Get element count in    ${DEPLOYED_MODELS_SELECTOR}    table
+    Should Be Equal As Integers    ${tables}    0    msg=Deployed models table is shown for a read failure
 
 Catalog should show description text
     [Documentation]    Verifies the catalog description paragraph is visible.

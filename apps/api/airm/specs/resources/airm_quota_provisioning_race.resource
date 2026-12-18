@@ -9,11 +9,14 @@ Documentation       Business-logic keywords for the quota provisioning-race regr
 Resource            airm_projects.resource
 Resource            resources/deployment.resource
 Library             ../libraries/QuotaSnapshot.py
+Library             ../libraries/ClusterUnderTest.py
 
 
 *** Variables ***
 # Raised from the minimum 1000 milliCPU quota request, and well inside the simulated node's 4000.
 ${RAISED_CPU_MILLI_CORES}       2000
+# The reason the cluster agent reports while its queue configuration is failed.
+${QUEUE_CONFIG_FAILURE_REASON}    KaiwoQueueConfig status is failed
 
 
 *** Keywords ***
@@ -25,7 +28,7 @@ An isolated cluster is ready for a new project
     # unique index and the first heartbeat renames the cluster to this value, so a leftover
     # cluster of the same name would make that rename fail inside the shared message consumer.
     ${unique_suffix}=    Generate Random String    8    [LOWER]
-    VAR    ${cluster_name}    ${prefix}quota-race-${unique_suffix}
+    ${cluster_name}=    Simulated Cluster Name    ${prefix}    ${unique_suffix}
     # The create payload carries no name: clusters are named by their first heartbeat.
     ${cluster_data}=    Create Dictionary
     ${response}=    Create cluster    ${cluster_data}    expected_status=200
@@ -240,6 +243,85 @@ The recovered quota should carry no reason
     Should Be Equal    ${response.json()}[quota][status]    Ready
     Should Be Equal    ${response.json()}[quota][statusReason]    ${None}
 
+A provisioned project whose namespace the cluster then reports as deleted
+    [Documentation]    Creates a project with a confirmed quota, then reports its namespace as gone while
+    ...                its quota stays, the state a namespace removed outside AIRM leaves behind.
+    ...                Sets: TEST_ORPHANED_PROJECT_ID, TEST_ORPHANED_PROJECT, TEST_ORPHANED_QUOTA_DATA
+    A provisioned project with a confirmed quota exists
+    VAR    ${TEST_ORPHANED_PROJECT_ID}    ${TEST_PROJECT_ID}    scope=TEST
+    VAR    ${TEST_ORPHANED_PROJECT}    ${TEST_PROJECT}    scope=TEST
+    VAR    ${TEST_ORPHANED_QUOTA_DATA}    ${TEST_QUOTA_DATA}    scope=TEST
+    ${marker}=    Publish Namespace Deleted
+    ...    ${TEST_CLUSTER_ID}    ${TEST_CLUSTER_SECRET}    ${TEST_CLUSTER_NAME}
+    ...    ${TEST_RABBITMQ_HOST}    ${TEST_RABBITMQ_PORT}    ${TEST_ORPHANED_PROJECT_ID}
+    VAR    ${QUOTA_SNAPSHOT_MARKER}    ${marker}    scope=TEST
+    Wait Until Keyword Succeeds    1 min    1 sec    Verify quota snapshot marker was processed
+
+Another provisioned project with a confirmed quota exists
+    [Documentation]    Creates a second healthy project on the same cluster; it becomes the current project.
+    ...                Every snapshot published here carries the orphan's allocation as well, because a
+    ...                snapshot without it would make AIRM fail and zero the orphan's quota, which is the
+    ...                state this scenario needs left untouched.
+    A new project is still being provisioned
+    ${orphan}=    Create Dictionary
+    ...    name=${TEST_ORPHANED_PROJECT}[name]
+    ...    cpu=${TEST_ORPHANED_QUOTA_DATA}[cpuMilliCores]
+    ...    memory=${TEST_ORPHANED_QUOTA_DATA}[memoryBytes]
+    ...    storage=${TEST_ORPHANED_QUOTA_DATA}[ephemeralStorageBytes]
+    ...    gpu=${TEST_ORPHANED_QUOTA_DATA}[gpuCount]
+    ${other}=    Create Dictionary
+    ...    name=${TEST_PROJECT}[name]
+    ...    cpu=${TEST_QUOTA_DATA}[cpuMilliCores]
+    ...    memory=${TEST_QUOTA_DATA}[memoryBytes]
+    ...    storage=${TEST_QUOTA_DATA}[ephemeralStorageBytes]
+    ...    gpu=${TEST_QUOTA_DATA}[gpuCount]
+    @{allocations}=    Create List    ${orphan}    ${other}
+    Quota should be older than the coming snapshot
+    ${marker}=    Publish Quota Allocations
+    ...    ${TEST_CLUSTER_ID}    ${TEST_CLUSTER_SECRET}    ${TEST_CLUSTER_NAME}
+    ...    ${TEST_RABBITMQ_HOST}    ${TEST_RABBITMQ_PORT}    ${allocations}
+    VAR    ${QUOTA_SNAPSHOT_MARKER}    ${marker}    scope=TEST
+    Wait Until Keyword Succeeds    1 min    1 sec    Verify quota snapshot marker was processed
+    ${marker}=    Publish Namespace Active
+    ...    ${TEST_CLUSTER_ID}    ${TEST_CLUSTER_SECRET}    ${TEST_CLUSTER_NAME}
+    ...    ${TEST_RABBITMQ_HOST}    ${TEST_RABBITMQ_PORT}    ${TEST_PROJECT_ID}
+    VAR    ${QUOTA_SNAPSHOT_MARKER}    ${marker}    scope=TEST
+    Wait Until Keyword Succeeds    1 min    1 sec    Verify quota snapshot marker was processed
+    Project should transition to "ready"    timeout=1 min
+
+The orphaned project still holds its original quota
+    [Documentation]    The setup must not have cost the orphan its quota, or the allocation assertion
+    ...                would pass for a quota that was already gone.
+    ${response}=    Get project    ${TEST_ORPHANED_PROJECT_ID}    expected_status=200
+    Should Be Equal As Integers
+    ...    ${response.json()}[quota][cpuMilliCores]    ${TEST_ORPHANED_QUOTA_DATA}[cpuMilliCores]
+
+The cluster has been sent every allocation up to now
+    [Documentation]    Empties the cluster's inbound queue, so the allocation read later is a new one.
+    Discard Allocations Sent To Cluster
+    ...    ${TEST_CLUSTER_ID}    ${TEST_CLUSTER_SECRET}    ${TEST_RABBITMQ_HOST}    ${TEST_RABBITMQ_PORT}
+
+The cluster receives a new allocation without the orphaned project
+    [Documentation]    AIRM must not ask the cluster for the quota of a project whose namespace is gone.
+    ...                Waits for the allocation caused by the quota change, then asserts on its contents.
+    ${names}=    Wait Until Keyword Succeeds    1 min    2 sec    Quota names in the newest allocation
+    Should Contain    ${names}    ${TEST_PROJECT}[name]
+    Should Not Contain    ${names}    ${TEST_ORPHANED_PROJECT}[name]
+
+Quota names in the newest allocation
+    [Documentation]    Helper for polling: fails until AIRM has sent a new allocation to the cluster.
+    ${names}=    Quota Names In Latest Allocation Sent To Cluster
+    ...    ${TEST_CLUSTER_ID}    ${TEST_CLUSTER_SECRET}    ${TEST_RABBITMQ_HOST}    ${TEST_RABBITMQ_PORT}
+    RETURN    ${names}
+
+Clean up orphaned namespace test
+    [Documentation]    Deletes the orphaned project first when the scenario made one, so the cluster can be
+    ...                deleted, then cleans up as every other scenario does.
+    ${orphan_id}=    Get Variable Value    ${TEST_ORPHANED_PROJECT_ID}    ${None}
+    ${current_id}=    Get Variable Value    ${TEST_PROJECT_ID}    ${None}
+    Delete Orphaned Project Before Cleanup    ${orphan_id}    ${current_id}
+    Clean up quota provisioning race test
+
 Clean up quota provisioning race test
     [Documentation]    Deletes the project through simulated component updates, then deletes the
     ...                isolated cluster. Cleanup tolerates partial failure so one broken test does
@@ -266,8 +348,8 @@ Delete the simulated cluster
         Wait Until Keyword Succeeds    30 sec    2 sec
         ...    Resource Should Not Exist    Get cluster    ${cluster_id}
     EXCEPT
-        Log    Leaked simulated cluster ${cluster_id}: delete returned ${response.status_code}
-        ...    and the cluster still exists. Its broker vhost is leaked too.    WARN
+        VAR    ${leak}    Leaked simulated cluster ${cluster_id}: delete returned ${response.status_code} and the cluster still exists. Its broker vhost is leaked too.
+        Log    ${leak}    WARN
     END
 
 Delete the simulated project
@@ -275,13 +357,69 @@ Delete the simulated project
     ...                would normally send, so the cluster has no projects left to block its
     ...                own deletion.
     ${project_id}=    Get Variable Value    ${TEST_PROJECT_ID}    ${None}
-    ${rabbitmq_host}=    Get Variable Value    ${TEST_RABBITMQ_HOST}    ${None}
-    IF    $project_id is None or $rabbitmq_host is None    RETURN
+    ${stored_host}=    Get Variable Value    ${TEST_RABBITMQ_HOST}    ${None}
+    IF    $project_id is None or $stored_host is None    RETURN
 
+    Delete the simulated project with id    ${project_id}
+
+Delete the simulated project with id
+    [Documentation]    Deletes the given project and reports the component deletions the cluster would send.
+    [Arguments]    ${project_id}
     Delete project    ${project_id}    expected_status=any
+    # The port-forward resolved at setup may have died during the test, so resolve it again.
+    ${rabbitmq_host}    ${rabbitmq_port}=    RabbitMQ connection for quota race test
+    Wait Until Keyword Succeeds    30 sec    1 sec
+    ...    The simulated project quota should be deleting    ${project_id}
     ${marker}=    Publish Project Deleted
     ...    ${TEST_CLUSTER_ID}    ${TEST_CLUSTER_SECRET}    ${TEST_CLUSTER_NAME}
-    ...    ${rabbitmq_host}    ${TEST_RABBITMQ_PORT}    ${project_id}
+    ...    ${rabbitmq_host}    ${rabbitmq_port}    ${project_id}
     VAR    ${QUOTA_SNAPSHOT_MARKER}    ${marker}    scope=TEST
     Wait Until Keyword Succeeds    1 min    1 sec
     ...    Resource Should Not Exist    Get project    ${project_id}
+
+The simulated project quota should be deleting
+    [Documentation]    The delete request can return before its transaction commits; publishing the
+    ...                deletion snapshot earlier lets the API read the quota as still live and fail
+    ...                it instead of deleting it, which leaves the project and cluster behind.
+    [Arguments]    ${project_id}
+    ${response}=    Get project    ${project_id}    expected_status=200
+    Should Be Equal    ${response.json()}[quota][status]    Deleting
+
+The project is deleted
+    [Documentation]    Requests deletion of the current project and waits until its quota is being removed.
+    ${project_id}=    The project
+    Delete project    ${project_id}    expected_status=204
+    Wait Until Keyword Succeeds    30 sec    1 sec
+    ...    The simulated project quota should be deleting    ${project_id}
+
+The cluster reports that it cannot apply quotas
+    [Documentation]    Publishes the failure a cluster sends while its queue configuration is broken, the
+    ...                state in which it never confirms that a quota was removed.
+    # Without this the failure can be stamped before the deletion and discarded as out of order,
+    # which passes the test without ever reaching the behaviour it covers.
+    Quota should be older than the coming snapshot
+    ${marker}=    Publish Quota Failure
+    ...    ${TEST_CLUSTER_ID}    ${TEST_CLUSTER_SECRET}    ${TEST_CLUSTER_NAME}
+    ...    ${TEST_RABBITMQ_HOST}    ${TEST_RABBITMQ_PORT}    ${QUEUE_CONFIG_FAILURE_REASON}
+    VAR    ${QUOTA_SNAPSHOT_MARKER}    ${marker}    scope=TEST
+    Wait Until Keyword Succeeds    1 min    1 sec    Verify quota snapshot marker was processed
+
+The deleting project explains why its deletion cannot finish
+    [Documentation]    Against unfixed code the project only says it is being deleted, with nothing to
+    ...                tell a user or a test teardown why it never goes away.
+    ${project_id}=    The project
+    ${response}=    Get project    ${project_id}    expected_status=200
+    Deleting Project Should Explain    ${response.json()}    ${QUEUE_CONFIG_FAILURE_REASON}
+
+The project is removed once the cluster confirms the deletion
+    [Documentation]    The explanation must not block the deletion: once the cluster recovers and reports
+    ...                the quota and namespace gone, the project disappears.
+    ${project_id}=    The project
+    ${marker}=    Publish Project Deleted
+    ...    ${TEST_CLUSTER_ID}    ${TEST_CLUSTER_SECRET}    ${TEST_CLUSTER_NAME}
+    ...    ${TEST_RABBITMQ_HOST}    ${TEST_RABBITMQ_PORT}    ${project_id}
+    VAR    ${QUOTA_SNAPSHOT_MARKER}    ${marker}    scope=TEST
+    Wait Until Keyword Succeeds    1 min    1 sec
+    ...    Resource Should Not Exist    Get project    ${project_id}
+    # Already gone, so teardown has no project to delete.
+    VAR    ${TEST_PROJECT_ID}    ${None}    scope=TEST

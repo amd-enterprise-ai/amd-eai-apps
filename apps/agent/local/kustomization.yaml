@@ -13,6 +13,10 @@ helmCharts:
     releaseName: airm
     valuesFile: values.yaml
     namespace: airm
+    # The pre-upgrade drain is a Helm hook. Rendered as ordinary objects it would create the
+    # Job and its cluster-wide role in the development cluster, where the local image has no
+    # /cleanup to run.
+    skipHooks: true
 
 resources:
   - namespace.yaml

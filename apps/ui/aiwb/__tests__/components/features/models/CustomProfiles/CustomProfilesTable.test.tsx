@@ -9,7 +9,7 @@ import {
   screen,
   waitFor,
 } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { CustomProfilesTable } from '@/components/features/models/CustomProfiles/CustomProfilesTable';
 import {
@@ -19,6 +19,11 @@ import {
 } from '@/lib/app/custom-profiles';
 
 import wrapper from '@/__tests__/ProviderWrapper';
+import {
+  focusManager,
+  QueryClient,
+  QueryClientProvider,
+} from '@tanstack/react-query';
 
 vi.mock('@/lib/app/custom-profiles', async (importOriginal) => {
   const actual =
@@ -31,6 +36,8 @@ vi.mock('@/lib/app/custom-profiles', async (importOriginal) => {
 });
 
 const mockToastError = vi.fn();
+// A new toast object on every render, as the real hook returns: an effect that depends on it
+// re-runs on each render, so only the component's own guard keeps an error to one toast.
 vi.mock('@amdenterpriseai/hooks', async (importOriginal) => ({
   ...(await importOriginal()),
   useSystemToast: () => ({
@@ -406,5 +413,350 @@ describe('CustomProfilesTable', () => {
     await waitFor(() => {
       expect(mockToastError).toHaveBeenCalledWith('notifications.loadError');
     });
+  });
+
+  it('does not repeat the load error when a list that never loaded is refreshed during the same outage', async () => {
+    // Failures take time over a real network, so the list is visibly loading between them.
+    mockListCustomProfiles.mockImplementation(
+      () =>
+        new Promise((_, reject) => {
+          setTimeout(() => reject(new Error('upstream down')), 50);
+        }),
+    );
+    await renderTable();
+    await waitFor(() => {
+      expect(mockToastError).toHaveBeenCalledTimes(1);
+    });
+
+    fireEvent.click(
+      screen.getByRole('button', { name: 'actions.refresh.title' }),
+    );
+    await waitFor(() => {
+      expect(mockListCustomProfiles).toHaveBeenCalledTimes(2);
+    });
+    // Let the second failure reach the component before counting.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    });
+
+    expect(mockToastError).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports a new outage after the list has loaded once', async () => {
+    mockListCustomProfiles
+      .mockImplementationOnce(() => Promise.reject(new Error('upstream down')))
+      .mockResolvedValueOnce([defaultProfile, namedProfile])
+      .mockImplementation(() => Promise.reject(new Error('upstream down')));
+    await renderTable();
+    await waitFor(() => {
+      expect(mockToastError).toHaveBeenCalledTimes(1);
+    });
+    const refresh = () =>
+      fireEvent.click(
+        screen.getByRole('button', { name: 'actions.refresh.title' }),
+      );
+
+    refresh();
+    await waitFor(() => {
+      expect(screen.getByText('Low latency')).toBeInTheDocument();
+    });
+    refresh();
+
+    await waitFor(() => {
+      expect(mockToastError).toHaveBeenCalledTimes(2);
+    });
+  });
+});
+
+// Each test advances fake timers by up to ten minutes, which is a few hundred polls and renders;
+// a loaded CI runner needs longer than the default test timeout for that.
+describe('CustomProfilesTable while a profile settles', {
+  timeout: 60_000,
+}, () => {
+  const REFETCH_MS = 3000;
+  const failedProfile: CustomProfileResponse = {
+    ...namedProfile,
+    name: 'failed-5d4c3b2a',
+    displayName: 'Failed',
+    status: { state: 'Failed', message: 'Engine rejected the arguments' },
+  };
+  const readyAgain: CustomProfileResponse = {
+    ...reconcilingProfile,
+    status: { state: 'Ready', message: '' },
+  };
+  // Each poll settles its promise before the next timer fires, so advancing one interval at
+  // a time sees exactly one more load per interval.
+  const advance = async (ms: number) => {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ms);
+    });
+  };
+
+  // A refetch the table did not schedule itself, as a save elsewhere invalidating the list
+  // causes. Returning focus to the window is the one such trigger the test can reach.
+  const refetchFromOutside = async () => {
+    await act(async () => {
+      focusManager.setFocused(false);
+      focusManager.setFocused(true);
+    });
+    await advance(0);
+  };
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    focusManager.setFocused(undefined);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const withState = (state: string | undefined): CustomProfileResponse => {
+    const { status: _status, ...rest } = namedProfile;
+    return state === undefined
+      ? rest
+      : { ...rest, status: { state, message: '' } };
+  };
+
+  it.each([
+    ['no state yet', ''],
+    ['no status at all', undefined],
+    ['Pending', 'Pending'],
+    ['Progressing', 'Progressing'],
+  ])('keeps refreshing a profile with %s', async (_label, state) => {
+    mockListCustomProfiles.mockResolvedValue([
+      defaultProfile,
+      withState(state),
+    ]);
+    await renderTable();
+
+    await advance(REFETCH_MS);
+
+    expect(mockListCustomProfiles).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['Ready', 'Failed', 'Degraded', 'NotAvailable'])(
+    'does not keep refreshing a profile that is %s',
+    async (state) => {
+      mockListCustomProfiles.mockResolvedValue([
+        defaultProfile,
+        withState(state),
+      ]);
+      await renderTable();
+
+      await advance(REFETCH_MS * 3);
+
+      expect(mockListCustomProfiles).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('gives a profile that settles again a fresh budget', async () => {
+    let listed: CustomProfileResponse[] = [defaultProfile, reconcilingProfile];
+    mockListCustomProfiles.mockImplementation(async () => listed);
+    await renderTable();
+    await advance(9 * 60 * 1000);
+    listed = [defaultProfile, readyAgain];
+    await advance(REFETCH_MS);
+    await advance(REFETCH_MS * 3);
+    const callsWhenReady = mockListCustomProfiles.mock.calls.length;
+
+    listed = [defaultProfile, reconcilingProfile];
+    await refetchFromOutside();
+    await advance(2 * 60 * 1000);
+
+    // Counted from its first settling it would be past ten minutes and not polled at all.
+    expect(mockListCustomProfiles.mock.calls.length).toBeGreaterThan(
+      callsWhenReady + 30,
+    );
+  });
+
+  it('gives the same profile name a fresh budget when the table switches model', async () => {
+    // One client for both models, with model B's list already cached from an earlier visit:
+    // that cached list is what the poll sees first after the switch.
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    });
+    client.setQueryData(
+      ['project', 'team-alpha', 'custom-model', 'model-b', 'profiles'],
+      [defaultProfile, reconcilingProfile],
+    );
+    const sharedClient = ({ children }: { children: React.ReactNode }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    );
+    mockListCustomProfiles.mockResolvedValue([
+      defaultProfile,
+      reconcilingProfile,
+    ]);
+    let rerender!: ReturnType<typeof render>['rerender'];
+    await act(async () => {
+      ({ rerender } = render(<CustomProfilesTable {...props} />, {
+        wrapper: sharedClient,
+      }));
+    });
+    await advance(10 * 60 * 1000 + REFETCH_MS);
+    await act(async () => {
+      rerender(<CustomProfilesTable {...props} modelId="model-b" />);
+    });
+    await advance(0);
+    const callsAfterSwitch = mockListCustomProfiles.mock.calls.length;
+
+    await advance(REFETCH_MS * 2);
+
+    expect(mockListCustomProfiles).toHaveBeenLastCalledWith(
+      'team-alpha',
+      'model-b',
+    );
+    expect(mockListCustomProfiles).toHaveBeenCalledTimes(callsAfterSwitch + 2);
+  });
+
+  it('follows a stuck profile again after the user refreshes', async () => {
+    mockListCustomProfiles.mockResolvedValue([
+      defaultProfile,
+      reconcilingProfile,
+    ]);
+    await renderTable();
+    await advance(10 * 60 * 1000 + REFETCH_MS);
+    const callsWhenStuck = mockListCustomProfiles.mock.calls.length;
+
+    fireEvent.click(
+      screen.getByRole('button', { name: 'actions.refresh.title' }),
+    );
+    await advance(REFETCH_MS * 2);
+
+    expect(mockListCustomProfiles).toHaveBeenCalledTimes(callsWhenStuck + 3);
+  });
+
+  it('keeps refreshing while one profile is settling and stops once it is ready', async () => {
+    mockListCustomProfiles
+      .mockResolvedValueOnce([defaultProfile, reconcilingProfile])
+      .mockResolvedValueOnce([defaultProfile, reconcilingProfile])
+      .mockResolvedValue([defaultProfile, readyAgain]);
+    await renderTable();
+    expect(mockListCustomProfiles).toHaveBeenCalledTimes(1);
+
+    await advance(REFETCH_MS);
+    expect(mockListCustomProfiles).toHaveBeenCalledTimes(2);
+    await advance(REFETCH_MS);
+    expect(mockListCustomProfiles).toHaveBeenCalledTimes(3);
+
+    await advance(REFETCH_MS * 5);
+    expect(mockListCustomProfiles).toHaveBeenCalledTimes(3);
+  });
+
+  it('does not keep refreshing a profile that failed instead of becoming ready', async () => {
+    mockListCustomProfiles.mockResolvedValue([defaultProfile, failedProfile]);
+    await renderTable();
+
+    await advance(REFETCH_MS * 5);
+
+    expect(mockListCustomProfiles).toHaveBeenCalledTimes(1);
+  });
+
+  it('stops refreshing a profile that never settles', async () => {
+    mockListCustomProfiles.mockResolvedValue([
+      defaultProfile,
+      reconcilingProfile,
+    ]);
+    await renderTable();
+
+    await advance(10 * 60 * 1000);
+    const callsAtTheLimit = mockListCustomProfiles.mock.calls.length;
+    expect(callsAtTheLimit).toBeGreaterThan(100);
+
+    await advance(REFETCH_MS * 5);
+    expect(mockListCustomProfiles).toHaveBeenCalledTimes(callsAtTheLimit);
+  });
+
+  it('keeps refreshing for a profile within its budget when a stuck one is listed after it', async () => {
+    const stuck = {
+      ...reconcilingProfile,
+      name: 'stuck-1',
+      displayName: 'Stuck',
+    };
+    const fresh = {
+      ...reconcilingProfile,
+      name: 'fresh-2',
+      displayName: 'Fresh',
+    };
+    let listed: CustomProfileResponse[] = [defaultProfile, stuck];
+    mockListCustomProfiles.mockImplementation(async () => listed);
+    await renderTable();
+    await advance(10 * 60 * 1000 + REFETCH_MS);
+
+    // The stuck profile is listed last, so only a rule over every profile keeps polling.
+    listed = [defaultProfile, fresh, stuck];
+    await refetchFromOutside();
+    const callsAfterSave = mockListCustomProfiles.mock.calls.length;
+
+    await advance(REFETCH_MS * 2);
+    expect(mockListCustomProfiles).toHaveBeenCalledTimes(callsAfterSave + 2);
+  });
+
+  it('gives a profile created after another got stuck its own time to settle', async () => {
+    const stuck = {
+      ...reconcilingProfile,
+      name: 'stuck-1',
+      displayName: 'Stuck',
+    };
+    const fresh = {
+      ...reconcilingProfile,
+      name: 'fresh-2',
+      displayName: 'Fresh',
+    };
+    let listed: CustomProfileResponse[] = [defaultProfile, stuck];
+    mockListCustomProfiles.mockImplementation(async () => listed);
+    await renderTable();
+    await advance(10 * 60 * 1000 + REFETCH_MS);
+    const callsWhenStuck = mockListCustomProfiles.mock.calls.length;
+    await advance(REFETCH_MS * 3);
+    expect(mockListCustomProfiles).toHaveBeenCalledTimes(callsWhenStuck);
+
+    // Saving a profile refreshes the list once; from then on only polling can show it settle.
+    listed = [defaultProfile, stuck, fresh];
+    await refetchFromOutside();
+    const callsAfterSave = mockListCustomProfiles.mock.calls.length;
+    expect(callsAfterSave).toBe(callsWhenStuck + 1);
+
+    await advance(REFETCH_MS);
+    expect(mockListCustomProfiles).toHaveBeenCalledTimes(callsAfterSave + 1);
+
+    listed = [
+      defaultProfile,
+      stuck,
+      { ...fresh, status: { state: 'Ready', message: '' } },
+    ];
+    await advance(REFETCH_MS);
+    const callsOnceReady = mockListCustomProfiles.mock.calls.length;
+    await advance(REFETCH_MS * 3);
+    expect(mockListCustomProfiles).toHaveBeenCalledTimes(callsOnceReady);
+  });
+
+  it('shows one error toast per outage while it keeps refreshing', async () => {
+    // A fresh error per failed load, as the network produces, so a repeated toast cannot be
+    // told apart from a new outage by error identity.
+    const outage = () => Promise.reject(new Error('upstream down'));
+    mockListCustomProfiles
+      .mockResolvedValueOnce([defaultProfile, reconcilingProfile])
+      .mockImplementationOnce(outage)
+      .mockImplementationOnce(outage)
+      .mockResolvedValueOnce([defaultProfile, reconcilingProfile])
+      .mockImplementation(outage);
+    await renderTable();
+
+    await advance(REFETCH_MS);
+    await advance(REFETCH_MS);
+    expect(mockListCustomProfiles).toHaveBeenCalledTimes(3);
+    expect(mockToastError).toHaveBeenCalledTimes(1);
+
+    await advance(REFETCH_MS);
+    expect(mockToastError).toHaveBeenCalledTimes(1);
+
+    await advance(REFETCH_MS);
+    await advance(REFETCH_MS);
+    expect(mockListCustomProfiles).toHaveBeenCalledTimes(6);
+    expect(mockToastError).toHaveBeenCalledTimes(2);
   });
 });

@@ -16,6 +16,15 @@ import type { AIMClusterProfile } from '@/types/aims';
 export const AIM_PROFILE_SOURCE_MODEL_LABEL = 'aim.eai.amd.com/source-model';
 
 /**
+ * Companion to the source-model label: `namespace` when the producing model is
+ * an AIMModel, `cluster` when it is an AIMClusterModel. A namespaced profile
+ * can come from either, so this label, not the profile's own scope, tells
+ * which kind of model to fetch.
+ */
+export const AIM_PROFILE_SOURCE_MODEL_SCOPE_LABEL =
+  'aim.eai.amd.com/source-model-scope';
+
+/**
  * Narrows a group-wide profile pool to the profiles published by one model
  * version, identified by its AIMClusterModel resource name
  * (`ParsedAIM.model`).

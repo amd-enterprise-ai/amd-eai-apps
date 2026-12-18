@@ -7,6 +7,7 @@ import { NextRequest } from 'next/server';
 
 import { POST } from '@/lib/server/aim-chat-handler';
 import { clearAuthzCache } from '@/lib/server/authz-cache';
+import { FINE_TUNED_LABEL } from '@/types/aims';
 import { INFERENCE_CHUNK_DELIMITER } from '@/types/chat';
 
 const mockAuthenticateRoute = vi.fn();
@@ -256,5 +257,108 @@ describe('aim-chat-handler', () => {
       ).startsWith(MOCK_INTERNAL_URL),
     );
     expect(internalCalls).toHaveLength(2);
+  });
+
+  describe('model capability guard', () => {
+    const MODEL_NAME = 'catalog-model';
+    const CATALOG_URL = `${MOCK_AIWB_URL}/v1/inference/models/${MODEL_NAME}`;
+
+    function mockAiwb({
+      labels = {},
+      catalog,
+    }: {
+      labels?: Record<string, string>;
+      catalog: { tags: string[] } | 'missing';
+    }) {
+      return vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+        const url = typeof input === 'string' ? input : (input as Request).url;
+        if (url === CATALOG_URL) {
+          return catalog === 'missing'
+            ? new Response('not found', { status: 404 })
+            : new Response(
+                JSON.stringify({
+                  status: { imageMetadata: { model: { tags: catalog.tags } } },
+                }),
+                { status: 200 },
+              );
+        }
+        if (url.startsWith(MOCK_AIWB_URL)) {
+          return new Response(
+            JSON.stringify({
+              metadata: { labels },
+              spec: { model: { name: MODEL_NAME } },
+              endpoints: { internal: MOCK_INTERNAL_URL },
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(streamingChatBody('hi'), { status: 200 });
+      });
+    }
+
+    function callsTo(
+      fetchSpy: ReturnType<typeof mockAiwb>,
+      prefix: string,
+    ): unknown[][] {
+      return fetchSpy.mock.calls.filter(([input]) =>
+        String(
+          typeof input === 'string' ? input : (input as Request).url,
+        ).startsWith(prefix),
+      );
+    }
+
+    it('forwards a deployment of a chat model', async () => {
+      const fetchSpy = mockAiwb({ catalog: { tags: ['chat'] } });
+      const response = await POST(createChatRequest());
+      expect(response.status).toBe(200);
+      await readStreamText(response);
+      const [catalogCall] = callsTo(fetchSpy, CATALOG_URL);
+      const catalogInit = catalogCall[1] as RequestInit;
+      expect(
+        (catalogInit.headers as Record<string, string>).Authorization,
+      ).toBe(`Bearer ${MOCK_ACCESS_TOKEN}`);
+      expect(callsTo(fetchSpy, MOCK_INTERNAL_URL)).toHaveLength(1);
+    });
+
+    it('refuses a diffusion deployment without calling the model', async () => {
+      const fetchSpy = mockAiwb({
+        catalog: { tags: ['diffusion', 'text-to-video'] },
+      });
+      const response = await POST(createChatRequest());
+      expect(response.status).toBe(422);
+      expect(await response.text()).toContain('diffusion');
+      expect(callsTo(fetchSpy, MOCK_INTERNAL_URL)).toHaveLength(0);
+    });
+
+    it('forwards a deployment whose model is not in the catalog', async () => {
+      const fetchSpy = mockAiwb({ catalog: 'missing' });
+      const response = await POST(createChatRequest());
+      expect(response.status).toBe(200);
+      await readStreamText(response);
+      expect(callsTo(fetchSpy, MOCK_INTERNAL_URL)).toHaveLength(1);
+    });
+
+    it('forwards a fine-tuned deployment without a catalog lookup', async () => {
+      const fetchSpy = mockAiwb({
+        labels: { [FINE_TUNED_LABEL]: 'true' },
+        catalog: { tags: ['diffusion'] },
+      });
+      const response = await POST(createChatRequest());
+      expect(response.status).toBe(200);
+      await readStreamText(response);
+      expect(callsTo(fetchSpy, CATALOG_URL)).toHaveLength(0);
+      expect(callsTo(fetchSpy, MOCK_INTERNAL_URL)).toHaveLength(1);
+    });
+
+    it('caches the refusal alongside the deployment lookup', async () => {
+      const fetchSpy = mockAiwb({ catalog: { tags: ['diffusion'] } });
+      const first = await POST(createChatRequest());
+      const second = await POST(createChatRequest());
+      expect(first.status).toBe(422);
+      expect(second.status).toBe(422);
+      expect(callsTo(fetchSpy, CATALOG_URL)).toHaveLength(1);
+      expect(callsTo(fetchSpy, MOCK_AIWB_URL)).toHaveLength(2);
+      expect(callsTo(fetchSpy, MOCK_INTERNAL_URL)).toHaveLength(0);
+    });
   });
 });

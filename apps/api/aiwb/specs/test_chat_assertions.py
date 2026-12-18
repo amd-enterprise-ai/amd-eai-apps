@@ -9,6 +9,7 @@ smoke probes rely on: they must fail whenever that behavior regresses, not
 merely when some literal text in the .resource file changes.
 """
 
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -96,8 +97,8 @@ def test_reasoning_suppressed_fails_on_a_closing_delimiter_with_no_opening_one(c
     # opening delimiters passes such a response silently, and then Chat Answer Content
     # hands the reasoning trace back as the final answer.
     #
-    # This is the sole guard for the families it matters most for: deepseek-r1 and
-    # gpt-oss are mapped supports_suppression=False, which switches the reasoning-field
+    # This is the sole guard for the families it matters most for: deepseek-r1,
+    # gpt-oss and muse-glimmer are mapped supports_suppression=False, which switches the reasoning-field
     # half of this assertion off entirely.
     with pytest.raises(AssertionError, match="inline reasoning marker"):
         assert_reasoning_suppressed({"content": content})
@@ -262,6 +263,9 @@ def test_reasoning_controls_do_not_match_non_reasoning_deepseek_v3():
     "model_id",
     [
         "MiniMaxAI/MiniMax-M3",
+        # Not the ghcr.io/silogen/aim-* scheme the other ids in this file use: M3 is
+        # served from the aim-instinct images, so this is the spelling the catalog
+        # actually reports for it.
         "docker.io/silogenai/aim-instinct-minimaxai-minimax-m3",
     ],
 )
@@ -280,9 +284,28 @@ def test_reasoning_controls_use_thinking_mode_kwarg_for_minimax_m3(model_id):
 def test_reasoning_controls_do_not_claim_a_control_for_unprobed_minimax_siblings():
     # The key is scoped to m3 because only M3's template has been read. A sibling must
     # fall through to the default rather than silently inherit a control nobody probed.
-    request_fields, _ = reasoning_controls("MiniMaxAI/MiniMax-M2")
+    request_fields, supports_suppression = reasoning_controls("MiniMaxAI/MiniMax-M2")
 
     assert request_fields == {"chat_template_kwargs": {"enable_thinking": False}}
+    assert supports_suppression is True
+
+
+@pytest.mark.parametrize(
+    "model_id",
+    [
+        "meta-models/Muse-Glimmer-30B",
+        # The spelling the catalog reports for the aim-instinct image.
+        "docker.io/silogenai/aim-instinct-meta-models-muse-glimmer-30b",
+    ],
+)
+def test_reasoning_controls_lower_reasoning_strength_for_muse_glimmer(model_id):
+    # Muse-Glimmer's template ignores enable_thinking and only reads
+    # reasoning_strength, which defaults to "high" and has no off value. The probe
+    # asks for "low" and must not demand an empty reasoning field it cannot get.
+    request_fields, supports_suppression = reasoning_controls(model_id)
+
+    assert request_fields == {"chat_template_kwargs": {"reasoning_strength": "low"}}
+    assert supports_suppression is False
 
 
 def test_reasoning_controls_keep_strict_default_for_qwen3():
@@ -606,3 +629,97 @@ def test_message_dict_guard_survives_optimized_bytecode():
     )
     assert result.returncode != 0, "the message guard must still raise under python -O"
     assert "message must be a dict" in result.stderr
+
+
+# -- The probe's output budget must survive an unsuppressible reasoning pass --
+#
+# This couples two decisions that are easy to change independently: Run Chat Inference
+# requires a non-empty final answer (chat_answer_content), and some families spend part of
+# the output budget reasoning no matter what is sent. Lowering the budget while keeping the
+# strict assertion turns a GPT-OSS or DeepSeek-R1 probe into a hard failure on a cluster,
+# which no unit test would otherwise catch.
+
+_MODELS_RESOURCE = Path(__file__).parent / "resources" / "api" / "models.resource"
+
+
+def _keyword_body(name: str, next_name: str) -> str:
+    """The source of one keyword, sliced between its name and the next.
+
+    Both boundaries are asserted rather than indexed blindly: a rename otherwise surfaces as
+    an ``IndexError`` from the split, which tells whoever moved the line nothing about what
+    they broke.
+    """
+    body = _MODELS_RESOURCE.read_text()
+    assert name in body, f"{name!r} is no longer a keyword in {_MODELS_RESOURCE.name}; retarget this guard"
+    after = body.split(name, 1)[1]
+    assert next_name in after, (
+        f"{next_name!r} no longer follows {name!r} in {_MODELS_RESOURCE.name}; "
+        f"this guard slices between them and needs a new boundary"
+    )
+    return after.split(next_name, 1)[0]
+
+
+def _reachability_probe_budget() -> int:
+    """The other probe's budget, read from the resource rather than copied here.
+
+    A frozen literal is the same drift ``test_the_answering_probe_uses_the_declared_budget``
+    exists to prevent, one level up: it would assert the relation against a remembered number
+    while the probe it names moved. Parsed so that raising the reachability probe also has to
+    satisfy the relation.
+    """
+    keyword = _keyword_body("Send chat completion request to external endpoint", "\nList models from external endpoint")
+    match = re.search(r"max_tokens=(\d+)", keyword)
+    assert match, "the reachability probe no longer declares a literal max_tokens"
+    return int(match.group(1))
+
+
+def _declared_chat_probe_budget() -> int:
+    for line in _MODELS_RESOURCE.read_text().splitlines():
+        if line.startswith("${CHAT_PROBE_MAX_TOKENS}"):
+            digits = re.search(r"\$\{(\d+)}", line)
+            assert digits, f"CHAT_PROBE_MAX_TOKENS is not declared as a plain number: {line!r}"
+            return int(digits.group(1))
+    raise AssertionError("CHAT_PROBE_MAX_TOKENS is not declared in models.resource")
+
+
+def test_some_families_cannot_suppress_reasoning_at_all():
+    """The premise of the larger budget: not every family can be silenced.
+
+    If this ever becomes empty, every family honours a real off-switch and the extra
+    headroom below is no longer justified by anything.
+    """
+    unsuppressible = [family for family, _, supports in _REASONING_FAMILIES if not supports]
+
+    assert unsuppressible, (
+        "no family lacks a reasoning off-switch any more; re-derive the chat probe budget "
+        "rather than leaving headroom justified by a comment that is no longer true"
+    )
+
+
+def test_the_answering_probe_budgets_more_than_the_reachability_probe():
+    """A budget at the reachability probe's size cannot cover reasoning plus an answer.
+
+    The answering probe rejects empty content, so a family that reasons regardless has to
+    have room left afterwards. Asserting a relation rather than the literal 128 keeps this
+    from breaking on a deliberate re-size while still catching a drop back to 64.
+    """
+    answering = _declared_chat_probe_budget()
+    reachability = _reachability_probe_budget()
+
+    assert answering > reachability, (
+        f"the probe that asserts a final answer budgets {answering}, no more than the "
+        f"{reachability} of the reachability probe, which asserts nothing about content"
+    )
+
+
+def test_the_answering_probe_uses_the_declared_budget():
+    """The keyword must read the variable, not carry its own literal.
+
+    A literal here is how the budget and its stated reasoning drift apart.
+    """
+    body = _MODELS_RESOURCE.read_text()
+    run_chat = body.split("Run Chat Inference", 1)[1].split("\nRun Completion Inference", 1)[0]
+
+    assert "max_tokens=${CHAT_PROBE_MAX_TOKENS}" in run_chat, (
+        "Run Chat Inference must budget from CHAT_PROBE_MAX_TOKENS"
+    )

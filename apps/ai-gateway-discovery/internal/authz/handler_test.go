@@ -614,6 +614,33 @@ func TestServeHTTP_Models(t *testing.T) {
 		}
 	})
 
+	// Anthropic clients send anthropic-version on every request; the path alone can't identify
+	// them because the gateway's Anthropic prefix may be empty.
+	t.Run("anthropic-version gets the Anthropic shape", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/anthropic/v1/models", nil)
+		req.Header.Set("Authorization", "Bearer "+keyA)
+		req.Header.Set("anthropic-version", "2023-06-01")
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		if rr.Code != http.StatusNonAuthoritativeInfo {
+			t.Fatalf("status = %d, want 203 (body %q)", rr.Code, rr.Body.String())
+		}
+		var list models.AnthropicList
+		if err := json.Unmarshal(rr.Body.Bytes(), &list); err != nil {
+			t.Fatalf("decode: %v (body %q)", err, rr.Body.String())
+		}
+		if len(list.Data) != 1 || list.Data[0].ID != modelA || list.Data[0].Type != "model" || list.HasMore {
+			t.Fatalf("list = %+v, want only %q as type model", list, modelA)
+		}
+	})
+
+	t.Run("no anthropic-version keeps the OpenAI shape", func(t *testing.T) {
+		rr := getModelsPath(t, h, "/anthropic/v1/models", "Bearer "+keyA)
+		if !strings.Contains(rr.Body.String(), `"object":"list"`) {
+			t.Fatalf("body = %q, want the OpenAI list", rr.Body.String())
+		}
+	})
+
 	t.Run("no key -> 401", func(t *testing.T) {
 		if rr := getModels(t, h, ""); rr.Code != http.StatusUnauthorized {
 			t.Fatalf("status = %d, want 401", rr.Code)

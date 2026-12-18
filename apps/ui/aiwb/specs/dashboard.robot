@@ -21,7 +21,7 @@ Resource            resources/workloads.resource
 # API resources (infrastructure preconditions, resolved via pythonpath)
 Resource            resources/airm_projects.resource
 
-Suite Teardown      Clean Up All Created Projects
+Suite Teardown      Run Keywords    AIM deployments created by this suite are removed    AND    Clean Up All Created Projects
 Test Setup          Open test browser
 Test Teardown       Close test browser
 
@@ -54,6 +54,45 @@ Shared component labels on the dashboard show readable text
     And project "${TEST_PROJECT}[name]" is selected
     And user is on the dashboard page
     Then the chart time range control should be labeled for selection
+
+Dashboard keeps listing workloads when deployment details cannot be read
+    [Documentation]    When the gateway sheds load, the dashboard workloads table must stay
+    ...                usable and say deployment details are missing, not fail silently.
+    [Tags]    ui    dashboard    errors    requires-gpu    needs-aim-images    requires-gpu-unallocated:1
+
+    Given a ready project with user access exists
+    And the project has GPU quota available
+    And a workload is running in the project
+    And the project's deployments cannot be read
+    And user is logged in
+    And project "${TEST_PROJECT}[name]" is selected
+    When user is on the dashboard page
+    Then dashboard should say deployment details are missing
+    And dashboard should still list the project's workload
+
+Dashboard drops deployment details when a later refresh of them fails
+    [Documentation]    A user who already saw deployment-derived details keeps seeing the
+    ...                workload, but must not keep seeing details that can no longer be
+    ...                confirmed once refreshing the deployments fails.
+    [Tags]    ui    dashboard    errors    requires-gpu    needs-aim-images    requires-gpu-unallocated:1
+
+    Given a ready project with user access exists
+    And the project has GPU quota available
+    And a workload is running in the project
+    And user is logged in
+    And project "${TEST_PROJECT}[name]" is selected
+    And user is on the dashboard page
+    And dashboard should show the workload's hardware profile
+    And the project's deployments cannot be read
+    When user leaves the dashboard and comes back to it
+    Then dashboard should say deployment details are missing
+    And dashboard should list the workload without deployment details
+    And the workload's chat and connect actions should be unavailable
+    When the project's deployments become readable again
+    And user leaves the dashboard and comes back to it
+    Then the missing deployments warning should go away
+    And dashboard should show the workload's hardware profile
+    And the workload's connect action should be available
 
 # =============================================================================
 # Dashboard Stats

@@ -1,0 +1,7 @@
+{
+  "get namespaces -o json": [
+    0,
+    "{\"items\": [{\"metadata\": {\"name\": \"e2e-apiserver-testing\"}}, {\"metadata\": {\"name\": \"e2e-ci100-testing\"}}]}",
+    ""
+  ]
+}

@@ -11,17 +11,26 @@ import { authOptions } from '@amdenterpriseai/utils/server';
 
 import { useProject } from '@/contexts/ProjectContext';
 import { getPageTranslations } from '@/lib/server/i18n';
+import ApiKeysDisabledNotice from '@/components/features/api-keys/ApiKeysDisabledNotice';
 import ApiKeyMetricsDashboard from '@/components/features/api-keys/ApiKeyMetricsDashboard';
 
 const ApiKeyDetailsPage: React.FC = () => {
   const { t } = useTranslation('api-keys');
   const router = useRouter();
-  const { activeProject, aiGatewayEnabled } = useProject();
+  const {
+    activeProject,
+    aiGatewayEnabled,
+    apiKeysManagementEnabled,
+    isAppConfigLoading,
+  } = useProject();
 
   const apiKeyId = router.query.id as string;
   const apiKeyName = (router.query.name as string) ?? t('details.breadcrumb');
 
-  if (!activeProject || !apiKeyId || !aiGatewayEnabled) return null;
+  if (!activeProject || !apiKeyId || isAppConfigLoading) return null;
+  // A direct link must not reach edit and delete on an install without API-key management.
+  if (!apiKeysManagementEnabled) return <ApiKeysDisabledNotice />;
+  if (!aiGatewayEnabled) return null;
 
   return (
     <div className="min-h-full flex flex-col w-full">

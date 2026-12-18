@@ -26,16 +26,26 @@ Library             Collections
 Library             String
 Library             Process
 Library             DateTime
+Library             GatewayAddress
 Library             GatewayAssertions
+Library             GatewayAuthRetry
+Library             WarmUpDeadline
 
 
 *** Variables ***
 ${AI_GATEWAY_URL}            ${EMPTY}
+# Prefix the AI Gateway serves the Anthropic API under, for both messages and model listing.
+# Defaults to Envoy AI Gateway's /anthropic; set to empty for a bare-path deployment
+# (endpointConfig.anthropic: "").
+${AI_GATEWAY_ANTHROPIC_PREFIX}    /anthropic
 ${AIWB_NAMESPACE}            aiwb
 ${AIM_RESOURCE_OVERRIDE}     ${EMPTY}
 # Footprint reserved for a pinned AIM the catalog cannot place. Two GPUs is the largest
 # single-model footprint these suites deployed before quota was sized from the catalog.
 ${OVERRIDE_FALLBACK_GPU_COUNT}    ${2}
+# How long a CPU-served AIM may take over its first chat. vLLM on CPU warms up on the first
+# request, and with the default single-CPU profile that alone can exceed the normal timeout.
+${CPU_FIRST_CHAT_TIMEOUT}    ${600}
 
 
 *** Keywords ***
@@ -156,20 +166,149 @@ The unified /v1/models endpoint is queried with a valid API key
         VAR    ${TEST_GATEWAY_MODELS}    ${models}    scope=TEST
     END
 
+The running AIM has answered its first chat through the AI Gateway
+    [Documentation]    Waits until one chat through the AI Gateway succeeds, so a CPU-served model
+    ...    finishes its first-request warm-up before the scenario times the chat it asserts on.
+    ...    CPU_FIRST_CHAT_TIMEOUT is an absolute deadline: each attempt's HTTP timeout is capped to
+    ...    the time left, and a gateway error or a timed-out attempt is retried until it passes.
+    ...    Requires: TEST_AIM_MODEL_ID, TEST_AIM_ID, TEST_API_KEY_VALUE
+    Variable Should Exist    ${TEST_AIM_MODEL_ID}    msg=TEST_AIM_MODEL_ID is not set
+    Variable Should Exist    ${TEST_AIM_ID}    msg=TEST_AIM_ID is not set
+    Variable Should Exist    ${TEST_API_KEY_VALUE}    msg=TEST_API_KEY_VALUE is not set
+    ${gateway}=    The AI Gateway endpoint
+    ${deadline}=    Warm Up Deadline    ${CPU_FIRST_CHAT_TIMEOUT}
+    Wait Until Keyword Succeeds    ${CPU_FIRST_CHAT_TIMEOUT}s    10s
+    ...    The model answers a chat through the AI Gateway before    ${gateway}    ${deadline}
+
+The model answers a chat through the AI Gateway before
+    [Documentation]    One chat through the AI Gateway that must succeed before ${deadline}.
+    [Arguments]    ${gateway}    ${deadline}
+    ${timeout}=    Remaining Warm Up Budget    ${deadline}
+    ${response}=    Send Chat Completion To AI Gateway    ${gateway}    ${TEST_AIM_MODEL_ID}
+    ...    api_key=${TEST_API_KEY_VALUE}    backend=${TEST_AIM_ID}    expected_status=any
+    ...    timeout=${timeout}
+    Should Be Equal As Integers    ${response.status_code}    200
+    ...    msg=First chat through the AI Gateway returned HTTP ${response.status_code}: ${response.text}
+
 A chat completion request is sent to the AI Gateway for that model
     [Documentation]    Sends a chat completion through the AI Gateway with the test API key,
     ...    addressing the AIM precisely via its backend UUID (x-ai-eg-backend). This routes
     ...    to this project's AIM even when the same model name is deployed in another project,
     ...    so the happy path is deterministic on a multi-tenant cluster.
+    ...
+    ...    Retries only on HTTP 401 so a freshly bound API key whose xDS SecurityPolicy update has
+    ...    reached the per-workload https gateway before the separate ai-gateway Envoy pods
+    ...    converges instead of failing transiently, while transport errors fail immediately.
     ...    Requires: TEST_AIM_MODEL_ID (served model name), TEST_AIM_ID (backend UUID), TEST_API_KEY_VALUE
     ...    Sets: TEST_RESPONSE
     Variable Should Exist    ${TEST_AIM_MODEL_ID}    msg=TEST_AIM_MODEL_ID is not set
     Variable Should Exist    ${TEST_AIM_ID}    msg=TEST_AIM_ID is not set
     Variable Should Exist    ${TEST_API_KEY_VALUE}    msg=TEST_API_KEY_VALUE is not set
     ${gateway}=    The AI Gateway endpoint
-    ${response}=    Send Chat Completion To AI Gateway    ${gateway}    ${TEST_AIM_MODEL_ID}
-    ...    api_key=${TEST_API_KEY_VALUE}    backend=${TEST_AIM_ID}    expected_status=any
+    ${result}=    Wait Until Keyword Succeeds    2 min    5 sec
+    ...    Attempt Authorized AI Gateway Request    Send Chat Completion To AI Gateway
+    ...    ${gateway}    ${TEST_AIM_MODEL_ID}    api_key=${TEST_API_KEY_VALUE}
+    ...    backend=${TEST_AIM_ID}    expected_status=any
+    ${response}=    Unwrap Authorized AI Gateway Response    ${result}
     VAR    ${TEST_RESPONSE}    ${response}    scope=TEST
+
+A chat completion request is sent to the AI Gateway by a client that names the gateway port
+    [Documentation]    Sends the chat completion of the happy path the way a client does when
+    ...    its base URL names the port: with the port in the Host header. A gateway that
+    ...    compares that header with its bare hostname finds no model for the request.
+    ...    Requires: TEST_AIM_MODEL_ID, TEST_AIM_ID, TEST_API_KEY_VALUE
+    ...    Sets: TEST_RESPONSE
+    Variable Should Exist    ${TEST_AIM_MODEL_ID}    msg=TEST_AIM_MODEL_ID is not set
+    Variable Should Exist    ${TEST_AIM_ID}    msg=TEST_AIM_ID is not set
+    Variable Should Exist    ${TEST_API_KEY_VALUE}    msg=TEST_API_KEY_VALUE is not set
+    ${gateway}=    The AI Gateway endpoint
+    ${host}=    Gateway Host With Port    ${gateway}
+    ${result}=    Wait Until Keyword Succeeds    2 min    5 sec
+    ...    Attempt Authorized AI Gateway Request    Send Chat Completion To AI Gateway
+    ...    ${gateway}    ${TEST_AIM_MODEL_ID}    api_key=${TEST_API_KEY_VALUE}
+    ...    backend=${TEST_AIM_ID}    host_header=${host}    expected_status=any
+    ${response}=    Unwrap Authorized AI Gateway Response    ${result}
+    VAR    ${TEST_RESPONSE}    ${response}    scope=TEST
+
+A chat completion request is sent to the AI Gateway under a different hostname
+    [Documentation]    Sends the chat completion of the happy path, valid API key included, to
+    ...    the gateway's address but names another hostname of the same domain in the Host
+    ...    header. The models belong to the gateway's own hostname only.
+    ...    Requires: TEST_AIM_MODEL_ID, TEST_AIM_ID, TEST_API_KEY_VALUE
+    ...    Sets: TEST_RESPONSE
+    Variable Should Exist    ${TEST_AIM_MODEL_ID}    msg=TEST_AIM_MODEL_ID is not set
+    Variable Should Exist    ${TEST_AIM_ID}    msg=TEST_AIM_ID is not set
+    Variable Should Exist    ${TEST_API_KEY_VALUE}    msg=TEST_API_KEY_VALUE is not set
+    ${gateway}=    The AI Gateway endpoint
+    ${host}=    Hostname Beside The Gateway    ${gateway}
+    ${response}=    Send Chat Completion To AI Gateway    ${gateway}    ${TEST_AIM_MODEL_ID}
+    ...    api_key=${TEST_API_KEY_VALUE}    backend=${TEST_AIM_ID}    host_header=${host}
+    ...    expected_status=any
+    VAR    ${TEST_RESPONSE}    ${response}    scope=TEST
+
+An Anthropic Messages request is sent to the AI Gateway for that model
+    [Documentation]    Sends an Anthropic Messages request through the AI Gateway with the test
+    ...    API key, addressing the AIM by its backend UUID like the chat completion step does.
+    ...
+    ...    Retries only on HTTP 401 for the same xDS SecurityPolicy propagation window as
+    ...    A chat completion request is sent to the AI Gateway for that model, while transport
+    ...    errors fail immediately.
+    ...    Requires: TEST_AIM_MODEL_ID, TEST_AIM_ID, TEST_API_KEY_VALUE
+    ...    Sets: TEST_RESPONSE
+    Variable Should Exist    ${TEST_AIM_MODEL_ID}    msg=TEST_AIM_MODEL_ID is not set
+    Variable Should Exist    ${TEST_AIM_ID}    msg=TEST_AIM_ID is not set
+    Variable Should Exist    ${TEST_API_KEY_VALUE}    msg=TEST_API_KEY_VALUE is not set
+    ${gateway}=    The AI Gateway endpoint
+    ${result}=    Wait Until Keyword Succeeds    2 min    5 sec
+    ...    Attempt Authorized AI Gateway Request    Send Anthropic Message To AI Gateway
+    ...    ${gateway}    ${TEST_AIM_MODEL_ID}    ${TEST_API_KEY_VALUE}    ${TEST_AIM_ID}
+    ...    path=${AI_GATEWAY_ANTHROPIC_PREFIX}/v1/messages    expected_status=any
+    ${response}=    Unwrap Authorized AI Gateway Response    ${result}
+    VAR    ${TEST_RESPONSE}    ${response}    scope=TEST
+
+An Anthropic client lists the models available through the AI Gateway
+    [Documentation]    Lists models the way an Anthropic SDK does: on the Anthropic path, with the
+    ...    anthropic-version header every Anthropic client sends, using the test API key.
+    ...    Requires: TEST_API_KEY_VALUE
+    ...    Sets: TEST_RESPONSE
+    Variable Should Exist    ${TEST_API_KEY_VALUE}    msg=TEST_API_KEY_VALUE is not set
+    ${gateway}=    The AI Gateway endpoint
+    ${response}=    Get Models From AI Gateway    ${gateway}    api_key=${TEST_API_KEY_VALUE}
+    ...    path=${AI_GATEWAY_ANTHROPIC_PREFIX}/v1/models    anthropic_version=2023-06-01
+    ...    expected_status=any
+    VAR    ${TEST_RESPONSE}    ${response}    scope=TEST
+
+A transcription request is sent to the AI Gateway for that model
+    [Documentation]    Sends a multipart /v1/audio/transcriptions request addressing the AIM by
+    ...    its backend UUID and model, as the UI's connection snippets do. That request is
+    ...    authorized, and attributed to the key, by the AIM's per-model API-key policy.
+    ...    ${audio_bytes} sizes the audio sample data.
+    ...    Requires: TEST_AIM_MODEL_ID, TEST_AIM_ID, TEST_API_KEY_VALUE
+    ...    Sets: TEST_RESPONSE
+    [Arguments]    ${audio_bytes}=1600
+    Variable Should Exist    ${TEST_AIM_MODEL_ID}    msg=TEST_AIM_MODEL_ID is not set
+    Variable Should Exist    ${TEST_AIM_ID}    msg=TEST_AIM_ID is not set
+    Variable Should Exist    ${TEST_API_KEY_VALUE}    msg=TEST_API_KEY_VALUE is not set
+    ${gateway}=    The AI Gateway endpoint
+    ${response}=    Send Transcription To AI Gateway    ${gateway}    ${TEST_AIM_MODEL_ID}
+    ...    api_key=${TEST_API_KEY_VALUE}    backend=${TEST_AIM_ID}    expected_status=any
+    ...    audio_bytes=${audio_bytes}
+    VAR    ${TEST_RESPONSE}    ${response}    scope=TEST
+
+A long recording is transcribed through the AI Gateway
+    [Documentation]    Sends about 5 MiB of audio the way the UI's connection snippets do. That is
+    ...    past both the HTTP/2 flow-control window and the endpoint picker's 4 MiB default gRPC
+    ...    receive size, either of which rejects the upload before it reaches the model.
+    ...    RequestsLibrary speaks HTTP/1.1 only, so this guards the picker limit, not the window.
+    ...    Retried because the route's API-key policy can still reject a freshly created key.
+    ...    Requires: TEST_AIM_MODEL_ID, TEST_AIM_ID, TEST_API_KEY_VALUE
+    ...    Sets: TEST_RESPONSE
+    Wait Until Keyword Succeeds    2 min    5 sec    A long recording sent to the AI Gateway should be accepted
+
+A long recording sent to the AI Gateway should be accepted
+    [Documentation]    Single attempt, used as the polling condition above.
+    A transcription request is sent to the AI Gateway for that model    audio_bytes=${5 * 1024 * 1024}
+    Request should succeed
 
 A transcription request is sent to the AI Gateway without routing headers
     [Documentation]    Sends a multipart /v1/audio/transcriptions request carrying no
@@ -184,6 +323,21 @@ A transcription request is sent to the AI Gateway without routing headers
     ${gateway}=    The AI Gateway endpoint
     ${response}=    Send Transcription To AI Gateway    ${gateway}    ${TEST_AIM_MODEL_ID}
     ...    api_key=${TEST_API_KEY_VALUE}    set_model_header=${False}    expected_status=any
+    VAR    ${TEST_RESPONSE}    ${response}    scope=TEST
+
+A transcription request naming the model twice is sent to the AI Gateway
+    [Documentation]    Sends the same header-less multipart transcription request, but with the
+    ...    model form field repeated (the same model twice). The gateway refuses any repeated model
+    ...    field rather than picking one occurrence; different repeated values are covered by the
+    ...    authorizer's unit tests.
+    ...    Requires: TEST_AIM_MODEL_ID, TEST_API_KEY_VALUE
+    ...    Sets: TEST_RESPONSE
+    Variable Should Exist    ${TEST_AIM_MODEL_ID}    msg=TEST_AIM_MODEL_ID is not set
+    Variable Should Exist    ${TEST_API_KEY_VALUE}    msg=TEST_API_KEY_VALUE is not set
+    ${gateway}=    The AI Gateway endpoint
+    ${response}=    Send Transcription To AI Gateway    ${gateway}    ${TEST_AIM_MODEL_ID}
+    ...    api_key=${TEST_API_KEY_VALUE}    set_model_header=${False}    expected_status=any
+    ...    repeat_model=${True}
     VAR    ${TEST_RESPONSE}    ${response}    scope=TEST
 
 A transcription request is sent to the AI Gateway for the other model with the authorized key
@@ -346,6 +500,24 @@ The model returns a successful response
     Should Be Equal    ${served_model}    ${TEST_AIM_MODEL_ID}
     ...    msg=Gateway routed to wrong backend: requested ${TEST_AIM_MODEL_ID} but response model is ${served_model}
 
+The model returns an Anthropic message
+    [Documentation]    Verifies an Anthropic Messages client reaches the deployed AIM through the
+    ...    gateway and receives a translated Anthropic-shaped reply: the gateway exposes the
+    ...    Messages path, routes it to the backend, and translates the OpenAI response back into an
+    ...    Anthropic message carrying content. This is end-to-end reachability and translation, not
+    ...    picker body-parsing — Envoy AI Gateway performs the translation and this request pins a
+    ...    single backend by UUID, so it does not exercise the endpoint-picker parser-order
+    ...    regression (pinned by the ai-gateway-discovery Go unit tests).
+    ...    Requires: TEST_RESPONSE
+    Response Should Be An Anthropic Message    ${TEST_RESPONSE}
+
+The deployed AIM is listed as an Anthropic model
+    [Documentation]    Verifies the model listing is in the Anthropic shape, not the OpenAI one,
+    ...    and includes the served model name of the deployed AIM.
+    ...    Requires: TEST_RESPONSE, TEST_AIM_MODEL_ID
+    Variable Should Exist    ${TEST_AIM_MODEL_ID}    msg=TEST_AIM_MODEL_ID is not set
+    Response Should Be An Anthropic Model List Containing    ${TEST_RESPONSE}    ${TEST_AIM_MODEL_ID}
+
 The request is rejected with an authentication error
     [Documentation]    Verifies the response is a 401 or 403. Body inspection is
     ...    intentionally minimal — Envoy may return a plain-text or empty body for
@@ -353,6 +525,15 @@ The request is rejected with an authentication error
     ...    Requires: TEST_RESPONSE
     Should Be True    ${TEST_RESPONSE.status_code} in [401, 403]
     ...    msg=Expected 401 or 403, got ${TEST_RESPONSE.status_code}: ${TEST_RESPONSE.text}
+
+The request is refused as ambiguous
+    [Documentation]    Verifies the gateway refused the request as a bad request because its model
+    ...    field was repeated, rather than authorizing one occurrence of it.
+    ...    Requires: TEST_RESPONSE
+    Should Be Equal As Integers    ${TEST_RESPONSE.status_code}    400
+    ...    msg=Expected 400, got ${TEST_RESPONSE.status_code}: ${TEST_RESPONSE.text}
+    Should Contain    ${TEST_RESPONSE.text}    ambiguous
+    ...    msg=Expected an ambiguity refusal, got: ${TEST_RESPONSE.text}
 
 The AIM's AI Gateway route is removed
     [Documentation]    Polls until ai-gateway-discovery has deleted the AIGatewayRoute for the
@@ -399,11 +580,11 @@ No AI Gateway route targets backend
 # ===========================================================================
 # A request that targets a backend by UUID (x-ai-eg-backend) but omits the
 # optional x-ai-eg-model header must still bind to that backend's apiKeyAuth.
-# Before the fix the backend route rule required x-ai-eg-model, so a model-less
-# backend request matched no backend rule and was authorized against the wrong
-# (or no) policy: the correct key was rejected and an unauthorized key could get
-# through. The fix adds a Host + x-ai-eg-backend rule (no model) so routing and
-# auth bind to the correct backend regardless of whether the model header is set.
+# A backend rule that requires x-ai-eg-model matches no model-less backend
+# request, which is then authorized against the wrong (or no) policy: the
+# correct key is rejected and an unauthorized key can get through. The route
+# therefore carries an x-ai-eg-backend rule with no model match, so routing and
+# auth bind to the correct backend whether or not the model header is set.
 
 An API key not authorized for this model exists
     [Documentation]    Creates a fresh API key that is NOT bound to the deployed AIM — a real
@@ -433,7 +614,7 @@ A chat completion is sent to the backend by UUID without the model header
 
 A chat completion is sent to the backend by UUID without the model header using an unauthorized key
     [Documentation]    Same backend-only routing path, but with a key not bound to this AIM. Must be
-    ...    rejected — without the backend-only rule this request matched no backend rule and slipped past the
+    ...    rejected — before the fix this request matched no backend rule and slipped past the
     ...    backend's apiKeyAuth, letting an unauthorized key through.
     ...    Requires: TEST_AIM_ID, TEST_AIM_MODEL_ID, TEST_UNAUTHORIZED_API_KEY_VALUE
     ...    Sets: TEST_RESPONSE
@@ -504,14 +685,14 @@ A chat completion targets backend A by UUID naming model B, using model A's key
     VAR    ${TEST_RESPONSE}    ${response}    scope=TEST
 
 # ===========================================================================
-# Same-model routing regression
+# Same-model routing
 # ===========================================================================
 # When two AIMs serve the same model name (in two projects), a request that
-# targets a backend by UUID must reach that exact backend. Without precise
-# routing, Envoy merges the per-AIM AIGatewayRoutes and an equal-specificity
-# model-name fallback rule can win by creation timestamp, mis-routing to the
-# wrong deployment. The fix makes the UUID route (Host + x-ai-eg-backend +
-# x-ai-eg-model) more specific so it wins; clients set both routing headers.
+# targets a backend by UUID must reach that exact backend. Envoy merges the
+# per-AIM AIGatewayRoutes, and between model-name rules of equal specificity
+# the creation timestamp decides, which can pick the wrong deployment. The
+# UUID rule (x-ai-eg-backend + x-ai-eg-model) is more specific than any
+# model-name rule, so it wins; clients set both routing headers.
 # There is no per-backend identity in the response (both backends echo the
 # same served model name), so routing is verified via per-backend generated-
 # token counters: vLLM's generation_tokens_total, exposed by the aiwb API as
@@ -523,7 +704,7 @@ A chat completion targets backend A by UUID naming model B, using model A's key
 The same AIM model is deployed in a second project
     [Documentation]    Deploys the SAME catalog AIM (same served model name) into a fresh
     ...    second project so two backends share a model name on the gateway — the
-    ...    precondition for the same-model mis-routing bug. AIM-A must already be running
+    ...    precondition for the mis-routing bug. AIM-A must already be running
     ...    (run "An AIM model is running with api key" first).
     ...
     ...    Records A-side coordinates for the metric comparison (TEST_AIM_A_ID /
@@ -553,6 +734,8 @@ The same AIM model is deployed in a second project
     # Stand up project B (same user) and size it to the same selected model as project A.
     A Fresh Project With User Access Exists
     The project has GPU quota available
+    # The deploy payload names the HF token secret, and secrets are namespaced, so B needs its own copy.
+    A HuggingFace token is available for AIM deployment
 
     # Deploy the SAME model into B (TEST_AIM_NAME is unchanged). This yields a new
     # backend UUID (TEST_AIM_ID = B) but the same served model name as A.

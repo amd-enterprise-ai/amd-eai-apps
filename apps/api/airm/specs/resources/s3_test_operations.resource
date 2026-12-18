@@ -5,7 +5,7 @@
 *** Settings ***
 Documentation       S3 test operations using Kubernetes Jobs.
 ...                 Provides keywords to perform real S3 read/write/cleanup operations
-...                 via Kubernetes Jobs running Python with boto3.
+...                 via Kubernetes Jobs running the AWS CLI.
 Library             Process
 Library             Collections
 Library             String

@@ -97,7 +97,10 @@ export function ModelProfileSummary({ profile, t }: Props) {
     return null;
   }
   return (
-    <span className="flex flex-wrap items-center gap-1 text-xs text-muted">
+    <span
+      data-testid="model-profile-summary"
+      className="flex flex-wrap items-center gap-1 text-xs text-muted"
+    >
       {parts.map((part, index) => (
         <Fragment key={`${part}-${index}`}>
           {index > 0 ? <span aria-hidden>•</span> : null}

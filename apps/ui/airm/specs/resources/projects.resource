@@ -10,6 +10,7 @@ Resource            common/session.resource
 Resource            common/navigation.resource
 Resource            pages/projects_page.resource
 Resource            resources/resource_tracking.resource
+Library             ProjectDeletion
 
 
 *** Variables ***
@@ -244,8 +245,8 @@ The CPU guaranteed allocation matches the noted value
 
 The user appears in the project members list
     [Documentation]    Verifies that the newly added member appears in the members table.
-    Wait Until Keyword Succeeds    15s    2s
-    ...    Member should be in members table    ${TEST_ADDED_MEMBER_NAME}
+    Filter project members by name    ${TEST_ADDED_MEMBER_NAME}
+    User should be in project users tables    ${TEST_ADDED_MEMBER_NAME}
 
 The secrets tab shows available secrets
     [Documentation]    Verifies the secrets tab panel is loaded with content.
@@ -352,6 +353,7 @@ Track created project for cleanup
     TRY
         ${project_id}=    Get project ID by name    ${project_name}
         Track Project For Cleanup    ${project_id}
+        Remember Project Name    ${project_id}    ${project_name}
     EXCEPT
         Log    Could not track project '${project_name}' for cleanup    WARN
     END

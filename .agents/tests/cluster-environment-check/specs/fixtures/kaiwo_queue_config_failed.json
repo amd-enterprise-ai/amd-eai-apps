@@ -1,0 +1,12 @@
+{
+  "get kaiwoqueueconfigs.kaiwo.silogen.ai -A -o json": [
+    0,
+    "{\"items\": [{\"metadata\": {\"name\": \"kaiwo\"}, \"status\": {\"status\": \"FAILED\"}}]}",
+    ""
+  ],
+  "get events -A --field-selector involvedObject.kind=KaiwoQueueConfig -o json": [
+    0,
+    "{\"items\": [{\"involvedObject\": {\"kind\": \"KaiwoQueueConfig\", \"name\": \"kaiwo\"}, \"reason\": \"KaiwoQueueConfigLocalQueueCreateFailed\", \"message\": \"namespaces project-example not found\", \"lastTimestamp\": \"2026-10-20T01:00:00Z\"}]}",
+    ""
+  ]
+}

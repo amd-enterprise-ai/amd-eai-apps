@@ -441,6 +441,7 @@ const CustomModels = () => {
           namespace={activeProject}
           sourceUri={deployAim?.sourceUri}
           supportsProfileSelection
+          capability={aimForDeployment?.aggregated.capability}
         />
       )}
     </div>

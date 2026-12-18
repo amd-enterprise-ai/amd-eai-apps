@@ -1,0 +1,12 @@
+{
+  "get namespaces -o json": [
+    0,
+    "{\"items\": [{\"metadata\": {\"name\": \"e2e-apiserver-proj-aaa\", \"deletionTimestamp\": \"2026-10-23T14:47:00Z\"}, \"status\": {\"phase\": \"Terminating\"}}, {\"metadata\": {\"name\": \"e2e-runner\"}}, {\"metadata\": {\"name\": \"e2e-apiserver-testing\"}}]}",
+    ""
+  ],
+  "get localqueues.kueue.x-k8s.io -A -o json": [
+    0,
+    "{\"items\": [{\"metadata\": {\"namespace\": \"e2e-apiserver-proj-aaa\", \"name\": \"default\"}}, {\"metadata\": {\"namespace\": \"e2e-runner\", \"name\": \"default\"}}, {\"metadata\": {\"namespace\": \"e2e-apiserver-testing\", \"name\": \"default\"}}]}",
+    ""
+  ]
+}

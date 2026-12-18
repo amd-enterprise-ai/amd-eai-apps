@@ -494,3 +494,38 @@ def test_aim_service_adapter_ref_rejects_another_kind() -> None:
     """The reference shape is the contract with aim-engine, not a free-form object reference."""
     with pytest.raises(ValidationError):
         AIMServiceAdapterRef.model_validate({"kind": "ConfigMap", "name": "my-adapter"})
+
+
+def test_k8s_metadata_reads_the_versions_the_cluster_reports() -> None:
+    """generation is the client-facing version; resourceVersion is read for use as a write precondition."""
+    metadata = K8sMetadata.model_validate({"name": "svc", "generation": 7, "resourceVersion": "98765"})
+
+    assert metadata.generation == 7
+    assert metadata.resource_version == "98765"
+
+
+def test_k8s_metadata_versions_are_optional() -> None:
+    metadata = K8sMetadata.model_validate({"name": "svc"})
+
+    assert metadata.generation is None
+    assert metadata.resource_version is None
+
+
+def test_k8s_metadata_serializes_the_generation_but_not_the_resource_version() -> None:
+    """resourceVersion changes on every status write and is meaningless to a client, so it stays internal."""
+    metadata = K8sMetadata.model_validate({"name": "svc", "generation": 7, "resourceVersion": "98765"})
+
+    dumped = metadata.model_dump(by_alias=True)
+
+    assert dumped["generation"] == 7
+    assert "resourceVersion" not in dumped
+    assert "resource_version" not in dumped
+
+
+def test_a_service_read_from_the_cluster_keeps_its_versions() -> None:
+    service = AIMServiceResource.model_validate(
+        {"metadata": {"name": "svc", "generation": 3, "resourceVersion": "42"}, "spec": {"model": {"name": "m"}}}
+    )
+
+    assert service.metadata.generation == 3
+    assert service.metadata.resource_version == "42"

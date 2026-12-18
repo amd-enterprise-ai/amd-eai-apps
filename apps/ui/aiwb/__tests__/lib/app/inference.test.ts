@@ -6,10 +6,13 @@ import { afterEach, beforeEach, describe, expect, it, Mock, vi } from 'vitest';
 
 import {
   attachAdapterToDeployment,
+  DeploymentChangedError,
   deleteInferenceDeployment,
   deployInference,
   getInferenceDeployment,
+  getInferenceDeploymentProfile,
   getInferenceModel,
+  getInferenceProfileYaml,
   invalidateAdapterQueries,
   listAllInferenceDeployments,
   listAllInferenceModels,
@@ -18,6 +21,7 @@ import {
   updateInferenceAdapters,
   updateInferenceScaling,
 } from '@/lib/app/inference';
+import { APIRequestError } from '@amdenterpriseai/utils/app';
 import { AIMDeployPayload, type AIMService } from '@/types/aims';
 import { apiClient } from '@/lib/api-client';
 
@@ -266,15 +270,15 @@ describe('listAllInferenceModels', () => {
     });
   });
 
-  it('returns [] and does not throw on typed client error (graceful degrade)', async () => {
-    mockGet.mockResolvedValueOnce(failure(500));
+  it('rejects with the backend status when the catalog cannot be read', async () => {
+    mockGet.mockResolvedValueOnce(failure(502));
 
-    const result = await listAllInferenceModels();
-
-    expect(result).toEqual([]);
+    await expect(listAllInferenceModels()).rejects.toMatchObject({
+      statusCode: 502,
+    });
   });
 
-  it('returns [] when a subsequent page fails (graceful degrade)', async () => {
+  it('rejects rather than returning a partial list when a later page fails', async () => {
     mockGet
       .mockResolvedValueOnce(
         success({
@@ -284,9 +288,9 @@ describe('listAllInferenceModels', () => {
       )
       .mockResolvedValueOnce(failure(500));
 
-    const result = await listAllInferenceModels();
-
-    expect(result).toEqual([]);
+    await expect(listAllInferenceModels()).rejects.toMatchObject({
+      statusCode: 500,
+    });
   });
 });
 
@@ -523,15 +527,15 @@ describe('listAllInferenceDeployments', () => {
     );
   });
 
-  it('returns [] and does not throw on typed client error (graceful degrade)', async () => {
-    mockGet.mockResolvedValueOnce(failure(500));
+  it('rejects with the backend status when deployments cannot be read', async () => {
+    mockGet.mockResolvedValueOnce(failure(502));
 
-    const result = await listAllInferenceDeployments('proj-1');
-
-    expect(result).toEqual([]);
+    await expect(listAllInferenceDeployments('proj-1')).rejects.toMatchObject({
+      statusCode: 502,
+    });
   });
 
-  it('returns [] when a subsequent page fails (graceful degrade)', async () => {
+  it('rejects rather than returning a partial list when a later page fails', async () => {
     mockGet
       .mockResolvedValueOnce(
         success({
@@ -541,9 +545,9 @@ describe('listAllInferenceDeployments', () => {
       )
       .mockResolvedValueOnce(failure(500));
 
-    const result = await listAllInferenceDeployments('proj-1');
-
-    expect(result).toEqual([]);
+    await expect(listAllInferenceDeployments('proj-1')).rejects.toMatchObject({
+      statusCode: 500,
+    });
   });
 });
 
@@ -629,63 +633,137 @@ describe('updateInferenceAdapters', () => {
     );
   });
 
+  it('sends the version the adapter list was read from', async () => {
+    mockPatch.mockResolvedValueOnce(success(undefined));
+
+    await updateInferenceAdapters('proj-1', 'svc-1', ['adapter-a'], 4);
+
+    expect(mockPatch).toHaveBeenCalledWith(
+      '/api/projects/{project}/inference/{id}',
+      {
+        params: { path: { project: 'proj-1', id: 'svc-1' } },
+        body: { adapters: ['adapter-a'], expectedGeneration: 4 },
+      },
+    );
+  });
+
+  it('sends no version when none is given', async () => {
+    mockPatch.mockResolvedValueOnce(success(undefined));
+
+    await updateInferenceAdapters('proj-1', 'svc-1', ['adapter-a']);
+
+    expect(mockPatch.mock.calls[0][1].body.expectedGeneration).toBeUndefined();
+  });
+
+  it('throws DeploymentChangedError when the deployment changed since it was read', async () => {
+    mockPatch.mockResolvedValueOnce({
+      data: undefined,
+      error: {
+        detail:
+          'The deployment was changed by someone else after it was read (version 4, now 5). Reload it and apply the change again.',
+        additionalInfo: { currentGeneration: 5 },
+      },
+      response: { ok: false, status: 409, statusText: 'Conflict' },
+    });
+
+    const error = await updateInferenceAdapters(
+      'proj-1',
+      'svc-1',
+      ['adapter-a'],
+      4,
+    ).catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(DeploymentChangedError);
+    expect(error).toBeInstanceOf(APIRequestError);
+    expect(error).toMatchObject({
+      name: 'DeploymentChangedError',
+      statusCode: 409,
+      message: expect.stringContaining('changed by someone else'),
+      currentGeneration: 5,
+    });
+  });
+
+  it.each([
+    ['is absent', { detail: 'busy' }],
+    ['has no currentGeneration', { detail: 'busy', additionalInfo: {} }],
+    [
+      'is not a number',
+      { detail: 'busy', additionalInfo: { currentGeneration: '5' } },
+    ],
+    ['is not an object', { detail: 'busy', additionalInfo: 5 }],
+  ])(
+    'leaves currentGeneration undefined when additionalInfo %s',
+    async (_, body) => {
+      mockPatch.mockResolvedValueOnce({
+        data: undefined,
+        error: body,
+        response: { ok: false, status: 409, statusText: 'Conflict' },
+      });
+
+      const error = await updateInferenceAdapters(
+        'proj-1',
+        'svc-1',
+        ['adapter-a'],
+        4,
+      ).catch((e: unknown) => e);
+
+      expect(error).toBeInstanceOf(DeploymentChangedError);
+      expect(
+        (error as DeploymentChangedError).currentGeneration,
+      ).toBeUndefined();
+    },
+  );
+
+  it("reports the caller's own generation when the API gave up on a busy deployment", async () => {
+    mockPatch.mockResolvedValueOnce({
+      data: undefined,
+      error: {
+        detail:
+          'The deployment kept changing while the update was being applied; try again',
+        additionalInfo: { currentGeneration: 4 },
+      },
+      response: { ok: false, status: 409, statusText: 'Conflict' },
+    });
+
+    const error = await updateInferenceAdapters(
+      'proj-1',
+      'svc-1',
+      ['adapter-a'],
+      4,
+    ).catch((e: unknown) => e);
+
+    expect(error).toMatchObject({ statusCode: 409, currentGeneration: 4 });
+  });
+
   it('reports adapter update failures', async () => {
     mockPatch.mockResolvedValueOnce(failure(422));
 
-    await expect(
-      updateInferenceAdapters('proj-1', 'svc-1', ['invalid']),
-    ).rejects.toThrow(/Failed to update inference adapters/);
+    const error = await updateInferenceAdapters('proj-1', 'svc-1', [
+      'invalid',
+    ]).catch((e: unknown) => e);
+
+    expect(error).not.toBeInstanceOf(DeploymentChangedError);
+    expect(error).toMatchObject({
+      statusCode: 422,
+      message: expect.stringMatching(/Failed to update inference adapters/),
+    });
   });
 });
 
 describe('attachAdapterToDeployment', () => {
-  const deploymentWith = (adapterNames: string[]): AIMService =>
-    ({
-      id: 'svc-1',
-      spec: {
-        adapters: adapterNames.map((name) => ({ kind: 'AIMArtifact', name })),
-      },
-    }) as AIMService;
+  const deployment = { id: 'svc-1' } as AIMService;
 
-  beforeEach(() => {
-    mockGet.mockResolvedValue(
-      success(deploymentWith(['adapter-a', 'adapter-b'])),
-    );
-  });
-
-  it('PATCHes the merged, deduped adapter set onto the deployment', async () => {
+  it('asks the API to add the adapter without reading the deployment first', async () => {
     mockPatch.mockResolvedValueOnce(success(undefined));
 
-    await attachAdapterToDeployment(
-      'proj-1',
-      deploymentWith(['adapter-a', 'adapter-b']),
-      'adapter-b',
-    );
+    await attachAdapterToDeployment('proj-1', deployment, 'adapter-a');
 
+    expect(mockGet).not.toHaveBeenCalled();
     expect(mockPatch).toHaveBeenCalledWith(
       '/api/projects/{project}/inference/{id}',
       {
         params: { path: { project: 'proj-1', id: 'svc-1' } },
-        body: { adapters: ['adapter-a', 'adapter-b'] },
-      },
-    );
-  });
-
-  it('adds one adapter without dropping existing adapters', async () => {
-    mockGet.mockResolvedValueOnce(success(deploymentWith(['existing'])));
-    mockPatch.mockResolvedValueOnce(success(undefined));
-
-    await attachAdapterToDeployment(
-      'proj-1',
-      deploymentWith(['existing']),
-      'new',
-    );
-
-    expect(mockPatch).toHaveBeenCalledWith(
-      '/api/projects/{project}/inference/{id}',
-      {
-        params: { path: { project: 'proj-1', id: 'svc-1' } },
-        body: { adapters: ['existing', 'new'] },
+        body: { addAdapters: ['adapter-a'] },
       },
     );
   });
@@ -694,13 +772,14 @@ describe('attachAdapterToDeployment', () => {
     await expect(
       attachAdapterToDeployment('proj-1', {} as AIMService, 'adapter-a'),
     ).rejects.toThrow(/No inference deployment ID provided/);
+    expect(mockPatch).not.toHaveBeenCalled();
   });
 
   it('throws APIRequestError when the typed client returns an error', async () => {
     mockPatch.mockResolvedValueOnce(failure(500));
 
     await expect(
-      attachAdapterToDeployment('proj-1', deploymentWith([]), 'adapter-a'),
+      attachAdapterToDeployment('proj-1', deployment, 'adapter-a'),
     ).rejects.toThrow(/Failed to update inference adapters/);
   });
 
@@ -712,7 +791,7 @@ describe('attachAdapterToDeployment', () => {
     });
 
     await expect(
-      attachAdapterToDeployment('proj-1', deploymentWith([]), 'adapter-a'),
+      attachAdapterToDeployment('proj-1', deployment, 'adapter-a'),
     ).rejects.toThrow(/Failed to update inference adapters/);
   });
 });
@@ -744,5 +823,61 @@ describe('deleteInferenceDeployment', () => {
     await expect(deleteInferenceDeployment('proj-1', '')).rejects.toThrow(
       /No deployment ID provided/,
     );
+  });
+});
+
+describe('getInferenceProfileYaml', () => {
+  it('returns the exported catalog profile', async () => {
+    const exported = { profileName: 'catalog-profile', content: 'aim_id: x\n' };
+    mockGet.mockResolvedValue(success(exported));
+
+    await expect(getInferenceProfileYaml('catalog-profile')).resolves.toEqual(
+      exported,
+    );
+    expect(mockGet).toHaveBeenCalledWith(
+      '/api/inference/profiles/{name}/yaml',
+      { params: { path: { name: 'catalog-profile' } } },
+    );
+  });
+
+  it('throws an APIRequestError carrying the status when the export fails', async () => {
+    mockGet.mockResolvedValue(failure(404));
+
+    await expect(getInferenceProfileYaml('missing')).rejects.toMatchObject({
+      name: 'APIRequestError',
+      statusCode: 404,
+      // The caller adds its own wording, so the message is only the reason.
+      message: 'boom',
+    });
+  });
+});
+
+describe('getInferenceDeploymentProfile', () => {
+  it('returns the profile the deployment runs', async () => {
+    const exported = {
+      profileName: 'resolved-profile',
+      content: 'aim_id: x\n',
+    };
+    mockGet.mockResolvedValue(success(exported));
+
+    await expect(
+      getInferenceDeploymentProfile('proj-1', 'svc-1'),
+    ).resolves.toEqual(exported);
+    expect(mockGet).toHaveBeenCalledWith(
+      '/api/projects/{project}/inference/{id}/profile',
+      { params: { path: { project: 'proj-1', id: 'svc-1' } } },
+    );
+  });
+
+  it('throws an APIRequestError carrying the status and the reason when the export fails', async () => {
+    mockGet.mockResolvedValue(failure(409));
+
+    await expect(
+      getInferenceDeploymentProfile('proj-1', 'svc-1'),
+    ).rejects.toMatchObject({
+      name: 'APIRequestError',
+      statusCode: 409,
+      message: 'boom',
+    });
   });
 });

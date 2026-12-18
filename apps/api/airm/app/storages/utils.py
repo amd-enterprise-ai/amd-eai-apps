@@ -96,12 +96,6 @@ async def resolve_project_storage_composite_status(configmap, organization_secre
     if configmap_status == ConfigMapStatus.ADDED and secret_status == ProjectSecretStatus.PENDING:
         return ProjectStorageStatus.PENDING, f"Project secret pending. {reason_text}"
 
-    # Priority 4: Mixed states (one synced, one pending) -> Partially synced
-    if (configmap_status == ConfigMapStatus.ADDED and secret_status == ProjectSecretStatus.PENDING) or (
-        configmap_status == ConfigMapStatus.FAILED and secret_status == ProjectSecretStatus.SYNCED
-    ):
-        return (ProjectStorageStatus.SYNCED_ERROR, f"Mixed component states. {reason_text}")
-
     # Default: Unknown/unexpected state -> Failed
     return ProjectStorageStatus.FAILED, f"Unknown component states detected. {reason_text}"
 

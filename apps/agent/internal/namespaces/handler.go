@@ -24,6 +24,9 @@ type NamespaceHandler struct {
 	clientset kubernetes.Interface
 	publisher messaging.MessagePublisher
 	logger    logr.Logger
+	// PodSecurityLevel is stamped on every project namespace the handler creates, whatever the
+	// message asked for. Empty leaves the label as the message set it.
+	PodSecurityLevel string
 }
 
 // NewNamespaceHandler creates a new NamespaceHandler.
@@ -48,6 +51,7 @@ func (h *NamespaceHandler) HandleCreate(ctx context.Context, msg *messaging.RawM
 		"project_id", projectID,
 	)
 
+	applyPodSecurityLevel(namespace, h.PodSecurityLevel)
 	_, err = h.clientset.CoreV1().Namespaces().Create(ctx, namespace, metav1.CreateOptions{})
 	if err != nil {
 		reason := fmt.Sprintf("Failed to create namespace: %v", err)

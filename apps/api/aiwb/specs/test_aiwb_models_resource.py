@@ -222,3 +222,19 @@ def test_finetuning_from_existing_model_scenario_proves_real_training_not_just_p
 
     assert 'Finetuning workload should reach status "Complete"' in test_body
     assert 'Finetuning workload should reach status "Running"' not in test_body
+
+
+def test_finetuning_workload_wait_stops_on_terminal_failed():
+    """A Fail inside Wait Until Keyword Succeeds is retried, so a terminal workload failure
+    must use the helper that stops retries immediately."""
+    source = RESOURCE_PATH.read_text()
+    poll_rows = _keyword_rows(source, "Finetuning workload status should be")
+    assert [
+        "IF",
+        '"${status}" == "Failed" and "${target_status}" != "Failed"',
+    ] in poll_rows
+    assert [
+        "Fail Without Retry",
+        "Finetuning workload entered Failed state (expected ${target_status})",
+    ] in poll_rows
+    assert not any(row[0] == "Fail" for row in poll_rows)

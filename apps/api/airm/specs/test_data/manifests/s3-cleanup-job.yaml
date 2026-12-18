@@ -20,7 +20,7 @@ spec:
       restartPolicy: Never
       containers:
         - name: s3-cleanup
-          image: python:3.12-alpine
+          image: amazon/aws-cli:2.27.50
           env:
             - name: BUCKET_URL
               valueFrom:
@@ -56,117 +56,53 @@ spec:
             - name: TEST_DATA_PREFIX
               value: "PLACEHOLDER" # Will be replaced by Robot
           command:
-            - /bin/sh
+            - /bin/bash
             - -c
             - |
               set -e
               echo "=== S3 Cleanup Test Job ==="
-              echo "Installing boto3..."
-              pip install -q boto3
+              export AWS_DEFAULT_REGION=us-east-1
+              export AWS_EC2_METADATA_DISABLED=true
+              export AWS_REQUEST_CHECKSUM_CALCULATION=when_required
+              export AWS_RESPONSE_CHECKSUM_VALIDATION=when_required
+              BUCKET_URL="${BUCKET_URL%/}"
+              ENDPOINT="${BUCKET_URL%/*}"
+              BUCKET="${BUCKET_URL##*/}"
+              echo "Bucket: $BUCKET"
+              echo "Endpoint: $ENDPOINT"
+              echo "Prefix to delete: $TEST_DATA_PREFIX"
 
-              echo "Cleaning up e2e test data from S3..."
-              python3 <<'EOF'
-              import os
-              import boto3
-              from urllib.parse import urlparse
+              # An empty or broad prefix would mean every object in the bucket, so refuse
+              # anything that is not exactly this test's key prefix before any S3 call.
+              if ! echo "$TEST_DATA_PREFIX" | grep -Eq '^e2e-test-storage-[0-9]+-[0-9a-f]{12}/$'; then
+                echo "Refusing to delete with an unsafe S3 key prefix: '$TEST_DATA_PREFIX'"
+                exit 1
+              fi
 
-              # Parse bucket URL
-              bucket_url = os.environ['BUCKET_URL']
-              parsed = urlparse(bucket_url)
-              bucket_name = parsed.path.lstrip('/')
-              endpoint_url = f"{parsed.scheme}://{parsed.netloc}"
+              # Every direct-S3 test creates its own e2e-test-bucket-* bucket; delete a bucket
+              # only when its name proves that convention, since anything else may be
+              # platform- or user-owned.
+              case "$BUCKET" in e2e-test-bucket-*) DELETE_BUCKET=1 ;; *) DELETE_BUCKET=0 ;; esac
 
-              print(f"Bucket: {bucket_name}")
-              print(f"Endpoint: {endpoint_url}")
-              print(f"Prefix to delete: {os.environ['TEST_DATA_PREFIX']}")
+              # This Job reports truthfully and lets every real error fail it; keeping cleanup
+              # non-fatal for the test is the caller's job (the Robot keyword downgrades a
+              # failure to a warning).
+              if ! aws --endpoint-url "$ENDPOINT" s3api head-bucket --bucket "$BUCKET" 2>/tmp/head.err; then
+                if grep -Eq '404|Not Found|NoSuchBucket' /tmp/head.err; then
+                  echo "Bucket $BUCKET does not exist - nothing to clean up"
+                  exit 0
+                fi
+                cat /tmp/head.err
+                exit 1
+              fi
 
-              # Create S3 client
-              s3 = boto3.client(
-                  's3',
-                  endpoint_url=endpoint_url,
-                  aws_access_key_id=os.environ['AWS_ACCESS_KEY_ID'],
-                  aws_secret_access_key=os.environ['AWS_SECRET_ACCESS_KEY'],
-                  region_name='us-east-1'
-              )
+              # s3 rm paginates and batches deletes, and exits non-zero on any failure.
+              aws --endpoint-url "$ENDPOINT" s3 rm "s3://$BUCKET/$TEST_DATA_PREFIX" --recursive
 
-              # List only the objects owned by this test. An empty prefix would mean every object
-              # in the bucket, so refuse it before making any S3 call.
-              prefix = os.environ['TEST_DATA_PREFIX']
-              prefix_parts = prefix.removeprefix('e2e-test-storage-').removesuffix('/').split('-')
-              safe_prefix = (
-                  prefix.startswith('e2e-test-storage-')
-                  and prefix.endswith('/')
-                  and len(prefix_parts) == 2
-                  and prefix_parts[0].isdigit()
-                  and len(prefix_parts[1]) == 12
-                  and all(char in '0123456789abcdef' for char in prefix_parts[1])
-              )
-              if not safe_prefix:
-                  raise SystemExit(
-                      f"Refusing to delete with an unsafe S3 key prefix: {prefix!r}"
-                  )
-
-              # Every direct-S3 test creates its own e2e-test-bucket-* bucket. This generic Job
-              # deletes a bucket only when its name proves that it follows that test convention;
-              # anything else may be platform- or user-owned.
-              delete_bucket = bucket_name.startswith('e2e-test-bucket-')
-
-              # This Job reports truthfully and lets every real error fail it. Keeping cleanup
-              # non-fatal for the test is the caller's job -- the Robot keyword wraps this in
-              # TRY/EXCEPT and downgrades a failure to a warning. Swallowing errors here too
-              # would leave no layer able to say the objects were never deleted.
-
-              # Paginate: a single list call returns at most 1000 keys, so a caller that passes a
-              # broad prefix would otherwise have only its first page deleted and still be told
-              # the cleanup succeeded.
-              objects_to_delete = []
-              try:
-                  for page in s3.get_paginator('list_objects_v2').paginate(
-                      Bucket=bucket_name, Prefix=prefix
-                  ):
-                      objects_to_delete.extend(
-                          {'Key': obj['Key']} for obj in page.get('Contents') or []
-                      )
-              except s3.exceptions.NoSuchBucket:
-                  # Nothing was ever written here, so there is nothing to clean up.
-                  print(f"Bucket {bucket_name} does not exist - nothing to clean up")
-                  raise SystemExit(0)
-
-              if objects_to_delete:
-                  print(f"Found {len(objects_to_delete)} objects to delete:")
-                  for obj in objects_to_delete[:20]:
-                      print(f"  - {obj['Key']}")
-                  if len(objects_to_delete) > 20:
-                      print(f"  ... and {len(objects_to_delete) - 20} more")
-
-                  # delete_objects also caps at 1000 keys per request.
-                  errors = []
-                  for start in range(0, len(objects_to_delete), 1000):
-                      result = s3.delete_objects(
-                          Bucket=bucket_name,
-                          Delete={'Objects': objects_to_delete[start:start + 1000]}
-                      )
-                      # A per-key failure is reported in the response body, not raised.
-                      errors.extend(result.get('Errors') or [])
-
-                  if errors:
-                      for err in errors[:20]:
-                          print(f"  ! {err.get('Key')}: {err.get('Code')} {err.get('Message')}")
-                      raise SystemExit(
-                          f"Failed to delete {len(errors)} of {len(objects_to_delete)} objects"
-                      )
-
-                  print(f"✓ Successfully deleted {len(objects_to_delete)} test objects")
-              else:
-                  print(f"No objects found with prefix '{prefix}'")
-
-              if delete_bucket:
-                  # The writer creates a new bucket for this test, so it contains no unrelated
-                  # data. Delete it even when the write failed before creating an object.
-                  s3.delete_bucket(Bucket=bucket_name)
-                  print(f"✓ Successfully deleted test bucket {bucket_name}")
-              EOF
-
+              if [ "$DELETE_BUCKET" = 1 ]; then
+                aws --endpoint-url "$ENDPOINT" s3api delete-bucket --bucket "$BUCKET"
+                echo "Successfully deleted test bucket $BUCKET"
+              fi
               echo "=== S3 Cleanup Complete ==="
           resources:
             requests:

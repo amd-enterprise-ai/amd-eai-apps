@@ -7,6 +7,7 @@ import { useTranslation, Trans } from 'next-i18next';
 import type { UseFormReturn } from 'react-hook-form';
 
 import type { RuntimeProfileCatalogState } from '@/hooks/useRuntimeProfileCatalog';
+import { getAudioCapableImageFamily } from '@/lib/app/runtimeProfileCatalog';
 
 import {
   RuntimeProfileFields,
@@ -26,6 +27,8 @@ interface Props {
   disabledNotice?: string;
   /** Lifts the runtime-selection block so the wizard can gate its Next/submit. */
   onSelectionStateChange?: (state: RuntimeProfileSelectionState) => void;
+  /** The source's tags mark it speech-to-text, which needs the audio runtime. */
+  isSpeechModel?: boolean;
 }
 
 const ENGINE_ARGS_REFERENCE_URL =
@@ -49,11 +52,13 @@ export const StepRuntimeProfile = ({
   isDisabled = false,
   disabledNotice,
   onSelectionStateChange,
+  isSpeechModel = false,
 }: Props) => {
   const { t } = useTranslation('models', {
     keyPrefix: 'customModels.import.steps.runtime',
   });
   const catalogDisabled = catalog.isLoading || catalog.isError || isDisabled;
+  const audioImageFamily = getAudioCapableImageFamily(catalog.imageFamilies);
   const fieldLabels = {
     containerImage: {
       label: t('fields.containerImage.label'),
@@ -98,6 +103,25 @@ export const StepRuntimeProfile = ({
           data-testid="custom-model-import-runtime-disabled-notice"
         >
           {disabledNotice}
+        </div>
+      )}
+
+      {/* Without the catalog, audio-image availability is unknown; the catalog
+          error is surfaced separately, so say nothing rather than misdiagnose. */}
+      {isSpeechModel && !catalog.isLoading && !catalog.isError && (
+        <div
+          className={
+            audioImageFamily
+              ? 'rounded-medium border border-default-200 bg-default-50 px-4 py-3 text-sm text-foreground'
+              : 'rounded-medium border border-warning/40 bg-warning/10 px-4 py-3 text-sm text-foreground'
+          }
+          data-testid="custom-model-import-runtime-speech-notice"
+        >
+          {audioImageFamily
+            ? t('speechModel.audioImage', {
+                image: audioImageFamily.displayName,
+              })
+            : t('speechModel.selectAudioImage')}
         </div>
       )}
 

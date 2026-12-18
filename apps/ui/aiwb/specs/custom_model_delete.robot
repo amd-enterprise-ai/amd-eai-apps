@@ -14,6 +14,7 @@ Resource            resources/custom_model_delete.resource
 Resource            resources/airm_projects.resource
 
 Suite Teardown      Run Keywords    Clean Up All Created Custom Models    AND    Clean Up All Created Projects
+Test Tags           needs-aim-images    requires-base-image-family
 Test Setup          Open test browser
 Test Teardown       Close test browser
 

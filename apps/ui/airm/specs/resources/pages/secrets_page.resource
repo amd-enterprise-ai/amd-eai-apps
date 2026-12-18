@@ -14,7 +14,7 @@ Documentation       Page object for the AIRM UI Secrets page.
 ...                 vs KubernetesSecret). Each row has an actions menu with
 ...                 "Edit assignment" and "Delete" options.
 ...
-...                 The page has filter controls: a search textbox, a Type dropdown,
+...                 The page has filter controls: a search box, a Type dropdown,
 ...                 and a Scope dropdown. A "Create new secret" button opens a dialog.
 
 
@@ -23,7 +23,7 @@ ${SECRETS_PATH}                     /secrets
 ${SECRETS_TABLE_SELECTOR}           main table
 ${SECRETS_ROW_SELECTOR}             main table tbody tr
 ${CREATE_SECRET_BUTTON}             button:has-text("Create new secret")
-${ADD_SECRET_DIALOG_TITLE}          Add Secret
+${ADD_SECRET_DIALOG_TITLE}          Add secret
 ${ADD_SECRET_SUBMIT}                button:has-text("Add secret")
 ${SEARCH_INPUT_PLACEHOLDER}         Search
 ${DELETE_MENU_ITEM}                 Delete
@@ -106,7 +106,7 @@ Click create new secret button
     VAR    ${btn}    css=${CREATE_SECRET_BUTTON}
     Click    ${btn}
     # Wait for dialog to appear
-    Wait For Elements State    css=section >> text="${ADD_SECRET_DIALOG_TITLE}"    visible    timeout=10s
+    Wait For Elements State    css=[role="dialog"] [data-slot="drawer-heading"]:text-is("${ADD_SECRET_DIALOG_TITLE}")    visible    timeout=10s
 
 Fill secret yaml field
     [Documentation]    Fills the external secret YAML textarea in the create dialog.
@@ -126,7 +126,7 @@ Click add secret submit
 Add secret dialog should be closed
     [Documentation]    Waits for the add secret dialog to close after submission.
 
-    Wait For Elements State    css=section >> text="${ADD_SECRET_DIALOG_TITLE}"    detached    timeout=15s
+    Wait For Elements State    css=[role="dialog"] [data-slot="drawer-heading"]:text-is("${ADD_SECRET_DIALOG_TITLE}")    detached    timeout=15s
 
 Open actions menu for secret
     [Documentation]    Opens the actions dropdown menu for a specific secret row.
@@ -154,7 +154,7 @@ Enter secret search text
     [Documentation]    Types text into the search input field on the secrets page.
     [Arguments]    ${search_text}
 
-    VAR    ${search}    role=textbox[name="${SEARCH_INPUT_PLACEHOLDER}"]
+    VAR    ${search}    role=searchbox[name="${SEARCH_INPUT_PLACEHOLDER}"]
     Fill Text    ${search}    ${search_text}
 
 Open actions menu for secret by row button
@@ -195,9 +195,12 @@ Select project in assignment dialog
         Log    Project selector trigger not found with default text, looking for alternatives    DEBUG
     END
 
-    VAR    ${option}    css=[role="option"]:has-text("${project_name}")
+    VAR    ${option}    role=option[name=/^${{re.escape($project_name)}}$/]
     Wait For Elements State    ${option}    visible    timeout=5s
     Click    ${option}
+    # The multi-select listbox stays open after a pick; its underlay would swallow the Save click.
+    Keyboard Key    press    Escape
+    Wait For Elements State    css=[role="listbox"]    detached    timeout=5s
 
 Click save assignment
     [Documentation]    Clicks the "Save changes" button in the assignment dialog.

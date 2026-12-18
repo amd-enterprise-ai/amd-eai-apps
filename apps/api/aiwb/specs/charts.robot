@@ -13,7 +13,7 @@ Test Teardown       Clean Up All Created Charts
 *** Test Cases ***
 Create new chart
     [Documentation]    Verify that a new chart can be created with required files
-    [Tags]                  charts                  create                  smoke
+    [Tags]                  charts                  create                  smoke    pr-smoke
 
     Given required chart files exist
     And valid chart data is prepared
@@ -75,7 +75,7 @@ Create chart with nested template files
 
 Reject chart upload with a file escaping the chart directory
     [Documentation]    Verify that a chart cannot place files outside its own directory on the server
-    [Tags]                  charts                  create                  negative                security                smoke
+    [Tags]                  charts                  create                  negative                security                smoke    pr-smoke
 
     Given valid chart data is prepared
     When a chart is uploaded with a file that escapes the chart directory

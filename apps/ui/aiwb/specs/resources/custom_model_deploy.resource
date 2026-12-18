@@ -38,7 +38,7 @@ A custom model is deployed and running in the project
 
     A custom model is onboarded in the project
     Custom model onboarding status should be "Ready"
-    Project quota is set to    gpu_count=2
+    The project has quota for the custom model's Default profile
     Custom model is deployed as an AIM service
     Deployed AIM reaches Running state
 
@@ -64,9 +64,29 @@ Two custom model deployments run on different profiles
     VAR    ${TEST_PROFILE_LABEL_B}    ${label_b}    scope=TEST
     VAR    ${profile_b}    ${TEST_SELECTED_PROFILE}    scope=TEST
     ${gpu_quota}=    Evaluate    2 * ${TEST_PROFILE_ACCELERATOR_COUNT}
-    Project quota is set to    gpu_count=${gpu_quota}
+    Set project quota for model GPU count    ${gpu_quota}
     Custom model is deployed and running on profile "${profile_a}"
     Custom model is deployed and running on profile "${profile_b}"
+
+The custom model is deployed from a manifest that names it by its canonical id
+    [Documentation]    Applies the deployment the way a hand-written manifest does: pinned to the
+    ...                model's Default profile, with spec.model.name set to the model's canonical
+    ...                id ("org/model"), which names no resource, and without the workbench's own
+    ...                labels. aim-engine serves the pinned profile regardless, so it needs no GPU
+    ...                for the details page to render. Waits for aim-engine to resolve the profile,
+    ...                since the page reads the model through it and does not poll for it.
+    ...                Sets: TEST_HAND_WRITTEN_SERVICE, TEST_AIM_ID
+    The onboarded model's Default profile is ready
+    ${namespace}=    Get Project Namespace
+    ${default}=    Get Custom Model Profile    ${namespace}    ${TEST_CUSTOM_MODEL_NAME}    default    expected_status=200
+    ${service_name}=    Test Name    manifest-deploy
+    Apply AIMService Pinning Profile    ${service_name}    ${CUSTOM_MODELS_PUBLIC_REPO}
+    ...    ${default.json()}[profile][metadata][name]    ${namespace}
+    VAR    ${TEST_HAND_WRITTEN_SERVICE}    ${service_name}    scope=TEST
+    ${service_id}=    Wait Until Keyword Succeeds    1 min    5 sec
+    ...    Id of the AIM service named    ${service_name}
+    VAR    ${TEST_AIM_ID}    ${service_id}    scope=TEST
+    Wait Until Keyword Succeeds    2 min    5 sec    Get Resolved Profile Name
 
 User is on the chat page for the custom model deployment
     [Documentation]    Navigates to the chat page with the running custom model deployment
@@ -135,8 +155,14 @@ User chooses the profile they added
 
 User submits the deployment form
     [Documentation]    Clicks the Deploy confirm button in the drawer footer to submit the
-    ...                deploy request. Waits for the button to be enabled before clicking.
+    ...                deploy request. The drawer requires a profile and picks the Default
+    ...                only once the model's profiles have loaded, while Deploy is already
+    ...                enabled; a submit before then fails validation without a request,
+    ...                and the later auto-pick clears the error, so the drawer just stays
+    ...                open. Waiting for the chosen profile's details makes the submit
+    ...                carry a profile, as a user would see before clicking.
 
+    Deploy drawer should show profile information
     Submit custom model deploy drawer
 
 User opens the undeploy action for the deployment with display name "${name}"
@@ -188,8 +214,7 @@ Id of the AIM service deployed for the custom model
     ...                the browser never sees the id, and this test deploys the model once.
 
     ${namespace}=    Get Project Namespace
-    ${response}=    List AIM Services    ${namespace}    expected_status=200
-    ${services}=    Get From Dictionary    ${response.json()}    data    default=@{EMPTY}
+    ${services}=    All inference deployments in the project    ${namespace}
     FOR    ${svc}    IN    @{services}
         ${spec}=    Get From Dictionary    ${svc}    spec    default=&{EMPTY}
         ${model_obj}=    Get From Dictionary    ${spec}    model    default=&{EMPTY}
@@ -199,6 +224,15 @@ Id of the AIM service deployed for the custom model
         END
     END
     Fail    No deployment found for custom model ${TEST_CUSTOM_MODEL_NAME}
+
+Id of the AIM service named
+    [Documentation]    Single-poll helper: the workbench id of the deployment with the given
+    ...                resource name, once the workbench lists it.
+    [Arguments]    ${service_name}
+    ${namespace}=    Get Project Namespace
+    ${services}=    All inference deployments in the project    ${namespace}
+    ${service_id}=    Id Of Service Named    ${services}    ${service_name}
+    RETURN    ${service_id}
 
 The model deployment success toast should be shown
     [Documentation]    Confirms the success feedback appears after the deploy form is
@@ -260,8 +294,9 @@ Clean up custom model deployment if present
     ...                spec.model matches the model onboarded in this test and deletes it.
     ...                Runs after the test body so a mid-test failure cannot leave an
     ...                AIMService behind when the browser-based undeploy step did not
-    ...                execute. Tolerates every failure — teardown must never mask the
-    ...                actual test result.
+    ...                execute. Tolerates a missing model, project or listing. Every
+    ...                matching service gets a removal attempt; any failed removal then
+    ...                fails the teardown, reported apart from the test body.
     ${model_name}=    Get Variable Value    ${TEST_CUSTOM_MODEL_NAME}    ${None}
     IF    $model_name is None    RETURN
     ${namespace}=    Get Variable Value    ${TEST_PROJECT}    ${None}
@@ -270,12 +305,18 @@ Clean up custom model deployment if present
     ${response}=    List AIM Services    ${ns}    expected_status=any
     IF    ${response.status_code} != 200    RETURN
     ${services}=    Get From Dictionary    ${response.json()}    data    default=@{EMPTY}
-    FOR    ${svc}    IN    @{services}
-        ${spec}=    Get From Dictionary    ${svc}    spec    default=&{EMPTY}
-        ${model_obj}=    Get From Dictionary    ${spec}    model    default=&{EMPTY}
-        ${svc_model}=    Get From Dictionary    ${model_obj}    name    default=${EMPTY}
-        IF    "${svc_model}" == "${model_name}"
-            ${svc_id}=    Get From Dictionary    ${svc}    id
-            Undeploy AIM    ${svc_id}    ${ns}    expected_status=any
-        END
+    ${deployments}=    AIM deployments serving model    ${services}    ${model_name}    ${ns}
+    Every AIM deployment is removed    ${deployments}
+
+Clean up hand-written deployment if present
+    [Documentation]    Idempotent test teardown: deletes the AIMService applied from a manifest,
+    ...                which the workbench-driven cleanup misses because its spec.model.name is
+    ...                not the onboarded model's resource name. Tolerates every failure.
+    ${service_name}=    Get Variable Value    ${TEST_HAND_WRITTEN_SERVICE}    ${None}
+    IF    $service_name is None    RETURN
+    ${namespace}=    Get Project Namespace
+    TRY
+        Delete AIMService CR    ${service_name}    ${namespace}
+    EXCEPT    AS    ${error}
+        Log    Could not delete hand-written deployment ${service_name}: ${error}    WARN
     END

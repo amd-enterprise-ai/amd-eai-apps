@@ -18,6 +18,7 @@ from ..clusters.repository import get_cluster_by_id
 from ..messaging.sender import MessageSender
 from ..metrics.service import get_gpu_and_node_counts_for_workload
 from ..projects.models import Project
+from ..projects.repository import get_project_by_id
 from .constants import WORKLOAD_STATS_STATUSES
 from .enums import WorkloadComponentKind, WorkloadStatus, WorkloadType
 from .messaging import (
@@ -180,7 +181,12 @@ async def submit_delete_workload(
     await increment_workload_time_summary(session, workload.id, workload.status, duration_in_status)
     await update_workload_status_in_db(session, workload, WorkloadStatus.DELETING, datetime.now(UTC), user)
 
-    message = DeleteWorkloadMessage(message_type="delete_workload", workload_id=workload.id)
+    # The project name is the namespace its workloads are deployed into. Naming it lets the agent
+    # search that namespace instead of every project namespace on the cluster.
+    project = await get_project_by_id(session, workload.project_id)
+    message = DeleteWorkloadMessage(
+        message_type="delete_workload", workload_id=workload.id, namespace=project.name if project else None
+    )
     await message_sender.enqueue(workload.cluster_id, message)
 
 

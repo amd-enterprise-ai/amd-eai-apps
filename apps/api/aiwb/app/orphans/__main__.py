@@ -11,6 +11,8 @@ import sys
 from api_common import database
 from api_common.database import dispose_db, init_db
 
+from ..apikeys.service import ensure_store_matches_existing_keys
+from ..config import API_KEYS_MANAGEMENT_ENABLED
 from ..dispatch.config import load_k8s_config
 from ..dispatch.kube_client import init_kube_client
 from ..minio import init_minio_client
@@ -41,10 +43,10 @@ async def async_main(dry_run: bool) -> None:
     await load_k8s_config()
     kube_client = await init_kube_client()
     # Not needed to preview, since nothing is revoked; required to act.
-    openbao_client = init_openbao_client()
+    openbao_client = init_openbao_client() if API_KEYS_MANAGEMENT_ENABLED else None
 
     try:
-        if openbao_client is None and not dry_run:
+        if API_KEYS_MANAGEMENT_ENABLED and openbao_client is None and not dry_run:
             sys.exit("Refusing to reclaim anything: Object storage credentials cannot be revoked without OpenBao")
 
         live_namespaces = await get_namespaces(kube_client)
@@ -54,7 +56,22 @@ async def async_main(dry_run: bool) -> None:
             )
 
         async with database.session_maker() as session:
-            await reclaim(session, kube_client, minio_client, openbao_client, live_namespaces, dry_run=dry_run)
+            if not API_KEYS_MANAGEMENT_ENABLED and not dry_run:
+                # The API refuses to start with keys and no store, but this CLI runs on its own. Sweeping
+                # the datasets and storage here would strand credentials that nothing can revoke.
+                try:
+                    await ensure_store_matches_existing_keys(session, openbao_client)
+                except RuntimeError as e:
+                    sys.exit(f"Refusing to reclaim anything: {e}")
+            await reclaim(
+                session,
+                kube_client,
+                minio_client,
+                openbao_client,
+                live_namespaces,
+                dry_run=dry_run,
+                reclaim_keys=API_KEYS_MANAGEMENT_ENABLED,
+            )
     finally:
         if openbao_client is not None:
             await openbao_client.close()

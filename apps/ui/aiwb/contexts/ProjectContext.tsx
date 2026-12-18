@@ -19,6 +19,8 @@ import type { ProjectsResponse } from '@/types/projects';
 
 interface ProjectContextType {
   isStandaloneMode: boolean;
+  /** True until the install-time configuration has been read; the flags below are not final yet. */
+  isAppConfigLoading: boolean;
   apiKeysManagementEnabled: boolean;
   aiGatewayEnabled: boolean;
   aiGatewayUrl?: string;
@@ -51,24 +53,22 @@ export const ProjectProvider = ({ children }: ProjectProviderProps) => {
 
   const projectFromUrl = router.query.project as string | undefined;
 
-  const { data: appConfig } = useQuery<AppConfig>({
-    queryKey: ['appConfig'],
-    queryFn: getAppConfig,
-    initialData: {
-      isStandaloneMode: false,
-      defaultNamespace: null,
-      apiKeysManagementEnabled: true,
-      aiGatewayEnabled: true,
-    },
-  });
+  // No initial data: API-key management is an install-time choice that is off on some
+  // installs, and presuming it on until the configuration arrives would show its menu
+  // item and page to users of those installs.
+  const { data: appConfig, isPending: isAppConfigLoading } =
+    useQuery<AppConfig>({
+      queryKey: ['appConfig'],
+      queryFn: getAppConfig,
+    });
 
   const {
-    isStandaloneMode,
-    defaultNamespace,
-    apiKeysManagementEnabled = true,
+    isStandaloneMode = false,
+    defaultNamespace = null,
+    apiKeysManagementEnabled = false,
     aiGatewayEnabled = true,
     aiGatewayUrl,
-  } = appConfig;
+  } = appConfig ?? {};
 
   const { data, isLoading, error, refetch } = useQuery<ProjectsResponse>({
     queryKey: ['user-projects'],
@@ -151,10 +151,11 @@ export const ProjectProvider = ({ children }: ProjectProviderProps) => {
   const value: ProjectContextType = useMemo(
     () => ({
       isStandaloneMode,
+      isAppConfigLoading,
       apiKeysManagementEnabled,
       aiGatewayEnabled,
       aiGatewayUrl,
-      airmAppUrl: appConfig.airmAppUrl,
+      airmAppUrl: appConfig?.airmAppUrl,
       activeProject,
       projects,
       isLoading,
@@ -166,10 +167,11 @@ export const ProjectProvider = ({ children }: ProjectProviderProps) => {
     }),
     [
       isStandaloneMode,
+      isAppConfigLoading,
       apiKeysManagementEnabled,
       aiGatewayEnabled,
       aiGatewayUrl,
-      appConfig.airmAppUrl,
+      appConfig?.airmAppUrl,
       activeProject,
       projects,
       isLoading,

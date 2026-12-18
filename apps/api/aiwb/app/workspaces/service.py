@@ -12,6 +12,7 @@ from api_common.exceptions import ConflictException, NotFoundException
 from ..charts.models import Chart
 from ..charts.service import get_chart
 from ..charts.utils import render_helm_template
+from ..config import AIM_ROUTING_ENABLED
 from ..dispatch.kube_client import KubernetesClient
 from ..workloads.enums import WorkloadStatus, WorkloadType
 from ..workloads.models import Workload
@@ -25,7 +26,7 @@ from .enums import (
     workspace_type_chart_name_mapping,
 )
 from .schemas import DevelopmentWorkspaceRequest
-from .utils import check_workspace_availability_per_namespace, pin_workspace_route_hostname
+from .utils import check_workspace_availability_per_namespace, drop_http_routes, pin_workspace_route_hostname
 
 
 async def get_chart_by_workspace_type(session: AsyncSession, workspace_type: WorkspaceType) -> Chart:
@@ -113,8 +114,10 @@ async def create_development_workspace(
         )
         # Pin the workspace route to the dedicated workspaces.<domain> host before
         # applying (and before storing workload.manifest, so the persisted copy and
-        # the live route agree) — see pin_workspace_route_hostname.
-        manifest = pin_workspace_route_hostname(manifest)
+        # the live route agree) — see pin_workspace_route_hostname. With routing off
+        # the route is dropped instead, for the same reason: the stored manifest is
+        # what the external address is later read from.
+        manifest = pin_workspace_route_hostname(manifest) if AIM_ROUTING_ENABLED else drop_http_routes(manifest)
 
         await apply_manifest(kube_client, manifest, workload, namespace, submitter)
         workload.manifest = manifest

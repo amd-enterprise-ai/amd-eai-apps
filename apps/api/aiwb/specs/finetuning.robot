@@ -31,13 +31,14 @@ Resource    resources/airm_keywords.resource
 Resource    resources/api/common.resource
 Resource    resources/airm_projects.resource
 Library             Collections
-Suite Teardown      Teardown Finetuning Suite
+Test Tags           needs-finetunable-models
+Suite Teardown      Run Keywords    Teardown Finetuning Suite    AND    Release quota held by shared projects
 
 
 *** Test Cases ***
 Finetuning workload starts running
     [Documentation]    Verify that the finetuning workload reaches Running status
-    [Tags]    finetuning    workload    status    gpu
+    [Tags]    finetuning    workload    status    requires-gpu    needs-aim-images    requires-finetunable-model    requires-gpu-unallocated:1
 
     Given a ready project with user access exists
     And the project has fine-tuning quota available
@@ -60,7 +61,7 @@ Fine-tuning job runs on a GPU its base model supports
 Running fine-tuning job reports its planned output
     [Documentation]    A fine-tuning job tells users whether it will produce a full model,
     ...    merged model, or reusable adapter while work is still in progress.
-    [Tags]    finetuning    workload    list    gpu
+    [Tags]    finetuning    workload    list    requires-gpu    needs-aim-images    requires-finetunable-model    requires-gpu-unallocated:1
 
     Given a ready project with user access exists
     And the project has fine-tuning quota available
@@ -72,7 +73,7 @@ Running fine-tuning job reports its planned output
 Adapter fine-tuning job reports its planned output
     [Documentation]    A submitted adapter run is distinguishable from model-producing runs
     ...    before its reusable artifact has been created.
-    [Tags]    finetuning    adapters    workload    list    gpu
+    [Tags]    finetuning    adapters    workload    list    requires-gpu    needs-aim-images    requires-lora-recipe    requires-gpu-unallocated:1
     [Teardown]    The current fine-tuning job is torn down
 
     Given a ready project with user access exists
@@ -87,7 +88,7 @@ Fine-tuning accepts the settings its base model reports
     [Documentation]    A user who starts a run from the settings shown against a base model does
     ...    not have to translate them: the numbers offered when choosing the model are the same
     ...    numbers a job submission takes.
-    [Tags]    finetuning    models    create    gpu
+    [Tags]    finetuning    models    create    requires-gpu    needs-aim-images    requires-finetunable-model    requires-gpu-unallocated:1
     [Teardown]    The current fine-tuning job is torn down
 
     Given a ready project with user access exists
@@ -101,7 +102,7 @@ Fine-tuning without settings trains with the base model's own
     [Documentation]    A user who starts a run without naming any training settings gets the run
     ...    their chosen base model describes, rather than one trained at numbers the platform
     ...    picked on their behalf.
-    [Tags]    finetuning    models    create    gpu    kubectl
+    [Tags]    finetuning    models    create    requires-gpu    kubectl    needs-aim-images    requires-finetunable-model    requires-gpu-unallocated:1
     [Teardown]    The current fine-tuning job is torn down
 
     Given a ready project with user access exists
@@ -114,7 +115,7 @@ Fine-tuning without settings trains with the base model's own
 
 Finetuning workload completes
     [Documentation]    Verify that the finetuning workload completes successfully
-    [Tags]    finetuning    workload    complete    gpu
+    [Tags]    finetuning    workload    complete    requires-gpu    needs-aim-images    requires-finetunable-model    requires-gpu-unallocated:1
 
     Given a ready project with user access exists
     And the project has fine-tuning quota available
@@ -125,7 +126,7 @@ Finetuning workload completes
 Finetuned model exists with expected fields
     [Documentation]    Verify that a finetuned model exists and has expected fields (name, status, creator).
     ...    Runs after workload completes so the AIMModel CR is guaranteed to exist.
-    [Tags]    finetuning    create    smoke    gpu
+    [Tags]    finetuning    create    smoke    requires-gpu    needs-aim-images    requires-finetunable-model    requires-gpu-unallocated:1
 
     Given a ready project with user access exists
     And the project has fine-tuning quota available
@@ -137,7 +138,7 @@ Finetuned model exists with expected fields
 Finetuned model keeps its description
     [Documentation]    A user's explanation of a fine-tuning run remains attached to the model
     ...    it produces and is returned when the model is inspected later.
-    [Tags]    finetuning    model    description    gpu
+    [Tags]    finetuning    model    description    requires-gpu    needs-aim-images    requires-finetunable-model    requires-gpu-unallocated:1
 
     Given a ready project with user access exists
     And the project has fine-tuning quota available
@@ -148,11 +149,24 @@ Finetuned model keeps its description
     Then the finetuned model should carry its description
     And the fine-tuning workload should carry its description
 
+Finetuned model records its training provenance
+    [Documentation]    A user can inspect the effective settings and dataset that produced a model.
+    [Tags]    finetuning    model    detail    requires-gpu    needs-aim-images    requires-finetunable-model    requires-gpu-unallocated:1
+
+    Given a ready project with user access exists
+    And the project has fine-tuning quota available
+    And finetuning storage credentials are available to the project
+    And a finetuning workload exists
+    And Finetuning workload should reach status "Complete"
+
+    When the finetuned model is inspected
+    Then the finetuned model should record its training provenance
+
 Finetuning model appears in model list
     [Documentation]    Verify that a completed finetuned model appears in the namespace model list.
     ...    The list is K8s-based — it shows completed AIMModel CRs with workload-id labels.
     ...    Runs after workload completes so the AIMModel CR is guaranteed to exist.
-    [Tags]    finetuning    models    list    gpu
+    [Tags]    finetuning    models    list    requires-gpu    needs-aim-images    requires-finetunable-model    requires-gpu-unallocated:1
 
     Given a ready project with user access exists
     And the project has fine-tuning quota available
@@ -164,7 +178,7 @@ Finetuning model appears in model list
 User can browse fine-tuned models page by page
     [Documentation]    Fine-tuned models in a project are served in pages rather
     ...                than as one flat list.
-    [Tags]    finetuning    models    list    pagination
+    [Tags]    -needs-finetunable-models    finetuning    models    list    pagination
 
     Given a ready project with user access exists
     When fine-tuned models are listed for the project
@@ -173,8 +187,8 @@ User can browse fine-tuned models page by page
 Fine-tuning job uses every selected dataset
     [Documentation]    A user can start one fine-tuning job with multiple datasets
     ...                and see each dataset in the job details.
-    [Tags]    finetuning    datasets    create
-    [Teardown]    The multi-dataset fine-tuning job is torn down
+    [Tags]    finetuning    datasets    create    needs-aim-images    requires-finetunable-model
+    [Teardown]    The current fine-tuning job is torn down
 
     Given a ready project with user access exists
     And finetuning storage credentials are available to the project
@@ -185,8 +199,8 @@ Fine-tuning job uses every selected dataset
 Deleted dataset remains in fine-tuning job history
     [Documentation]    Deleting a dataset does not erase its association with an
     ...                existing fine-tuning job.
-    [Tags]    finetuning    datasets    delete
-    [Teardown]    The multi-dataset fine-tuning job is torn down
+    [Tags]    finetuning    datasets    delete    needs-aim-images    requires-finetunable-model
+    [Teardown]    The current fine-tuning job is torn down
 
     Given a ready project with user access exists
     And finetuning storage credentials are available to the project
@@ -198,7 +212,7 @@ Fine-tuning that was not asked for an adapter leaves none behind
     [Documentation]    Verify a run that asked for a model produces no adapter alongside it.
     ...    Adapter output is opt-in, so a user who never asked for one must not have to
     ...    discover, name, and clean up an artifact they did not request.
-    [Tags]    finetuning    adapters    gpu
+    [Tags]    finetuning    adapters    requires-gpu    needs-aim-images    requires-finetunable-model    requires-gpu-unallocated:1
 
     Given a ready project with user access exists
     And the project has fine-tuning quota available
@@ -210,7 +224,7 @@ Fine-tuning that was not asked for an adapter leaves none behind
 
 Finetuned model becomes ready
     [Documentation]    Verify that the finetuned model onboarding status becomes ready after workload completes
-    [Tags]    finetuning    model    onboarding    gpu
+    [Tags]    finetuning    model    onboarding    requires-gpu    needs-aim-images    requires-finetunable-model    requires-gpu-unallocated:1
 
     Given a ready project with user access exists
     And the project has fine-tuning quota available
@@ -223,7 +237,7 @@ Finetuned model can be used as base model for a new finetuning run
     ...    new finetuning run, that the request is accepted, and that the new job actually loads
     ...    and trains against that base to completion — not merely admitted and left Running,
     ...    which would only prove the pod was scheduled.
-    [Tags]    finetuning    create    models    gpu
+    [Tags]    finetuning    create    models    requires-gpu    needs-aim-images    requires-finetunable-model    requires-gpu-unallocated:1
 
     Given a ready project with user access exists
     And the project has fine-tuning quota available
@@ -239,7 +253,7 @@ Finetuned model can be used as base model for a new finetuning run
 
 Finetune with invalid data fails
     [Documentation]    Verify that a finetune request with invalid data fails with 422
-    [Tags]    finetuning    error    invalid-data
+    [Tags]    -needs-finetunable-models    finetuning    error    invalid-data    pr-smoke
 
     Given a ready project with user access exists
 
@@ -256,7 +270,7 @@ Finetune with invalid data fails
 
 Fine-tuning request with ambiguous dataset selection is rejected
     [Documentation]    A fine-tuning request must use one dataset selection format.
-    [Tags]    finetuning    datasets    error    invalid-data
+    [Tags]    -needs-finetunable-models    finetuning    datasets    error    invalid-data
 
     Given a ready project with user access exists
     And finetune dataset exists
@@ -266,7 +280,7 @@ Fine-tuning request with ambiguous dataset selection is rejected
 Base models say whether they can produce an adapter
     [Documentation]    Verify every base model on offer reports how it trains, so a user can
     ...    tell which ones can leave a reusable adapter behind before committing to a run.
-    [Tags]    finetuning    models    list    smoke
+    [Tags]    finetuning    models    list    smoke    requires-gpu    needs-aim-images    requires-finetunable-model
 
     Given a ready project with user access exists
 
@@ -278,7 +292,7 @@ Asking for an adapter from a base model that cannot produce one is refused
     [Documentation]    Verify a base model that trains every weight refuses an adapter request
     ...    up front. Training for hours and then discarding what was asked for is the outcome
     ...    this prevents, so the refusal must arrive before any job starts.
-    [Tags]    finetuning    adapters    negative    smoke
+    [Tags]    finetuning    adapters    negative    smoke    requires-gpu    needs-aim-images    requires-full-parameter-base-model
 
     Given a ready project with user access exists
     And a base model that cannot produce an adapter is offered
@@ -293,7 +307,7 @@ Tuning LoRA settings on a base model that has none is refused
     [Documentation]    Verify LoRA hyperparameters are refused for a base model that trains
     ...    every weight. Accepting settings that cannot take effect would report success for a
     ...    run that trained something other than what was asked for.
-    [Tags]    finetuning    negative    smoke
+    [Tags]    finetuning    negative    smoke    requires-gpu    needs-aim-images    requires-full-parameter-base-model
 
     Given a ready project with user access exists
     And a base model that cannot produce an adapter is offered
@@ -309,7 +323,7 @@ Fine-tuned model can be deployed for inference
     ...    capability endpoint. Deployment creates an AIMService CR referencing the
     ...    namespace-scoped AIMModel using the same deploy endpoint as cluster models —
     ...    the API auto-detects the model type.
-    [Tags]    finetuning    aims    deploy    gpu
+    [Tags]    finetuning    aims    deploy    requires-gpu    needs-aim-images    requires-finetunable-model    requires-gpu-unallocated:1
 
     Given a ready project with user access exists
     And the project has fine-tuning quota available
@@ -328,7 +342,7 @@ Fine-tuned model is deployable without a prior custom-model import
     ...    and those are derived from a base model the platform must provision at fine-tune
     ...    launch. Previously the base existed only as a side effect of the custom-import
     ...    flow, so fine-tuned models in fresh projects had no profiles and could not deploy.
-    [Tags]    finetuning    models    deploy    gpu
+    [Tags]    finetuning    models    deploy    requires-gpu    needs-aim-images    requires-finetunable-model    requires-gpu-unallocated:1
 
     Given a ready project with user access exists
     And the project has fine-tuning quota available
@@ -343,7 +357,7 @@ Fine-tuned model deploy pins namespace AIMProfile when profiles are available
     [Documentation]    When aim-engine has emitted a Ready namespace AIMProfile, fine-tuned
     ...    deploy pins ``spec.profile.name`` to that profile even if the deploy request
     ...    includes runtime selector/override fields.
-    [Tags]    finetuning    aims    deploy    gpu    kubectl
+    [Tags]    finetuning    aims    deploy    requires-gpu    kubectl    needs-aim-images    requires-finetunable-model    requires-gpu-unallocated:1
 
     Given a ready project with user access exists
     And the project has fine-tuning quota available
@@ -360,7 +374,7 @@ Deployed fine-tuned model is accessible for inference
     [Documentation]    Verify a deployed fine-tuned model AIMService is accessible for inference.
     ...    Once the service reaches Running state, it appears in the chattable services list
     ...    and can be used for chat from the playground.
-    [Tags]    finetuning    aims    inference    gpu
+    [Tags]    finetuning    aims    inference    requires-gpu    needs-aim-images    requires-finetunable-model    requires-gpu-unallocated:1
 
     Given a ready project with user access exists
     And the project has fine-tuning quota available
@@ -377,7 +391,7 @@ Deployed fine-tuned model is accessible for inference
 Cancel a running finetuning job
     [Documentation]    Verify a user can cancel an in-progress finetuning job and that
     ...    the underlying workload transitions to the Deleted state.
-    [Tags]    finetuning    delete    gpu
+    [Tags]    finetuning    delete    requires-gpu    requires-gpu-total:2    needs-aim-images    requires-finetunable-model    requires-gpu-unallocated:2
     [Teardown]    The current fine-tuning job is torn down
 
     Given a ready project with user access exists
@@ -391,7 +405,7 @@ Fine-tuned model shows deployment configurations
     [Documentation]    Verify that a ready fine-tuned model has AIMProfiles with
     ...    hardware configuration details (model name, precision) so users can choose
     ...    the right deployment profile.
-    [Tags]    finetuning    models    deploy    gpu
+    [Tags]    finetuning    models    deploy    requires-gpu    needs-aim-images    requires-finetunable-model    requires-gpu-unallocated:1
 
     Given a ready project with user access exists
     And the project has fine-tuning quota available
@@ -405,7 +419,7 @@ Fine-tuned model shows deployment configurations
 Deleting fine-tuned model with active deployment is blocked
     [Documentation]    Verify the API rejects deletion of a fine-tuned model while it has
     ...    active deployments. Non-destructive — model and deployment remain intact.
-    [Tags]    finetuning    models    delete    gpu
+    [Tags]    finetuning    models    delete    requires-gpu    needs-aim-images    requires-finetunable-model    requires-gpu-unallocated:1
 
     Given a ready project with user access exists
     And the project has fine-tuning quota available
@@ -423,7 +437,7 @@ Force-deleting fine-tuned model cascades deployment removal
     ...    deployments.
     ...
     ...    DESTRUCTIVE: This test removes the fine-tuned model. Must be the last GPU test.
-    [Tags]    finetuning    models    delete    gpu
+    [Tags]    finetuning    models    delete    requires-gpu    needs-aim-images    requires-finetunable-model    requires-gpu-unallocated:1
 
     Given a ready project with user access exists
     And the project has fine-tuning quota available

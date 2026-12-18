@@ -1,0 +1,190 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+
+{{- if eq (include "airm-agent.admissionPolicyEnabled" .) "true" }}
+{{- $username := printf "system:serviceaccount:%s:%s" .Release.Namespace (include "airm-agent.serviceAccountName" .) }}
+{{- $projectLabel := "airm.silogen.ai/project-id" }}
+{{- $grantLabel := "airm.silogen.ai/managed-grant" }}
+{{- $podSecurityLabel := "pod-security.kubernetes.io/enforce" }}
+{{- $podSecurityLevel := include "airm-agent.podSecurityEnforce" . }}
+# RBAC cannot scope a grant to labelled namespaces, and the agent creates RoleBindings in
+# namespaces that do not exist at install time. These policies close that gap for namespaced
+# objects: the agent may write them only in project namespaces, and it may not turn an existing
+# namespace into a project namespace or delete one that is not, directly or through owner
+# references. A project namespace it creates must carry the configured pod security level; the
+# cluster-scoped resources the agent's cluster role allows are otherwise outside these policies.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: "{{ .Release.Name }}-agent-project-scope"
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchExpressions:
+        - key: {{ $projectLabel | quote }}
+          operator: DoesNotExist
+    # `*` and `*/*` overlap, which the API server rejects when they share a rule, so resources
+    # and subresources are matched separately.
+    resourceRules:
+      - apiGroups: ["*"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["*"]
+        scope: Namespaced
+      - apiGroups: ["*"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["*/*"]
+        scope: Namespaced
+  matchConditions:
+    - name: is-agent
+      expression: request.userInfo.username == {{ $username | quote }}
+  validations:
+    - expression: "false"
+      message: "The AIRM agent may only modify resources in project namespaces."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: "{{ .Release.Name }}-agent-project-scope"
+spec:
+  policyName: "{{ .Release.Name }}-agent-project-scope"
+  validationActions: ["Deny"]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: "{{ .Release.Name }}-agent-namespace-guard"
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["namespaces"]
+  matchConditions:
+    - name: is-agent
+      expression: request.userInfo.username == {{ $username | quote }}
+  variables:
+    - name: oldHasProject
+      expression: >-
+        oldObject != null && has(oldObject.metadata.labels) && {{ $projectLabel | quote }} in oldObject.metadata.labels
+    - name: newHasProject
+      expression: >-
+        object != null && has(object.metadata.labels) && {{ $projectLabel | quote }} in object.metadata.labels
+    - name: oldProjectId
+      expression: >-
+        variables.oldHasProject ? oldObject.metadata.labels[{{ $projectLabel | quote }}] : ''
+    - name: newProjectId
+      expression: >-
+        variables.newHasProject ? object.metadata.labels[{{ $projectLabel | quote }}] : ''
+    - name: oldPodSecurity
+      expression: >-
+        oldObject == null ? '' : oldObject.metadata.?labels.orValue({})[?{{ $podSecurityLabel | squote }}].orValue('')
+    - name: newPodSecurity
+      expression: >-
+        object == null ? '' : object.metadata.?labels.orValue({})[?{{ $podSecurityLabel | squote }}].orValue('')
+  validations:
+    # Presence matters on its own: a label with an empty value still selects out of the scope
+    # policy above, so adding or removing one is the same as changing a real project label.
+    - expression: "request.operation != 'UPDATE' || (variables.newHasProject == variables.oldHasProject && variables.newProjectId == variables.oldProjectId)"
+      message: "The AIRM agent may not add, change or remove a namespace's project label."
+    - expression: "request.operation != 'DELETE' || variables.oldHasProject"
+      message: "The AIRM agent may only delete project namespaces."
+    # An owner reference to a missing owner has the garbage collector delete the namespace
+    # under its own identity, which the DELETE rule above never sees.
+    - expression: >-
+        request.operation != 'UPDATE' ||
+        object.metadata.?ownerReferences.orValue([]) == oldObject.metadata.?ownerReferences.orValue([])
+      message: "The AIRM agent may not change a namespace's owner references."
+    {{- if $podSecurityLevel }}
+    # Without this a compromised agent could lower a project namespace to privileged and then
+    # create privileged pods through its project role. An update that leaves the label as it was
+    # is not a change of level, so a namespace from before the level was configured, or from
+    # before it was changed, can still be updated, and deleted, until the agent sets it.
+    - expression: >-
+        !variables.newHasProject || variables.newPodSecurity == {{ $podSecurityLevel | squote }} ||
+        (request.operation == 'UPDATE' && variables.newPodSecurity == variables.oldPodSecurity)
+      message: "The AIRM agent must keep a project namespace's pod security level at {{ $podSecurityLevel }}."
+    {{- end }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: "{{ .Release.Name }}-agent-namespace-guard"
+spec:
+  policyName: "{{ .Release.Name }}-agent-namespace-guard"
+  validationActions: ["Deny"]
+---
+# The agent's cluster role can create, patch and delete RoleBindings in any namespace, which it
+# needs to bind the project-member role and its grants in new project namespaces, to drop its own
+# finalizer during teardown and to remove a grant that was taken out of projectGrants. `bind`
+# lets it reference those ClusterRoles from any binding, so a binding may only take the exact
+# shapes the agent creates: the project-member role for the namespace's own OIDC groups, or a
+# configured grant for its own ServiceAccount. Nothing else about a binding may change, and only
+# bindings the agent created may be deleted.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: "{{ .Release.Name }}-agent-rolebinding-guard"
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["rbac.authorization.k8s.io"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["rolebindings"]
+  matchConditions:
+    - name: is-agent
+      expression: request.userInfo.username == {{ $username | quote }}
+  variables:
+    - name: grants
+      expression: {{ include "airm-agent.projectGrants" . | quote }}
+    - name: bindingNamespace
+      expression: "object == null ? '' : object.metadata.?namespace.orValue('')"
+    - name: roleRef
+      expression: "object == null ? '' : object.?roleRef.?kind.orValue('') + '/' + object.?roleRef.?name.orValue('')"
+    - name: subjects
+      expression: "object == null ? [] : object.?subjects.orValue([])"
+    # Both OIDC prefix spellings the cluster may apply, each exactly once.
+    - name: isProjectMemberBinding
+      expression: >-
+        variables.roleRef == 'ClusterRole/airm-project-member' && variables.subjects.size() == 2 &&
+        variables.subjects.all(s, s.?kind.orValue('') == 'Group' &&
+          s.?name.orValue('') in ['oidc' + variables.bindingNamespace, 'oidc:' + variables.bindingNamespace]) &&
+        variables.subjects[0].?name.orValue('') != variables.subjects[1].?name.orValue('')
+    - name: isGrantBinding
+      expression: >-
+        variables.subjects.size() == 1 && variables.subjects[0].?kind.orValue('') == 'ServiceAccount' &&
+        variables.grants.exists(g, variables.roleRef == 'ClusterRole/' + g.clusterRole &&
+          variables.subjects[0].?name.orValue('') == g.serviceAccount &&
+          variables.subjects[0].?namespace.orValue('') == g.namespace)
+  validations:
+    - expression: >-
+        request.operation != 'UPDATE' || (
+          object.subjects == oldObject.subjects && object.roleRef == oldObject.roleRef &&
+          object.metadata.?labels.orValue({}) == oldObject.metadata.?labels.orValue({}) &&
+          object.metadata.?annotations.orValue({}) == oldObject.metadata.?annotations.orValue({}) &&
+          object.metadata.?ownerReferences.orValue([]) == oldObject.metadata.?ownerReferences.orValue([])
+        )
+      message: "The AIRM agent may only change the finalizers of a RoleBinding."
+    - expression: >-
+        request.operation != 'DELETE' ||
+        oldObject.metadata.?labels.orValue({})[?{{ $grantLabel | squote }}].orValue('') == 'true'
+      message: "The AIRM agent may only delete RoleBindings it created for a project grant."
+    - expression: >-
+        request.operation != 'CREATE' || variables.isProjectMemberBinding || variables.isGrantBinding
+      message: "The AIRM agent may only bind the project-member role to the project's own groups, or a configured grant to its ServiceAccount."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: "{{ .Release.Name }}-agent-rolebinding-guard"
+spec:
+  policyName: "{{ .Release.Name }}-agent-rolebinding-guard"
+  validationActions: ["Deny"]
+{{- end }}

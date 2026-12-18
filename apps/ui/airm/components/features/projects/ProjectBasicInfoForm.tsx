@@ -107,13 +107,10 @@ export const ProjectBasicInfoForm: React.FC<Props> = ({ project, cluster }) => {
           [ProjectFormFields.DESCRIPTION]: z
             .string()
             .trim()
-            .min(
-              2,
-              t('settings.form.basicInfo.description.validation.length') || '',
-            )
+            .min(2, t('settings.form.basicInfo.description.validation.length'))
             .max(
               1024,
-              t('settings.form.basicInfo.description.validation.length') || '',
+              t('settings.form.basicInfo.description.validation.length'),
             ),
           [ProjectFormFields.CLUSTER_ID]: z.string().trim(),
           [ProjectGpuPreemptionFormFields.ENABLED]: z.boolean(),

@@ -6,7 +6,10 @@
 Documentation       Test scenarios for Kueue WorkloadPriorityClass-based workload preemption.
 ...
 ...                 **What this tests:** Workloads with higher priority classes (medium, high)
-...                 preempting lower priority workloads (low) when GPU resources are exhausted.
+...                 preempting lower priority workloads (low) once the project's Kueue quota is
+...                 exhausted. Quota, not the cluster's GPU count: Kueue admits on quota alone, and
+...                 an AIRM project queue may borrow its cohort's idle quota, so a cluster can admit
+...                 more single-GPU workloads than it has GPUs.
 ...
 ...                 **Kueue mechanism:** WorkloadPriorityClass preemption. Priority is set via
 ...                 kueue.x-k8s.io/priority-class label on Jobs. Higher priority workloads can
@@ -22,19 +25,18 @@ Library             Collections
 Test Teardown       Run keywords
 ...                 Clean up kubectl jobs in test project    AND
 ...                 Clean up all created workloads    AND
-...                 Clean up all created projects
+...                 Clean Up All Created Projects With Wait
 
 
 *** Test Cases ***
 Medium priority workload preempts low priority workload in same project
-    [Documentation]    Verify that medium priority workload can preempt low priority workload
-    ...    when GPU resources are exhausted. Submits low priority workloads to fill the entire
-    ...    cluster GPU capacity (via cohort borrowing), then submits medium priority workload
-    ...    which should preempt one of the running low priority workloads.
-    [Tags]    workload    preemption    priority-class    gpu    kubectl
+    [Documentation]    Verify that a medium priority workload preempts a low priority one once the
+    ...    project's Kueue quota is exhausted. Fills the queue with low priority single-GPU
+    ...    workloads — one more than it can admit, so the surplus stays suspended — then submits a
+    ...    medium priority workload, which should take a GPU from one that was holding it.
+    [Tags]    workload    preemption    priority-class    requires-gpu    kubectl
 
-    Given a ready project with user access exists
-    And project quota is set to    gpu_count=1
+    Given a fresh project with 1 GPU quota and user access exists
     And cluster GPU resources are exhausted with workloads    priority_class=low
 
     When a "medium" priority GPU workload is submitted    gpu_count=1
@@ -43,13 +45,13 @@ Medium priority workload preempts low priority workload in same project
     And at least one "low" priority workload should be suspended
 
 High priority workload preempts medium priority workload
-    [Documentation]    Verify that high priority workload can preempt medium priority workload
-    ...    when GPU resources are exhausted. Medium priority workload uses 1 GPU, then high
-    ...    priority requests all available GPUs, forcing Kueue to preempt the medium priority job.
-    [Tags]    workload    preemption    priority-class    gpu    kubectl
+    [Documentation]    Verify that a high priority workload preempts a medium priority one once the
+    ...    project's Kueue quota is exhausted. Fills the queue with medium priority single-GPU
+    ...    workloads, then submits a single-GPU high priority workload, which Kueue can only admit
+    ...    by evicting one of them.
+    [Tags]    workload    preemption    priority-class    requires-gpu    kubectl
 
-    Given a ready project with user access exists
-    And project quota is set to    gpu_count=1
+    Given a fresh project with 1 GPU quota and user access exists
     And cluster GPU resources are exhausted with workloads    priority_class=medium
 
     When a "high" priority GPU workload is submitted    gpu_count=1
@@ -58,14 +60,13 @@ High priority workload preempts medium priority workload
     And at least one "medium" priority workload should be suspended
 
 High priority workload preempts low priority workload
-    [Documentation]    Verify that high priority workload can preempt low priority workload
-    ...    when GPU resources are exhausted. Submits low priority workloads to fill the entire
-    ...    cluster GPU capacity (via cohort borrowing), then submits high priority workload
-    ...    which should preempt one of the running low priority workloads.
-    [Tags]    workload    preemption    priority-class    gpu    kubectl
+    [Documentation]    Verify that a high priority workload preempts a low priority one once the
+    ...    project's Kueue quota is exhausted. Fills the queue with low priority single-GPU
+    ...    workloads, then submits a high priority workload, which should take a GPU from one that
+    ...    was holding it.
+    [Tags]    workload    preemption    priority-class    requires-gpu    kubectl
 
-    Given a ready project with user access exists
-    And project quota is set to    gpu_count=1
+    Given a fresh project with 1 GPU quota and user access exists
     And cluster GPU resources are exhausted with workloads    priority_class=low
 
     When a "high" priority GPU workload is submitted    gpu_count=1
@@ -74,22 +75,22 @@ High priority workload preempts low priority workload
     And at least one "low" priority workload should be suspended
 
 Same priority workloads do not preempt each other
-    [Documentation]    Verify that workloads with same priority class do not preempt each other.
-    ...    Exhausts cluster GPU capacity with low priority workloads (creates 16 jobs, some running,
-    ...    some suspended due to physical capacity), then submits another low priority workload.
-    ...    The new workload should remain Pending/Suspended without preempting any of the existing
-    ...    low priority workloads. This is a NEGATIVE test - verifying that same-priority workloads
-    ...    respect FIFO ordering and do not preempt each other (unlike different priority workloads).
-    [Tags]    workload    preemption    priority-class    gpu    kubectl
+    [Documentation]    Verify that workloads of the same priority class do not preempt each other.
+    ...    Fills the queue with low priority single-GPU workloads — the fill is sized from what the
+    ...    project's ClusterQueue can admit, so one more is submitted than fits and stays suspended
+    ...    on exhausted quota — then submits another low priority workload. It must be refused a GPU
+    ...    and stay refused, and every incumbent holding a GPU must keep it. This is a NEGATIVE
+    ...    test: same-priority workloads respect FIFO ordering, unlike higher-priority ones. Both
+    ...    halves are held together over one window, because "nothing happened" read immediately is
+    ...    also satisfied by Kueue not having acted yet.
+    [Tags]    workload    preemption    priority-class    requires-gpu    kubectl
 
-    Given a ready project with user access exists
-    And project quota is set to    gpu_count=1
+    Given a fresh project with 1 GPU quota and user access exists
     And cluster GPU resources are exhausted with workloads    priority_class=low
 
     When a "low" priority GPU workload is submitted    gpu_count=1
 
-    Then workload should be pending or suspended
-    And none of the initial "low" priority workloads should be newly suspended
+    Then workload should stay refused while no "low" priority workload is preempted
 
 
 *** Keywords ***
@@ -103,8 +104,12 @@ Clean up kubectl jobs in test project
         RETURN
     END
 
-    # Delete all jobs in the test namespace (kubectl-created jobs)
-    # Deletion is async - subsequent tests will wait for their own clean state
+    # Deletion is async: the pods keep their GPUs until the kubelet finishes terminating them, so
+    # wait before handing the cluster to whatever runs next — the quota suite sizes its fill against
+    # the GPUs it can borrow, and a suite cannot watch a namespace it does not know about. The Given
+    # waits too: it is what protects this suite from residue an earlier suite left in this same
+    # shared project, which no teardown of ours ever ran for.
     ${namespace}=    Get From Dictionary    ${project}    name
     ${result}=    Run Process    kubectl    delete    jobs    --all    -n    ${namespace}    --ignore-not-found\=true
     Log    Cleaned up kubectl jobs in namespace ${namespace}: ${result.stdout}    INFO
+    Namespace should release its GPUs before teardown continues    ${namespace}

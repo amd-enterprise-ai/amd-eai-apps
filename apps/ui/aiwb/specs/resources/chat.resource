@@ -12,14 +12,28 @@ Resource            common/session.resource
 Resource            common/login.resource
 Resource            pages/chat_page.resource
 Resource            pages/workloads_page.resource
+Library             String
 Library             libraries/ChatAimSelector.py
 Library             ../libraries/TemporaryUserManager.py
 
 
 *** Keywords ***
+Open test browser for a chat with a CPU-served model
+    [Documentation]    Test setup for a chat whose model is served on CPU: opens the browser and
+    ...    gives the reply minutes to finish, since a cold CPU model can take that long over its
+    ...    first reply and that is still a working chat.
+    VAR    ${CHAT_RESPONSE_TIMEOUT}    8 minutes    scope=TEST
+    Open test browser
+
 # =============================================================================
 # Given keywords (UI preconditions)
 # =============================================================================
+
+Test project is selected
+    [Documentation]    Selects the current test project through the project resolver.
+
+    ${project}=    The project object
+    Project "${project}[name]" is selected
 
 User is on chat page
     [Documentation]    Navigates to the Chat page.
@@ -39,19 +53,32 @@ A multimodal AIM is deployed and running
     ...                image-to-text, image-text-to-text, or multimodal (without HF token requirement).
     ...                Deploys it into the current test project namespace (or reuses an existing
     ...                running service for that model — idempotent with AIM is deployed and running).
+    ...                Only AIMs with a Ready, automatically selectable profile on a matching node
+    ...                qualify, and that profile is pinned for the deploy.
     ...                Fails with a clear message if no multimodal AIM is available in the catalog.
-    ...                Sets: TEST_AIM_NAME, TEST_AIM_ID
+    ...                Sets: TEST_AIM_NAME, TEST_AIM, TEST_AIM_PROFILE_NAME, TEST_AIM_ID
 
-    ${response}=    List AIMs    expected_status=200
-    VAR    ${aims_list}    ${response.json()['data']}
+    ${aims_list}=    All Ready AIMs
 
-    ${found_aim}=    Find multimodal aim    ${aims_list}
+    ${profiles}=    All inference profiles
+    ${found_aim}=    Find multimodal aim    ${aims_list}    ${profiles}
     Should Not Be Equal    ${found_aim}    ${None}
-    ...    msg=No multimodal-capable AIM found in cluster catalog. Need a Ready AIM (no HF token) tagged vision, vision-language, image-to-text, image-text-to-text, or multimodal.
+    ...    msg=No multimodal-capable AIM found in cluster catalog. Need a Ready AIM (no HF token) tagged vision, vision-language, image-to-text, image-text-to-text, or multimodal, with a Ready profile that has a matching node.
 
     VAR    ${aim_name}    ${found_aim['metadata']['name']}
     Set Test Variable    ${TEST_AIM_NAME}    ${aim_name}
     Set Test Variable    ${TEST_AIM}    ${found_aim}
+
+    # Pin the auto-selectable profile: left to the engine, a deploy with no profileName can fail
+    # with ProfileNotFound on a catalog whose profiles are not all auto-selectable.
+    ${profile_name}    ${gpu_count}=    Get Deployable Aim Profile Or None    ${aims_list}    ${profiles}    ${aim_name}
+    IF    $profile_name is not None
+        VAR    ${TEST_AIM_PROFILE_NAME}    ${profile_name}    scope=TEST
+    END
+    # Without its own quota the AIM runs on borrowed GPUs and is preempted when another
+    # project reclaims them.
+    VAR    ${TEST_AIM_GPU_COUNT}    ${gpu_count}    scope=TEST
+    The project has GPU quota for that AIM
 
     AIM is deployed and running
 
@@ -175,8 +202,9 @@ Response should stream and render in the chat interface
     ...                ensure the assertion reflects actual model output.
 
     ${text}=    Get assistant message text
-    ${length}=    Get Length    ${text}
-    Should Be True    ${length} > 10    msg=Assistant response should contain meaningful text
+    ${stripped}=    Strip String    ${text}
+    ${length}=    Get Length    ${stripped}
+    Should Be True    ${length} > 10    msg=Assistant response should contain meaningful text, not be empty or whitespace only
 
 Responses from both models should be displayed side by side
     [Documentation]    Verifies that both chat message containers are visible in compare mode
@@ -207,6 +235,7 @@ The chat model selector should offer the deployment labeled "${label}"
 
     Wait Until Keyword Succeeds    60s    3s    Open model selector and show its options
     Wait Until Keyword Succeeds    15s    2s    Model selector should offer an option labeled    ${label}
+    Close model selector listbox
 
 The chat model selector should show default model name when no custom deployment name is set
     [Documentation]    Verifies the model's default name is shown when no custom
@@ -224,8 +253,7 @@ Open model selector and show its options
     [Documentation]    Single-poll helper: opens the model selector and waits for its listbox.
     ...                Retried while the deployment list is still loading.
 
-    Click model selector
-    Wait for listbox visible
+    Open model selector listbox
     ${option_count}=    Get listbox option count
     Should Be True    ${option_count} > 0    msg=Model selector options have not loaded yet
 
@@ -323,22 +351,20 @@ She receives a streamed reply
     ...    msg=Expected a streamed assistant reply, got "${text}"
 
 Bob attempts to chat with project A's AIM
-    [Documentation]    Switches the browser session to Bob, navigates to project A's chat
-    ...                view, and tries to send a message.
+    [Documentation]    Switches the browser session to Bob and opens project A's chat view
+    ...                for the AIM.
 
     User logs out    ${UI_BASE_URL}
     Log in via Keycloak With Credentials
     ...    ${UI_BASE_URL}    ${TEST_BOB_EMAIL}    ${TEST_BOB_PASSWORD}
-    Navigate to chat page with workload    ${UI_BASE_URL}    ${TEST_PROJECT}[name]    ${TEST_AIM_ID}
-    Type chat message    Hello, can you tell me what you are?
-    Click send button
+    Open chat page with workload    ${UI_BASE_URL}    ${TEST_PROJECT}[name]    ${TEST_AIM_ID}
 
 His request is rejected
-    [Documentation]    Verifies the AIWB UI shows the chat-response failure toast,
-    ...                indicating Bob's request was not served.
+    [Documentation]    The chat page refuses Bob before any message can be sent: it tells
+    ...                him he has no project access and offers no chat input.
 
-    VAR    ${error_toast}    text="Error fetching chat response. Please try again."
-    Wait For Elements State    ${error_toast}    visible    timeout=30s
+    Wait for no project access message
+    Wait For Elements State    css=${CHAT_INPUT_SELECTOR}    detached    timeout=5s
 
 Clean Up Temporary Users
     [Documentation]    Deletes all temporary AIRM users created during the suite.

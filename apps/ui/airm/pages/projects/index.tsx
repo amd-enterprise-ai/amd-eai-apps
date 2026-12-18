@@ -28,10 +28,6 @@ import { getClusters } from '@/services/server';
 import { getProjects } from '@/services/server';
 
 import { getFilteredData } from '@amdenterpriseai/utils/app';
-import {
-  DOCS_RESOURCE_MANAGER_BASE,
-  WithDocumentationLink,
-} from '@amdenterpriseai/utils/app';
 import { authOptions } from '@amdenterpriseai/utils/server';
 
 import { Cluster } from '@/types/clusters';
@@ -63,10 +59,7 @@ type ProjectsPerCluster = {
 
 type MappedProjectsPerCluster = Record<string, ProjectsPerCluster>;
 
-const ProjectsPage: React.FC<Props> & WithDocumentationLink = ({
-  clusters,
-  projects,
-}: Props) => {
+const ProjectsPage: React.FC<Props> = ({ clusters, projects }: Props) => {
   const { t } = useTranslation('projects');
   const { isOpen, onOpen, onOpenChange } = useOverlayState();
   const { isAdministrator } = useAccessControl();
@@ -251,7 +244,7 @@ const ProjectsPage: React.FC<Props> & WithDocumentationLink = ({
           isAdministrator ? (
             <ActionButton
               primary
-              aria-label={t('actions.createProject') || ''}
+              aria-label={t('actions.createProject')}
               onPress={onOpen}
             >
               {t('actions.createProject')}
@@ -306,8 +299,6 @@ const ProjectsPage: React.FC<Props> & WithDocumentationLink = ({
     </div>
   );
 };
-
-ProjectsPage.documentationLink = `${DOCS_RESOURCE_MANAGER_BASE}/projects/manage-projects.html`;
 
 export default ProjectsPage;
 

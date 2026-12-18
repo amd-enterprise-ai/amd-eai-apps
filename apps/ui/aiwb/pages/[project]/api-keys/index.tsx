@@ -4,6 +4,7 @@
 
 import { useTranslation } from 'next-i18next';
 
+import ApiKeysDisabledNotice from '@/components/features/api-keys/ApiKeysDisabledNotice';
 import ApiKeysTable from '@/components/features/api-keys/ApiKeysTable';
 import { getPageTranslations } from '@/lib/server/i18n';
 import CreateApiKey from '@/components/features/api-keys/CreateApiKey';
@@ -17,14 +18,11 @@ import {
 import { useOverlayState } from '@amdenterpriseai/hooks';
 
 import { useProject } from '@/contexts/ProjectContext';
-import {
-  DOCS_WORKBENCH_BASE,
-  WithDocumentationLink,
-} from '@amdenterpriseai/utils/app';
 
-const ApiKeysPage: React.FC & WithDocumentationLink = () => {
+const ApiKeysPage: React.FC = () => {
   const { t } = useTranslation('api-keys');
-  const { activeProject, apiKeysManagementEnabled } = useProject();
+  const { activeProject, apiKeysManagementEnabled, isAppConfigLoading } =
+    useProject();
 
   const {
     isOpen: isCreateFormOpen,
@@ -32,13 +30,8 @@ const ApiKeysPage: React.FC & WithDocumentationLink = () => {
     onClose: onCreateFormClose,
   } = useOverlayState();
 
-  if (!apiKeysManagementEnabled) {
-    return (
-      <div className="min-h-full flex flex-col w-full items-center justify-center">
-        <p className="text-muted">{t('list.apiKeysDisabled')}</p>
-      </div>
-    );
-  }
+  if (isAppConfigLoading) return null;
+  if (!apiKeysManagementEnabled) return <ApiKeysDisabledNotice />;
 
   return (
     <div className="min-h-full flex flex-col w-full">
@@ -73,5 +66,3 @@ export async function getServerSideProps(context: any) {
 }
 
 export default ApiKeysPage;
-
-ApiKeysPage.documentationLink = `${DOCS_WORKBENCH_BASE}/api-keys.html`;

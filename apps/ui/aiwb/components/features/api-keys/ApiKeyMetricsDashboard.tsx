@@ -17,12 +17,14 @@ import { useRouter } from 'next/router';
 import {
   AvailableChartColorsKeys,
   CustomComparatorConfig,
+  ErrorCodes,
   TableColumns,
   TimeRangePeriod,
 } from '@amdenterpriseai/types';
 import type { TimeRange } from '@amdenterpriseai/types';
 import {
   ActionButton,
+  Alert,
   BarChart,
   Button,
   Card,
@@ -59,11 +61,13 @@ import {
 } from '@/lib/app/aims';
 import { useInferenceModelsByName } from '@/hooks/useInferenceModelsByName';
 import { useProfileSpecsForServices } from '@/hooks/useProfileSpecsForServices';
+import { useServiceCapability } from '@/hooks/useServiceCapability';
 import {
   ModelProfileSummary,
   toProfileSummaryFields,
 } from '@/components/shared/ModelProfileSummary';
 import { listAllInferenceDeployments } from '@/lib/app/inference';
+import ErrorMessage from '@/components/shared/PageErrorHandler/ErrorMessage';
 import { listAllProjectFineTunedModels } from '@/lib/app/models';
 import type { components } from '@/types/api';
 import {
@@ -316,12 +320,17 @@ export const ApiKeyMetricsDashboard: React.FC<Props> = ({
 
   const services = metrics?.services ?? [];
 
-  const { data: allDeployments = [], isLoading: isLoadingDeployments } =
-    useQuery({
-      queryKey: ['inferenceDeployments', projectId],
-      queryFn: () => listAllInferenceDeployments(projectId),
-      enabled: !!projectId,
-    });
+  const {
+    data: allDeployments = [],
+    isLoading: isLoadingDeployments,
+    isError: isDeploymentsError,
+    error: deploymentsError,
+    refetch: refetchDeployments,
+  } = useQuery({
+    queryKey: ['inferenceDeployments', projectId],
+    queryFn: () => listAllInferenceDeployments(projectId),
+    enabled: !!projectId,
+  });
 
   const linkedDeployments = useMemo(() => {
     const workloadIdSet = new Set(apiKeyDetails?.groups ?? []);
@@ -350,6 +359,24 @@ export const ApiKeyMetricsDashboard: React.FC<Props> = ({
   const parsedAIMs = useMemo(
     () => Array.from(clusterAimsByName.values()).map((m) => aimParser(m)),
     [clusterAimsByName],
+  );
+
+  const { getServiceCapability } = useServiceCapability({
+    services: linkedDeployments,
+    project: projectId,
+    parsedAIMs,
+  });
+
+  // Only chat usage is reliably attributed to a key: video requests always use
+  // the per-service workloads URL, which records no per-key usage, and
+  // speech-to-text requests do too whenever they are sent there.
+  const hasNonChatDeployment = useMemo(
+    () =>
+      linkedDeployments.some((d) => {
+        const capability = getServiceCapability(d);
+        return capability !== undefined && capability !== 'chat';
+      }),
+    [linkedDeployments, getServiceCapability],
   );
 
   const { data: fineTunedModelCrs = [], isLoading: isFineTunedModelsLoading } =
@@ -607,6 +634,13 @@ export const ApiKeyMetricsDashboard: React.FC<Props> = ({
         </div>
       </div>
 
+      {hasNonChatDeployment && (
+        <Alert
+          data-testid="metrics-non-chat-notice"
+          description={t('details.nonChatUsageNotMetered')}
+        />
+      )}
+
       {/* Stat tiles */}
       <div
         data-testid="metrics-stat-cards"
@@ -643,7 +677,7 @@ export const ApiKeyMetricsDashboard: React.FC<Props> = ({
         <StatisticsCard
           title={t('details.stats.linkedDeployments')}
           tooltip={t('details.stats.linkedDeploymentsTooltip')}
-          statistic={linkedDeployments.length}
+          statistic={isDeploymentsError ? undefined : linkedDeployments.length}
           isLoading={isLoadingDeployments}
         />
       </div>
@@ -732,24 +766,33 @@ export const ApiKeyMetricsDashboard: React.FC<Props> = ({
       </Card>
 
       {/* Linked Deployments */}
-      <Card>
+      <Card data-testid="metrics-linked-deployments">
         <CardHeader className="px-0">
           <span className="text-base leading-6 font-medium text-foreground">
             {t('details.linkedDeployments.title')}
           </span>
         </CardHeader>
         <CardBody className="p-0">
-          <ClientSideDataTable
-            data={linkedDeploymentRows}
-            columns={linkedDeploymentColumns}
-            customRenderers={linkedDeploymentRenderers}
-            customComparator={linkedDeploymentComparators}
-            defaultSortByField={LinkedDeploymentsTableField.NAME}
-            translation={t}
-            translationKeyPrefix="linkedDeployments"
-            idKey="id"
-            isLoading={isLoadingDeployments}
-          />
+          {isDeploymentsError ? (
+            // Deployments that could not be read must not read as none linked.
+            <ErrorMessage
+              code={ErrorCodes.FETCH_FAILED}
+              message={deploymentsError?.message}
+              onRefresh={refetchDeployments}
+            />
+          ) : (
+            <ClientSideDataTable
+              data={linkedDeploymentRows}
+              columns={linkedDeploymentColumns}
+              customRenderers={linkedDeploymentRenderers}
+              customComparator={linkedDeploymentComparators}
+              defaultSortByField={LinkedDeploymentsTableField.NAME}
+              translation={t}
+              translationKeyPrefix="linkedDeployments"
+              idKey="id"
+              isLoading={isLoadingDeployments}
+            />
+          )}
         </CardBody>
       </Card>
 

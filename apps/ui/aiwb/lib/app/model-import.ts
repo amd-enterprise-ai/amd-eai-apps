@@ -30,6 +30,29 @@ export interface ModelSourceSelection {
   s3StorageName?: string;
 }
 
+// Mirrors `ASR_SOURCE_TAGS` in apps/api/aiwb/app/custom_models/asr.py.
+const SPEECH_TO_TEXT_SOURCE_TAGS: ReadonlySet<string> = new Set([
+  'automatic-speech-recognition',
+  'audio-text-to-text',
+  'speech-to-text',
+  'transcription',
+]);
+
+/**
+ * Whether onboarding will treat a source as speech-to-text and require an
+ * audio-capable runtime image for it. Mirrors the server's `is_asr_source`,
+ * including its trimmed, case-insensitive match.
+ *
+ * For the onboarding decision only. Do not use it to classify a model that is
+ * already onboarded: its tags can be edited afterwards, so its capability is
+ * the one the server recorded (`capability` on the custom model response).
+ */
+export function isSpeechToTextSource(tags: string[]): boolean {
+  return tags.some((tag) =>
+    SPEECH_TO_TEXT_SOURCE_TAGS.has(tag.trim().toLowerCase()),
+  );
+}
+
 function parseJsonEnvelope<T>(json: unknown): T {
   if (json && typeof json === 'object' && 'data' in json) {
     return (json as { data: T }).data;

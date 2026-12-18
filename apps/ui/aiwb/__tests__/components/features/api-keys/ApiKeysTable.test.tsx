@@ -38,6 +38,7 @@ const mockDeleteApiKey = vi.mocked(deleteApiKey);
 
 const defaultProjectContext = {
   isStandaloneMode: false,
+  isAppConfigLoading: false,
   apiKeysManagementEnabled: true,
   aiGatewayEnabled: true,
   airmAppUrl: undefined,

@@ -64,6 +64,7 @@ const setProjectState = (
 ) => {
   mockUseProject.mockReturnValue({
     isStandaloneMode: false,
+    isAppConfigLoading: false,
     apiKeysManagementEnabled: true,
     aiGatewayEnabled: true,
     airmAppUrl: undefined,

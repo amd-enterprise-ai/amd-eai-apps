@@ -8,40 +8,49 @@ Documentation       High-level cluster testing keywords for AIRM.
 Resource            api/clusters.resource
 Resource            resources/api/common.resource
 Library             Collections
+Library             ../libraries/ClusterUnderTest.py
+
+*** Variables ***
+# Pin the cluster under test; unset, the only non-simulated cluster is used and an ambiguous
+# choice fails.
+${CLUSTER_NAME}     ${EMPTY}
+${CLUSTER_ID}       ${EMPTY}
 
 
 *** Keywords ***
+Select test cluster
+    [Documentation]    Picks the cluster tests run on: the one named by CLUSTER_ID or CLUSTER_NAME, else the
+    ...    only non-simulated cluster. Never chosen by list position, because leaked simulated clusters
+    ...    from other suites list before the real one. Health and GPU count are not considered.
+    ${response}=    Get clusters    expected_status=200
+    ${cluster}=    Select Cluster Under Test    ${response.json()['data']}    ${CLUSTER_NAME}    ${CLUSTER_ID}
+    RETURN    ${cluster}
+
+Get test cluster
+    [Documentation]    Returns the cluster already chosen for this test (TEST_CLUSTER_ID) with its
+    ...    current capacity. Establishes the cluster first when none was chosen yet, so later
+    ...    project creation reuses the same cluster.
+    ${cluster_id}=    Get Variable Value    ${TEST_CLUSTER_ID}    ${None}
+    IF    $cluster_id is None
+        A cluster exists in system
+        VAR    ${cluster_id}    ${TEST_CLUSTER_ID}
+    END
+    ${response}=    Get cluster    ${cluster_id}    expected_status=200
+    RETURN    ${response.json()}
+
 A cluster exists in system
     [Documentation]    Ensures a cluster exists and sets its ID as a test variable
-    ...    Selects the first healthy cluster with GPUs, or falls back to first cluster if none found
-    ${response}=    Get clusters    expected_status=200
-    ${clusters_data}=    Set Variable    ${response.json()}
-    ${clusters}=    Set variable    ${clusters_data['data']}
-
-    ${cluster_count}=    Get Length    ${clusters}
-    Should Be True    ${cluster_count} > 0    msg=No clusters found in system. At least one cluster is required.
-
-    # Find first healthy cluster with GPUs
-    VAR    ${test_cluster}    ${None}
-    FOR    ${c}    IN    @{clusters}
-        IF    '${c['status']}' == 'healthy' and ${c['availableResources']['gpuCount']} > 0
-            ${test_cluster}=    Set variable    ${c}
-            BREAK
-        END
-    END
-
-    # Fallback to first cluster if no healthy cluster found
-    IF    ${test_cluster} is ${None}
-        ${test_cluster}=    Set variable    ${clusters[0]}
-        Log    No healthy cluster with GPUs found, using first available cluster    WARN
-    END
+    ...    Selects a healthy cluster once per test; later calls keep the cluster already chosen.
+    ${chosen}=    Get Variable Value    ${TEST_CLUSTER_ID}    ${None}
+    IF    $chosen is not None    RETURN
+    ${test_cluster}=    Select test cluster
 
     Set Test Variable    ${TEST_CLUSTER_ID}    ${test_cluster['id']}
     Set Test Variable    ${TEST_CLUSTER_NAME}    ${test_cluster['name']}
     Log    Using cluster: ${TEST_CLUSTER_NAME} (ID: ${TEST_CLUSTER_ID})
 
 Get cluster GPU capacity
-    [Documentation]    Returns TOTAL PHYSICAL GPU CAPACITY from first healthy cluster with GPUs.
+    [Documentation]    Returns TOTAL PHYSICAL GPU CAPACITY from the cluster selected for this test (a healthy GPU cluster when available).
     ...    This is the total number of GPUs physically available in the cluster hardware.
     ...
     ...    IMPORTANT: This does NOT account for quotas or workload usage - it's pure hardware capacity.
@@ -49,23 +58,7 @@ Get cluster GPU capacity
     ...    Example: If cluster has 16 physical GPUs, this returns 16 regardless of:
     ...    - How many GPUs are allocated to project quotas (could be 0-16)
     ...    - How many GPUs are currently in use by running workloads (could be 0-16)
-    ${response}=    Get clusters    expected_status=200
-    ${response_json}=    Set variable    ${response.json()}
-    ${clusters}=    Set variable    ${response_json['data']}
-
-    # Find first healthy cluster with GPUs
-    VAR    ${cluster}    ${None}
-    FOR    ${c}    IN    @{clusters}
-        IF    '${c['status']}' == 'healthy' and ${c['availableResources']['gpuCount']} > 0
-            ${cluster}=    Set variable    ${c}
-            BREAK
-        END
-    END
-
-    # Fallback to first cluster if no healthy cluster found
-    IF    ${cluster} is ${None}
-        ${cluster}=    Set variable    ${clusters[0]}
-    END
+    ${cluster}=    Get test cluster
 
     ${gpu_count}=    Set variable    ${cluster['availableResources']['gpuCount']}
     Log    Cluster ${cluster['name']} has ${gpu_count} total GPUs    INFO
@@ -90,14 +83,7 @@ Verify Cluster Has Available Resources
     ...    have been assigned to existing projects, even if those GPUs aren't physically in use.
     [Arguments]    ${min_cpu_cores}=5    ${min_memory_gb}=5    ${min_storage_gb}=5
 
-    # Get cluster resources
-    ${response}=    Get clusters    expected_status=200
-    ${clusters_data}=    Set Variable    ${response.json()}
-    ${clusters}=    Set Variable    ${clusters_data['data']}
-
-    Should Not Be Empty    ${clusters}    msg=No clusters found in system
-
-    ${cluster}=    Set Variable    ${clusters[0]}
+    ${cluster}=    Select test cluster
     ${available}=    Set Variable    ${cluster['availableResources']}
     ${allocated}=    Set Variable    ${cluster['allocatedResources']}
 

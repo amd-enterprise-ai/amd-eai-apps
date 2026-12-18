@@ -30,6 +30,7 @@ import type {
 import { AIMClusterProfile, AIMService, ParsedAIM } from '@/types/aims';
 import type { LoraAdapter } from '@/types/artifacts';
 import * as aimsLib from '@/lib/app/aims';
+import { ADVANCED_PROFILE_CUSTOM } from '@/lib/app/aims/filterProfilesByAdvancedParams';
 import * as inferenceLib from '@/lib/app/inference';
 import { listAllAdapterArtifacts } from '@/lib/app/artifacts';
 import {
@@ -177,6 +178,52 @@ vi.mock(
             {`Pin ${profile.metadata.name}`}
           </button>
         ))}
+        <button
+          type="button"
+          onClick={() =>
+            form.setValue('gpuCount', '2', {
+              shouldDirty: true,
+              shouldValidate: true,
+            })
+          }
+        >
+          Set GPU count 2
+        </button>
+        <button
+          type="button"
+          onClick={() =>
+            form.setValue('profileName', ADVANCED_PROFILE_CUSTOM, {
+              shouldDirty: true,
+              shouldValidate: true,
+            })
+          }
+        >
+          Choose custom profile
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            form.setValue('profileName', ADVANCED_PROFILE_CUSTOM);
+            form.setValue('profileYaml', 'engine_args: {}\n', {
+              shouldDirty: true,
+              shouldValidate: true,
+            });
+          }}
+        >
+          Attach profile file
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            form.setValue('profileName', ADVANCED_PROFILE_CUSTOM);
+            form.setValue('profileYaml', '', {
+              shouldDirty: true,
+              shouldValidate: true,
+            });
+          }}
+        >
+          Attach empty profile file
+        </button>
       </div>
     ),
   }),
@@ -920,6 +967,168 @@ describe('DeployAIMWizard', () => {
     deployAimSpy.mockRestore();
   });
 
+  describe('custom profile upload', () => {
+    const catalogProfile = {
+      metadata: { name: 'profile-fp8', labels: {} },
+      spec: {
+        aimId: 'test-model',
+        modelName: 'test-model',
+        metric: 'latency',
+        precision: 'fp8',
+        type: 'optimized',
+      },
+      status: { status: 'Ready' },
+    };
+
+    const openAdvancedPerformanceStep = async () => {
+      getAimClusterProfilesSpy.mockResolvedValueOnce([catalogProfile]);
+      render(
+        <DeployAIMWizard
+          onClose={vi.fn()}
+          aggregatedAim={aggregatedAimWithoutHf()}
+        />,
+        { wrapper },
+      );
+      await advanceToPerformanceStep();
+      fireEvent.click(
+        await screen.findByRole('radio', {
+          name: 'deployAIM.fields.metric.options.advanced.label',
+        }),
+      );
+    };
+
+    const finishAndSubmit = async () => {
+      await waitFor(() => {
+        expect(
+          screen.getByRole('button', { name: 'actions.next' }),
+        ).not.toBeDisabled();
+      });
+      clickWizardNext(); // performance -> scaling
+      await waitFor(() => {
+        expect(screen.getByTestId('autoscaling-toggle')).toBeInTheDocument();
+      });
+      clickWizardNext(); // scaling -> review
+      fireEvent.click(
+        await screen.findByRole('button', { name: 'actions.submit.title' }),
+      );
+    };
+
+    it('keeps next disabled while the custom profile row has no file', async () => {
+      await openAdvancedPerformanceStep();
+
+      fireEvent.click(
+        await screen.findByRole('button', { name: 'Choose custom profile' }),
+      );
+
+      await waitFor(() => {
+        expect(
+          screen.getByRole('button', { name: 'actions.next' }),
+        ).toBeDisabled();
+      });
+    });
+
+    it('keeps next disabled for an empty file and enables it once a file is attached', async () => {
+      await openAdvancedPerformanceStep();
+
+      fireEvent.click(
+        await screen.findByRole('button', {
+          name: 'Attach empty profile file',
+        }),
+      );
+      await waitFor(() => {
+        expect(
+          screen.getByRole('button', { name: 'actions.next' }),
+        ).toBeDisabled();
+      });
+
+      fireEvent.click(
+        screen.getByRole('button', { name: 'Attach profile file' }),
+      );
+      await waitFor(() => {
+        expect(
+          screen.getByRole('button', { name: 'actions.next' }),
+        ).not.toBeDisabled();
+      });
+    });
+
+    it('deploys with the file as the whole profile instead of a named profile', async () => {
+      const deployAimSpy = vi
+        .spyOn(inferenceLib, 'deployInference')
+        .mockResolvedValue(undefined as unknown as AIMService);
+      await openAdvancedPerformanceStep();
+
+      // A profile and a GPU count chosen first must not travel beside the file the backend
+      // refuses to mix them with.
+      fireEvent.click(
+        await screen.findByRole('button', { name: 'Pin profile-fp8' }),
+      );
+      fireEvent.click(screen.getByRole('button', { name: 'Set GPU count 2' }));
+      fireEvent.click(
+        screen.getByRole('button', { name: 'Attach profile file' }),
+      );
+      await finishAndSubmit();
+
+      await waitFor(() => {
+        expect(deployAimSpy).toHaveBeenCalled();
+      });
+      const payload = deployAimSpy.mock.calls[0]![1];
+      expect(payload).toEqual(
+        expect.objectContaining({ profileYaml: 'engine_args: {}\n' }),
+      );
+      expect(payload).not.toHaveProperty('profileName');
+      expect(payload).not.toHaveProperty('gpuCount');
+
+      deployAimSpy.mockRestore();
+    });
+
+    it('sends neither the file nor the placeholder row after switching to a performance metric', async () => {
+      const deployAimSpy = vi
+        .spyOn(inferenceLib, 'deployInference')
+        .mockResolvedValue(undefined as unknown as AIMService);
+      await openAdvancedPerformanceStep();
+
+      fireEvent.click(
+        await screen.findByRole('button', { name: 'Attach profile file' }),
+      );
+      fireEvent.click(screen.getByRole('radio', { name: /latency/i }));
+      await finishAndSubmit();
+
+      await waitFor(() => {
+        expect(deployAimSpy).toHaveBeenCalled();
+      });
+      const payload = deployAimSpy.mock.calls[0]![1];
+      expect(payload).toEqual(expect.objectContaining({ metric: 'latency' }));
+      expect(payload).not.toHaveProperty('profileName');
+      expect(payload).not.toHaveProperty('profileYaml');
+
+      deployAimSpy.mockRestore();
+    });
+
+    it('does not send the file once a catalog profile is chosen again', async () => {
+      const deployAimSpy = vi
+        .spyOn(inferenceLib, 'deployInference')
+        .mockResolvedValue(undefined as unknown as AIMService);
+      await openAdvancedPerformanceStep();
+
+      fireEvent.click(
+        await screen.findByRole('button', { name: 'Attach profile file' }),
+      );
+      fireEvent.click(screen.getByRole('button', { name: 'Pin profile-fp8' }));
+      await finishAndSubmit();
+
+      await waitFor(() => {
+        expect(deployAimSpy).toHaveBeenCalled();
+      });
+      const payload = deployAimSpy.mock.calls[0]![1];
+      expect(payload).toEqual(
+        expect.objectContaining({ profileName: 'profile-fp8' }),
+      );
+      expect(payload).not.toHaveProperty('profileYaml');
+
+      deployAimSpy.mockRestore();
+    });
+  });
+
   describe('unoptimized profile logic', () => {
     it('shows warning Alert on the performance step when all templates are unoptimized', async () => {
       getAimClusterProfilesSpy.mockResolvedValueOnce([
@@ -988,6 +1197,113 @@ describe('DeployAIMWizard', () => {
       expect(
         screen.queryByText('deployAIM.fields.metric.notOptimized'),
       ).not.toBeInTheDocument();
+    });
+  });
+
+  describe('default performance mode', () => {
+    const deployWithProfiles = async (profiles: AIMClusterProfile[]) => {
+      const deployAimSpy = vi
+        .spyOn(inferenceLib, 'deployInference')
+        .mockResolvedValue(undefined as unknown as AIMService);
+      getAimClusterProfilesSpy.mockResolvedValueOnce(profiles);
+      render(
+        <DeployAIMWizard
+          onClose={vi.fn()}
+          aggregatedAim={aggregatedAimWithoutHf()}
+        />,
+        { wrapper },
+      );
+      await advanceToPerformanceStep();
+      return deployAimSpy;
+    };
+
+    const submitDeploy = async () => {
+      clickWizardNext();
+      await screen.findByTestId('autoscaling-toggle');
+      clickWizardNext();
+      fireEvent.click(
+        screen.getByRole('button', { name: 'actions.submit.title' }),
+      );
+    };
+
+    it('selects throughput when the model publishes no latency profile', async () => {
+      const deployAimSpy = await deployWithProfiles([
+        {
+          metadata: { name: 'profile-throughput', labels: {} },
+          spec: {
+            aimId: 'test-model',
+            modelName: 'test-model',
+            metric: 'throughput',
+          },
+          status: { status: 'Ready' },
+        },
+      ]);
+
+      await waitFor(() => {
+        expect(
+          screen.getByRole('radio', {
+            name: /performanceMetrics\.values\.throughput/,
+          }),
+        ).toBeChecked();
+      });
+      expect(
+        screen.getByRole('radio', {
+          name: /performanceMetrics\.values\.latency/,
+        }),
+      ).not.toBeChecked();
+
+      await submitDeploy();
+      await waitFor(() => {
+        expect(deployAimSpy).toHaveBeenCalledWith(
+          'test-project',
+          expect.objectContaining({ metric: 'throughput' }),
+        );
+      });
+      deployAimSpy.mockRestore();
+    });
+
+    it('selects advanced when no profile publishes a metric', async () => {
+      const deployAimSpy = await deployWithProfiles([
+        {
+          metadata: { name: 'profile-no-metric', labels: {} },
+          spec: { aimId: 'test-model', modelName: 'test-model' },
+          status: { status: 'Ready' },
+        },
+      ]);
+
+      await waitFor(() => {
+        expect(
+          screen.getByRole('radio', {
+            name: /deployAIM\.fields\.metric\.options\.advanced\.label/,
+          }),
+        ).toBeChecked();
+      });
+
+      await submitDeploy();
+      await waitFor(() => {
+        expect(deployAimSpy).toHaveBeenCalled();
+      });
+      expect(deployAimSpy.mock.calls[0]![1]).not.toHaveProperty('metric');
+      deployAimSpy.mockRestore();
+    });
+
+    it('keeps latency when the model publishes a latency profile', async () => {
+      const deployAimSpy = await deployWithProfiles(mockServiceProfiles);
+
+      expect(
+        screen.getByRole('radio', {
+          name: /performanceMetrics\.values\.latency/,
+        }),
+      ).toBeChecked();
+
+      await submitDeploy();
+      await waitFor(() => {
+        expect(deployAimSpy).toHaveBeenCalledWith(
+          'test-project',
+          expect.objectContaining({ metric: 'latency' }),
+        );
+      });
+      deployAimSpy.mockRestore();
     });
   });
 
@@ -1307,6 +1623,81 @@ describe('DeployAIMWizard', () => {
           expect.objectContaining({ gpuModel: 'MI300X' }),
         );
       });
+      // A metric would mean the switch flipped the mode off advanced.
+      expect(deployAimSpy.mock.calls[0]![1]).not.toHaveProperty('metric');
+
+      deployAimSpy.mockRestore();
+    });
+
+    it('keeps an uploaded profile file when the user switches version', async () => {
+      const deployAimSpy = vi
+        .spyOn(inferenceLib, 'deployInference')
+        .mockResolvedValue(undefined as unknown as AIMService);
+
+      renderWithVersions([adapterCapableVersion, plainVersion]);
+
+      await advancePastOptionalPersonalizationStep();
+      selectAdvancedPerformanceMode();
+      fireEvent.click(
+        await screen.findByRole('button', { name: 'Attach profile file' }),
+      );
+
+      await backToModelStep();
+      fireEvent.click(screen.getByRole('option', { name: '0.11.1' }));
+
+      // A file is not an option the version could withdraw, so the switch must not reset it to
+      // automatic the way it does a pinned catalog profile.
+      await waitFor(() => {
+        expect(
+          screen.queryByText('deployAIM.steps.personalization.label'),
+        ).not.toBeInTheDocument();
+      });
+      await advanceToDeployStep();
+      fireEvent.click(
+        screen.getByRole('button', { name: 'actions.submit.title' }),
+      );
+
+      await waitFor(() => {
+        expect(deployAimSpy).toHaveBeenCalled();
+      });
+      expect(deployAimSpy.mock.calls[0]![1]).toEqual(
+        expect.objectContaining({
+          model: 'aim-demo-model-0-11-1',
+          profileYaml: 'engine_args: {}\n',
+        }),
+      );
+
+      deployAimSpy.mockRestore();
+    });
+
+    it('moves off a performance metric the newly selected version does not publish', async () => {
+      const deployAimSpy = vi
+        .spyOn(inferenceLib, 'deployInference')
+        .mockResolvedValue(undefined as unknown as AIMService);
+
+      // 0.13.0 publishes only latency and 0.11.1 only throughput, so latency
+      // is a valid opening choice that the switch takes away.
+      renderWithVersions([adapterCapableVersion, plainVersion]);
+      fireEvent.click(await screen.findByRole('option', { name: '0.11.1' }));
+      await waitFor(() => {
+        expect(
+          screen.queryByText('deployAIM.steps.personalization.label'),
+        ).not.toBeInTheDocument();
+      });
+      await advanceToDeployStep();
+      fireEvent.click(
+        screen.getByRole('button', { name: 'actions.submit.title' }),
+      );
+
+      await waitFor(() => {
+        expect(deployAimSpy).toHaveBeenCalledWith(
+          'test-project',
+          expect.objectContaining({
+            model: 'aim-demo-model-0-11-1',
+            metric: 'throughput',
+          }),
+        );
+      });
 
       deployAimSpy.mockRestore();
     });
@@ -1502,6 +1893,71 @@ describe('DeployAIMWizard', () => {
         );
       });
       expect(deployAimSpy).not.toHaveBeenCalled();
+
+      deployAimSpy.mockRestore();
+    });
+
+    it('does not hold an uploaded profile file to the adapter-capable profile check', async () => {
+      const deployAimSpy = vi
+        .spyOn(inferenceLib, 'deployInference')
+        .mockResolvedValue(undefined as unknown as AIMService);
+      getAimClusterProfilesSpy.mockResolvedValueOnce([adaptersCapableProfile]);
+
+      render(
+        <DeployAIMWizard
+          onClose={vi.fn()}
+          aggregatedAim={aggregatedAimWithoutHf()}
+        />,
+        { wrapper },
+      );
+
+      await waitFor(() => {
+        expect(
+          screen.getByRole('button', { name: 'actions.next' }),
+        ).not.toBeDisabled();
+      });
+      clickWizardNext(); // model -> personalization
+      fireEvent.click(
+        await screen.findByRole('switch', {
+          name: 'deployAIM.personalization.enable',
+        }),
+      );
+      clickWizardNext(); // personalization -> performance
+      fireEvent.click(
+        await screen.findByRole('radio', {
+          name: 'deployAIM.fields.metric.options.advanced.label',
+        }),
+      );
+      fireEvent.click(
+        await screen.findByRole('button', { name: 'Attach profile file' }),
+      );
+      await waitFor(() => {
+        expect(
+          screen.getByRole('button', { name: 'actions.next' }),
+        ).not.toBeDisabled();
+      });
+      clickWizardNext(); // performance -> scaling
+      await waitFor(() => {
+        expect(screen.getByTestId('autoscaling-toggle')).toBeInTheDocument();
+      });
+      clickWizardNext(); // scaling -> review
+      fireEvent.click(
+        await screen.findByRole('button', { name: 'actions.submit.title' }),
+      );
+
+      // The browser cannot read what the file enables, so the backend checks it instead.
+      await waitFor(() => {
+        expect(deployAimSpy).toHaveBeenCalledWith(
+          'test-project',
+          expect.objectContaining({
+            adapterMode: 'dynamic',
+            profileYaml: 'engine_args: {}\n',
+          }),
+        );
+      });
+      expect(mockToast.error).not.toHaveBeenCalledWith(
+        'deployAIM.personalization.validation.profile',
+      );
 
       deployAimSpy.mockRestore();
     });

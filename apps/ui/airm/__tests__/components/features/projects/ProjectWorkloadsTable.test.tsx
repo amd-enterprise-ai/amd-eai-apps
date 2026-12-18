@@ -17,6 +17,7 @@ import { deleteWorkload } from '@/services/app';
 import { ProjectWorkloadsTable } from '@/components/features/projects';
 
 import wrapper from '@/__tests__/ProviderWrapper';
+import { WorkloadStatus } from '@/types/enums/workloads';
 
 const generateProjectWorkloadsMetrics = (
   n: number,
@@ -324,5 +325,58 @@ describe('ProjectWorkloadsTable', () => {
     });
 
     expect(customActionMock).toHaveBeenCalled();
+  });
+
+  it('renders fallback values for missing createdAt and runTime', async () => {
+    vi.mocked(fetchProjectWorkloadsMetrics).mockResolvedValueOnce({
+      data: [
+        {
+          ...generateProjectWorkloadsMetrics(1)[0],
+          createdAt: undefined,
+          runTime: undefined,
+        },
+      ],
+      pagination: {
+        total: 1,
+        page: 1,
+        pageSize: 10,
+      },
+    } as any);
+
+    await act(() => {
+      render(<ProjectWorkloadsTable projectId="project1" />, { wrapper });
+    });
+
+    await waitFor(() => {
+      expect(screen.getAllByText('-').length).toBeGreaterThan(0);
+    });
+  });
+
+  it('does not show delete action for deleted workloads', async () => {
+    vi.mocked(fetchProjectWorkloadsMetrics).mockResolvedValueOnce({
+      data: [
+        {
+          ...generateProjectWorkloadsMetrics(1)[0],
+          status: WorkloadStatus.DELETED,
+        },
+      ],
+      pagination: {
+        total: 1,
+        page: 1,
+        pageSize: 10,
+      },
+    } as any);
+
+    await act(() => {
+      render(<ProjectWorkloadsTable projectId="project1" />, { wrapper });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('Test Workload 1')).toBeInTheDocument();
+    });
+
+    expect(
+      screen.queryByLabelText('list.actions.label'),
+    ).not.toBeInTheDocument();
   });
 });

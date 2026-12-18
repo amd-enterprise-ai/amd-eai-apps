@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
+import { QueryClient } from '@tanstack/react-query';
 import { render, screen, waitFor } from '@testing-library/react';
 import { AppProps } from 'next/app';
 import { Session } from 'next-auth';
@@ -83,11 +84,15 @@ vi.mock('@amdenterpriseai/layouts', () => ({
     pageBreadcrumb,
     toolbarEndContent,
     additionalMenuItems,
+    documentationHref,
+    menuItems,
   }: {
     children: React.ReactNode;
     pageBreadcrumb?: PageBreadcrumbs;
     toolbarEndContent?: React.ReactNode;
     additionalMenuItems?: CollectionElement<object>;
+    documentationHref?: string;
+    menuItems?: { href: string }[];
   }) => {
     return (
       <div
@@ -95,6 +100,8 @@ vi.mock('@amdenterpriseai/layouts', () => ({
         data-breadcrumb-count={pageBreadcrumb?.length || 0}
         data-has-toolbar-content={!!toolbarEndContent}
         data-has-additional-menu-items={!!additionalMenuItems}
+        data-documentation-href={documentationHref}
+        data-menu-hrefs={menuItems?.map((item) => item.href).join(',')}
       >
         {additionalMenuItems}
         {children}
@@ -147,6 +154,19 @@ vi.mock('@/contexts/ProjectContext', () => ({
     </div>
   ),
   useProject: () => mockUseProject(),
+}));
+
+// Reads the real QueryClient context via useQueryClient, which the mocked
+// QueryClientProvider above never sets up, so it is stubbed out like the other providers.
+vi.mock('@/contexts/LoraUploadsContext', () => ({
+  LoraUploadsProvider: ({ children }: { children: React.ReactNode }) => (
+    <div data-testid="lora-uploads-provider">{children}</div>
+  ),
+}));
+
+// Reads useLoraUploads(), which the stubbed LoraUploadsProvider above never provides.
+vi.mock('@/components/features/loras/LoraUploadIndicator', () => ({
+  LoraUploadIndicator: () => <div data-testid="lora-upload-indicator-stub" />,
 }));
 
 const { appConfigMock } = vi.hoisted(() => ({
@@ -272,6 +292,24 @@ describe('App Component', () => {
     });
   });
 
+  describe('Query client', () => {
+    it('keeps a single query client across re-renders of the mounted app', () => {
+      const { rerender } = render(<App {...baseAppProps} />);
+
+      rerender(
+        <App
+          {...baseAppProps}
+          pageProps={{ session: null, testProp: 'after-navigation' }}
+        />,
+      );
+
+      expect(screen.getByTestId('test-prop')).toHaveTextContent(
+        'after-navigation',
+      );
+      expect(QueryClient).toHaveBeenCalledTimes(1);
+    });
+  });
+
   describe('Session Handling', () => {
     it('should handle undefined session', () => {
       const propsWithUndefinedSession = {
@@ -330,6 +368,47 @@ describe('App Component', () => {
         'data-has-additional-menu-items',
         'true',
       );
+    });
+  });
+
+  describe('Documentation link', () => {
+    it('should point AppLayout at the AI Workbench docs index', () => {
+      render(<App {...baseAppProps} />);
+
+      expect(screen.getByTestId('app-layout')).toHaveAttribute(
+        'data-documentation-href',
+        'https://enterprise-ai.docs.amd.com/en/latest/workbench/overview.html',
+      );
+    });
+  });
+
+  describe('API Keys menu item', () => {
+    const menuHrefs = () =>
+      (
+        screen.getByTestId('app-layout').getAttribute('data-menu-hrefs') ?? ''
+      ).split(',');
+
+    it('is listed when API-key management is enabled', () => {
+      mockUseProject.mockImplementation(() => ({
+        ...defaultUseProjectReturn,
+        apiKeysManagementEnabled: true,
+      }));
+
+      render(<App {...baseAppProps} />);
+
+      expect(menuHrefs()).toContain('/api-keys');
+    });
+
+    it('is left out when API-key management is disabled', () => {
+      mockUseProject.mockImplementation(() => ({
+        ...defaultUseProjectReturn,
+        apiKeysManagementEnabled: false,
+      }));
+
+      render(<App {...baseAppProps} />);
+
+      expect(menuHrefs()).not.toContain('/api-keys');
+      expect(menuHrefs().length).toBeGreaterThan(1);
     });
   });
 

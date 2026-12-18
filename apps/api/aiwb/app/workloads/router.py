@@ -91,7 +91,7 @@ router = APIRouter(tags=["Workloads"])
 async def list_project_workloads(
     query: QueryParam[WorkloadListQuery],
     project: str = Depends(ensure_access_to_project),
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_session, scope="function"),
 ) -> WorkloadsList:
     workloads = await get_workloads(
         session=session,
@@ -142,11 +142,12 @@ async def list_project_workloads(
     """),
     responses={
         **PROJECT_ACCESS_RESPONSES,
+        **EXTERNAL_SERVICE_RESPONSES,
     },
 )
 async def get_project_workload_stats(
     project: Namespace = Depends(get_project_namespace),
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_session, scope="function"),
     kube_client: KubernetesClient = Depends(get_kube_client),
 ) -> WorkloadStatsCounts:
     """Get resource statistics for a project."""
@@ -203,12 +204,13 @@ async def get_project_quota(
     """),
     responses={
         **PROJECT_ACCESS_RESPONSES,
+        **EXTERNAL_SERVICE_RESPONSES,
     },
 )
 async def get_project_workload_metrics(
     query: QueryParam[WorkloadMetricsQuery],
     project: Namespace = Depends(get_project_namespace),
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_session, scope="function"),
     kube_client: KubernetesClient = Depends(get_kube_client),
     prometheus_client: PrometheusConnect = Depends(get_prometheus_client),
 ) -> WorkloadMetricsListPaginated:
@@ -281,7 +283,7 @@ async def get_project_metric(
 async def get_workload(
     project: str = Depends(ensure_access_to_project),
     workload_id: UUID = Path(description="The UUID of the workload to get"),
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_session, scope="function"),
 ) -> WorkloadResponse:
     workload = await get_workload_by_id(session=session, namespace=project, workload_id=workload_id)
     if not workload:
@@ -315,7 +317,7 @@ async def get_workload_metric(
     time_range: MetricsTimeRange = Depends(),
     workload_id: UUID = Path(description="The UUID of the workload"),
     metric: MetricName = Path(description="Metric name to retrieve"),
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_session, scope="function"),
     kube_client: KubernetesClient = Depends(get_kube_client),
     prometheus_client: PrometheusConnect = Depends(get_prometheus_client),
 ) -> MetricsTimeseries | MetricsScalar | MetricsScalarWithRange:
@@ -350,7 +352,7 @@ async def get_workload_logs_endpoint(
     params: QueryParam[LogsQuery],
     project: str = Depends(ensure_access_to_project),
     workload_id: UUID = Path(description="The UUID of the workload"),
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_session, scope="function"),
     kube_client: KubernetesClient = Depends(get_kube_client),
     loki_client: object = Depends(get_loki_client),
 ) -> WorkloadLogsResponse:
@@ -413,7 +415,7 @@ async def workload_logs_stream(
     query: QueryParam[WorkloadStreamQuery],
     project: str = Depends(ensure_access_to_project),
     workload_id: UUID = Path(description="The ID of the workload"),
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_session, scope="function"),
     kube_client: KubernetesClient = Depends(get_kube_client),
 ) -> StreamingResponse:
     """Stream workload logs in real-time via SSE."""

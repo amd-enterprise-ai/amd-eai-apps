@@ -108,6 +108,11 @@ const mockSession = {
   },
 };
 
+const withEndpoints = (
+  workloads: ReturnType<typeof generateMockWorkspaceWorkloads>,
+  endpoints: { external?: string; internal?: string },
+) => workloads.map((workload) => ({ ...workload, endpoints }));
+
 describe('Catalog Page', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -226,11 +231,14 @@ describe('Catalog Page', () => {
     (listCharts as Mock).mockResolvedValue([mockWorkspaceCatalogItems[0]]);
 
     (listAllWorkloads as Mock).mockResolvedValue(
-      generateMockWorkspaceWorkloads(
-        1,
-        mockWorkspaceCatalogItems[0].name,
-        'Running',
-        'WORKSPACE',
+      withEndpoints(
+        generateMockWorkspaceWorkloads(
+          1,
+          mockWorkspaceCatalogItems[0],
+          'Running',
+          'WORKSPACE',
+        ),
+        { external: 'https://workspace.example.com' },
       ),
     );
 
@@ -280,11 +288,14 @@ describe('Catalog Page', () => {
     );
 
     (listAllWorkloads as Mock).mockResolvedValue(
-      generateMockWorkspaceWorkloads(
-        1,
-        mockProjectScopedWorkspaceCatalogItems[0].name,
-        'Running',
-        'WORKSPACE',
+      withEndpoints(
+        generateMockWorkspaceWorkloads(
+          1,
+          mockProjectScopedWorkspaceCatalogItems[0],
+          'Running',
+          'WORKSPACE',
+        ),
+        { external: 'https://workspace.example.com' },
       ),
     );
 
@@ -305,6 +316,36 @@ describe('Catalog Page', () => {
       expect(screen.getByText('list.actions.undeploy')).toBeInTheDocument();
       expect(screen.getByText('list.actions.launch')).toBeInTheDocument();
     });
+  });
+
+  it('offers no launch action for a running workspace without an external address', async () => {
+    (listCharts as Mock).mockResolvedValue([mockWorkspaceCatalogItems[0]]);
+    (listAllWorkloads as Mock).mockResolvedValue(
+      withEndpoints(
+        generateMockWorkspaceWorkloads(
+          1,
+          mockWorkspaceCatalogItems[0],
+          'Running',
+          'WORKSPACE',
+        ),
+        { internal: 'http://workspace.default.svc.cluster.local' },
+      ),
+    );
+
+    await act(async () => {
+      render(
+        <SessionProvider session={mockSession}>
+          <WorkspacesPage />
+        </SessionProvider>,
+        { wrapper },
+      );
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('list.actions.undeploy')).toBeInTheDocument();
+    });
+    expect(screen.queryByText('list.actions.launch')).not.toBeInTheDocument();
+    expect(screen.queryByText('list.actions.deploy')).not.toBeInTheDocument();
   });
 
   it('Workspace page calls listAllWorkloads with type WORKSPACE and status RUNNING, PENDING, FAILED', async () => {
@@ -329,7 +370,7 @@ describe('Catalog Page', () => {
     (listAllWorkloads as Mock).mockResolvedValue(
       generateMockWorkspaceWorkloads(
         1,
-        mockWorkspaceCatalogItems[0].name,
+        mockWorkspaceCatalogItems[0],
         'Pending',
         'WORKSPACE',
       ),
@@ -358,7 +399,7 @@ describe('Catalog Page', () => {
 
     const failedWorkloadsResponse = generateMockWorkspaceWorkloads(
       1,
-      mockWorkspaceCatalogItems[0].name,
+      mockWorkspaceCatalogItems[0],
       'Failed',
       'WORKSPACE',
     );
@@ -391,7 +432,7 @@ describe('Catalog Page', () => {
 
     const runningWorkloads = generateMockWorkspaceWorkloads(
       1,
-      mockWorkspaceCatalogItems[0].name,
+      mockWorkspaceCatalogItems[0],
       'Running',
       'WORKSPACE',
     );
@@ -439,7 +480,7 @@ describe('Catalog Page', () => {
 
     const failedWorkloadsResponse = generateMockWorkspaceWorkloads(
       1,
-      mockWorkspaceCatalogItems[0].name,
+      mockWorkspaceCatalogItems[0],
       'Failed',
       'WORKSPACE',
     );

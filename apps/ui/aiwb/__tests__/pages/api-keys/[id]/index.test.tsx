@@ -49,6 +49,7 @@ const defaultRouter = {
 
 const defaultProjectContext = {
   isStandaloneMode: false,
+  isAppConfigLoading: false,
   apiKeysManagementEnabled: true,
   aiGatewayEnabled: true,
   airmAppUrl: undefined,
@@ -92,6 +93,32 @@ describe('ApiKeyDetailsPage', () => {
     expect(
       screen.queryByTestId('api-key-metrics-dashboard'),
     ).not.toBeInTheDocument();
+    expect(container).toBeEmptyDOMElement();
+  });
+
+  it('shows the disabled notice and no metrics when API-key management is disabled', () => {
+    mockUseProject.mockReturnValue({
+      ...defaultProjectContext,
+      apiKeysManagementEnabled: false,
+    });
+
+    render(<ApiKeyDetailsPage />);
+
+    expect(screen.getByText('list.apiKeysDisabled')).toBeInTheDocument();
+    expect(
+      screen.queryByTestId('api-key-metrics-dashboard'),
+    ).not.toBeInTheDocument();
+  });
+
+  it('renders nothing while the install configuration is loading', () => {
+    mockUseProject.mockReturnValue({
+      ...defaultProjectContext,
+      isAppConfigLoading: true,
+      apiKeysManagementEnabled: false,
+    });
+
+    const { container } = render(<ApiKeyDetailsPage />);
+
     expect(container).toBeEmptyDOMElement();
   });
 

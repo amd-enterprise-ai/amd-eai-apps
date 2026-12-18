@@ -42,10 +42,6 @@ import {
 } from '@amdenterpriseai/components';
 
 import { useProject } from '@/contexts/ProjectContext';
-import {
-  DOCS_WORKBENCH_BASE,
-  WithDocumentationLink,
-} from '@amdenterpriseai/utils/app';
 import { useIsLoading, useLastQueryUpdated } from '@amdenterpriseai/hooks';
 
 const GPU_MEMORY_UTILIZATION_NUMERATOR_LABEL = 'gpu_memory_utilization';
@@ -74,7 +70,7 @@ export const isOverAllocatedQuota = (
 ): boolean =>
   hasDedicatedQuota && latestUsage != null && latestUsage > (gpuCount ?? 0);
 
-const ProjectDashboardPage: React.FC & WithDocumentationLink = () => {
+const ProjectDashboardPage: React.FC = () => {
   const { t } = useTranslation(['projects', 'workloads', 'models']);
   const { activeProject, isStandaloneMode } = useProject();
   const queryClient = useQueryClient();
@@ -375,8 +371,6 @@ const ProjectDashboardPage: React.FC & WithDocumentationLink = () => {
     </div>
   );
 };
-
-ProjectDashboardPage.documentationLink = `${DOCS_WORKBENCH_BASE}/dashboard.html`;
 
 export default ProjectDashboardPage;
 

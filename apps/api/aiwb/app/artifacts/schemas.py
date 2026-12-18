@@ -4,18 +4,21 @@
 
 """Request/response schemas for the artifact onboarding endpoint."""
 
+import math
 import re
 from datetime import datetime
 from enum import StrEnum
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import Field, model_validator
+from pydantic import AfterValidator, Field, field_validator, model_validator
 
 from api_common.collections import BasePaginationList, PaginationConditions
 from api_common.schemas import BaseModel
 
 from ..aims.crds import AIMArtifactResource
+from ..models.schemas import FinetuningHyperparameters
+from ..models.utils import get_adapter_artifact_prefix
 from .manifest import ADAPTER_MANIFEST_FILENAME
 
 # PEFT weights an adapter cannot be reconstructed without. An upload request must declare all of
@@ -47,6 +50,23 @@ MAX_ARTIFACT_FILES = 256
 # markers for directories those files sit in.
 MAX_ARTIFACT_LISTING_ENTRIES = 1000
 
+# Part size clients slice files into (the last part shorter), handed out by the start call. The
+# server never checks part boundaries: it signs whatever part numbers are asked for and assembles
+# whatever parts complete lists, so this exists to keep each PUT under typical ingress body limits.
+MULTIPART_PART_SIZE_BYTES = 64 * 1024 * 1024
+
+# S3's own hard ceiling on parts in one multipart upload, independent of any storage vendor.
+MULTIPART_MAX_PART_COUNT = 10_000
+
+# The largest single file a multipart upload at the part size above can carry; a bigger one would
+# fail at its last part, after everything before it had been sent.
+MULTIPART_MAX_FILE_BYTES = MULTIPART_PART_SIZE_BYTES * MULTIPART_MAX_PART_COUNT
+
+# Cap on how many part URLs one signing call mints. A client uploading many parts asks for them in
+# several small batches shortly before each is needed, rather than one call that could mint URLs for
+# parts it will not reach until long after their 15-minute signature expires.
+MULTIPART_MAX_SIGN_BATCH = 100
+
 # An adapter is trained against one base architecture; the list exists for id aliases and sibling
 # sizes, not for an open-ended compatibility matrix.
 _MAX_COMPATIBLE_WITH = 32
@@ -70,23 +90,43 @@ ARTIFACT_NAME_MAX_LENGTH = 253
 ArtifactName = Annotated[str, Field(pattern=ARTIFACT_NAME_PATTERN, max_length=ARTIFACT_NAME_MAX_LENGTH)]
 
 
+# S3's limit on an object key, in UTF-8 bytes. A longer key is refused by storage, so it has to be
+# refused at the boundary instead of surfacing as a storage error.
+_S3_MAX_KEY_BYTES = 1024
+
+# The longest key prefix an adapter's files can sit under: the longest namespace Kubernetes allows
+# (a DNS label; slugging never lengthens it) and the longest artifact name. Derived from the real
+# prefix builder so the budget follows it if the layout changes.
+_MAX_ADAPTER_PREFIX_BYTES = len(get_adapter_artifact_prefix("a" * 63, "a" * ARTIFACT_NAME_MAX_LENGTH).encode())
+
+# What is left of a key for the caller's own relative path. Bytes, not characters: the limit is on
+# the encoded key, and a multibyte character spends several of them.
+MULTIPART_PATH_MAX_BYTES = _S3_MAX_KEY_BYTES - _MAX_ADAPTER_PREFIX_BYTES
+
+# Storage assigns upload IDs and documents no length for them; the ones in practice are a few
+# hundred characters at most. The cap exists so an echoed-back ID cannot be arbitrarily large.
+MULTIPART_UPLOAD_ID_MAX_LENGTH = 512
+
+
 def path_escapes_prefix(path: str) -> bool:
     """Whether a path relative to an artifact's storage prefix fails to name one definite object
     inside it.
 
     The rule, which every accepted and refused shape follows from: the path must be a '/'-separated
     sequence of *plain* segments, and must not open with a drive designator. A segment is plain when
-    it is non-empty, is neither '.' nor '..', and holds no backslash. A shape this has not been asked
-    about before is decided by reading it against those two clauses, not by adding a third.
+    it is non-empty, is neither '.' nor '..', and holds no backslash or NUL. A shape this has not been
+    asked about before is decided by reading it against those two clauses, not by adding a third.
 
     They come from what a caller does with the path — join it onto a destination, a bucket prefix on
     upload or a directory on download, and expect exactly one object to land under that destination
     on whichever platform does the joining. Three ways that fails, and the clauses cover them. A
     segment that resolves ('', '.', '..') moves the object or erases it, so the path handed over is
     not the path used. A separator the joining platform honours but this rule does not — a backslash,
-    on Windows — hides further segments from every clause, traversal among them. And a root marker
-    discards the destination outright: an empty first segment on POSIX, a leading '<letter>:' on
-    Windows, which is drive-absolute or drive-relative but never relative to what it was joined to.
+    on Windows — hides further segments from every clause, traversal among them; a NUL does the same
+    for anything that reads a name as a C string and stops at it, as ``zipfile`` does with an entry
+    name. And a root marker discards the destination outright: an empty first segment on POSIX, a
+    leading '<letter>:' on Windows, which is drive-absolute or drive-relative but never relative to
+    what it was joined to.
 
     Both directions consult this, judging different things by the same resolution: an upload
     validates a *declaration* of where a file is to be written, as ``prefix + path`` against a bucket
@@ -101,12 +141,46 @@ def path_escapes_prefix(path: str) -> bool:
     before it consults this.
     """
     segments = path.split("/")
-    if any(segment in ("", ".", "..") or "\\" in segment for segment in segments):
+    if any(segment in ("", ".", "..") or "\\" in segment or "\x00" in segment for segment in segments):
         return True
     # Anchored at the start rather than matching the segment whole: 'C:' names the drive's current
     # directory and 'C:outside' a path relative to it, and both discard the destination they are
     # joined to. Exactly one letter before the colon — 'CC:' is no drive and stays relative.
     return re.match(r"[A-Za-z]:", segments[0]) is not None
+
+
+def _validate_relative_path(path: str) -> str:
+    """Shared field-level check behind every multipart request that names a path.
+
+    Raises the same way `CreateArtifactRequest._validate_files` does on a declared file, since both
+    guard the same hazard: a key built as `prefix + path` against a bucket every project shares.
+    """
+    if path_escapes_prefix(path):
+        raise ValueError(
+            "path must be relative and must not contain '.', '..', empty segments, a backslash, a NUL "
+            f"character, or a leading drive designator (e.g. 'C:'): {path!r}"
+        )
+    if len(path.encode()) > MULTIPART_PATH_MAX_BYTES:
+        raise ValueError(f"path must be at most {MULTIPART_PATH_MAX_BYTES} bytes when UTF-8 encoded")
+    return path
+
+
+# max_length counts characters and so only cheaply caps what the byte check below would reject
+# anyway (a character is at least one byte); the validator holds the real limit.
+RelativePath = Annotated[
+    str,
+    Field(min_length=1, max_length=MULTIPART_PATH_MAX_BYTES),
+    AfterValidator(_validate_relative_path),
+]
+
+MultipartUploadId = Annotated[
+    str,
+    Field(
+        min_length=1,
+        max_length=MULTIPART_UPLOAD_ID_MAX_LENGTH,
+        description="ID returned when the upload was started.",
+    ),
+]
 
 
 class ArtifactUploadSource(BaseModel):
@@ -116,6 +190,37 @@ class ArtifactUploadSource(BaseModel):
 class ArtifactS3Source(BaseModel):
     type: Literal["s3"]
     uri: str
+
+
+def check_hyperparameter_bounds(hyperparameters: FinetuningHyperparameters) -> str | None:
+    """Describe the first out-of-range value in ``hyperparameters``, or return ``None`` when all are in range.
+
+    FinetuningHyperparameters itself carries none of these bounds, deliberately, so recipe discovery can
+    report an out-of-range value a recipe actually declares without rejecting the whole response. A
+    value submitted here is not a report of what already exists elsewhere; it is checked against the
+    same bounds LoraSettings applies to a hyperparameter a caller chooses, and the training settings
+    against what a job submission accepts. The same check applies to a block read back from storage,
+    which is no more trustworthy than one a caller sends, and which a user can edit between an export
+    and the onboarding that reads it back.
+    """
+    if hyperparameters.batch_size is not None and hyperparameters.batch_size < 1:
+        return "hyperparameters.batchSize must be at least 1"
+    if hyperparameters.epochs is not None and hyperparameters.epochs < 1:
+        return "hyperparameters.epochs must be at least 1"
+    # NaN fails every comparison, so it is named here rather than left to slip through a bare ``<= 0``.
+    learning_rate = hyperparameters.learning_rate
+    if learning_rate is not None and not (math.isfinite(learning_rate) and learning_rate > 0):
+        return "hyperparameters.learningRate must be a finite number above 0"
+    lora = hyperparameters.lora
+    if lora is None:
+        return None
+    if lora.rank is not None and lora.rank < 1:
+        return "hyperparameters.lora.rank must be at least 1"
+    if lora.alpha is not None and lora.alpha < 1:
+        return "hyperparameters.lora.alpha must be at least 1"
+    if lora.dropout is not None and not 0.0 <= lora.dropout < 1.0:
+        return "hyperparameters.lora.dropout must be at least 0 and less than 1"
+    return None
 
 
 class CreateArtifactRequest(BaseModel):
@@ -142,6 +247,18 @@ class CreateArtifactRequest(BaseModel):
     rank: int | None = Field(default=None, ge=1)
     display_name: str | None = None
     description: str | None = Field(default=None, max_length=_MAX_DESCRIPTION_LENGTH)
+    hyperparameters: FinetuningHyperparameters | None = Field(
+        default=None,
+        description=(
+            "Training hyperparameters to record as provenance, written into the same "
+            "training-hyperparameters annotation fine-tuning jobs use so existing LoRA detail views "
+            "show an uploaded adapter's hyperparameters with no new UI. Only `lora` is meaningful "
+            "for an upload sourced from a PEFT config, which has no epochs, learningRate, or "
+            "batchSize to report; send those as null rather than omitting the field. A value that is "
+            "given must be in range: batchSize and epochs at least 1, learningRate finite and above 0, "
+            "lora rank and alpha at least 1 and lora dropout at least 0 and less than 1."
+        ),
+    )
     files: list[str] | None = Field(
         default=None,
         max_length=MAX_ARTIFACT_FILES + 1,
@@ -160,6 +277,27 @@ class CreateArtifactRequest(BaseModel):
         duplicates = sorted({v for v in self.compatible_with if self.compatible_with.count(v) > 1})
         if duplicates:
             raise ValueError(f"compatibleWith entries must be unique, repeated: {', '.join(duplicates)}")
+        return self
+
+    @model_validator(mode="after")
+    def _hyperparameters_are_valid(self) -> "CreateArtifactRequest":
+        if self.hyperparameters is None:
+            return self
+        problem = check_hyperparameter_bounds(self.hyperparameters)
+        if problem is not None:
+            raise ValueError(problem)
+        lora = self.hyperparameters.lora
+        if lora is None:
+            return self
+        if lora.rank is not None and self.rank is not None and lora.rank != self.rank:
+            raise ValueError(
+                f"rank ({self.rank}) and hyperparameters.lora.rank ({lora.rank}) must agree when both are set"
+            )
+        # Consumers read the canonical rank (spec.rank, the manifest, the attach check) and never the
+        # provenance annotation, so a rank given only as a hyperparameter would otherwise leave the
+        # adapter looking rank-less.
+        if self.rank is None:
+            self.rank = lora.rank
         return self
 
     @model_validator(mode="after")
@@ -205,8 +343,12 @@ class CreateArtifactRequest(BaseModel):
             if path_escapes_prefix(file_path):
                 raise ValueError(
                     "file paths must be relative and must not contain '.', '..', empty segments, a "
-                    f"backslash, or a leading drive designator (e.g. 'C:'): {file_path!r}"
+                    f"backslash, a NUL character, or a leading drive designator (e.g. 'C:'): {file_path!r}"
                 )
+            # The same budget the multipart start enforces: a path accepted here that fails there
+            # would surface only after the artifact exists and other files have already uploaded.
+            if len(file_path.encode()) > MULTIPART_PATH_MAX_BYTES:
+                raise ValueError(f"file paths must be at most {MULTIPART_PATH_MAX_BYTES} bytes when UTF-8 encoded")
         return self
 
 
@@ -215,6 +357,85 @@ class UploadInstruction(BaseModel):
     method: Literal["PUT"] = "PUT"
     url: str
     expires_at: datetime
+
+
+class StartMultipartUploadRequest(BaseModel):
+    path: RelativePath = Field(description="Path of the file to upload, relative to the artifact's storage prefix.")
+
+    @field_validator("path")
+    @classmethod
+    def _not_the_manifest(cls, value: str) -> str:
+        if value == ADAPTER_MANIFEST_FILENAME:
+            raise ValueError(f"'{ADAPTER_MANIFEST_FILENAME}' is written by AIWB and cannot be uploaded")
+        return value
+
+
+class StartMultipartUploadResponse(BaseModel):
+    upload_id: str = Field(description="Opaque ID object storage assigned this upload; required on every later call.")
+    part_size_bytes: int = Field(
+        description=(
+            "Size to slice the file into, in bytes; the last part may be shorter. A file may not need "
+            f"more than {MULTIPART_MAX_PART_COUNT} parts, so the largest file this can carry is "
+            f"{MULTIPART_MAX_FILE_BYTES} bytes."
+        ),
+    )
+
+
+class MultipartUploadPartInstruction(BaseModel):
+    part_number: int = Field(ge=1, le=MULTIPART_MAX_PART_COUNT)
+    method: Literal["PUT"] = "PUT"
+    url: str
+    expires_at: datetime
+
+
+class SignMultipartPartsRequest(BaseModel):
+    path: RelativePath
+    upload_id: MultipartUploadId
+    part_numbers: list[int] = Field(
+        min_length=1,
+        max_length=MULTIPART_MAX_SIGN_BATCH,
+        description="Which parts to sign URLs for, in one batch. Request further parts in later calls.",
+    )
+
+    @field_validator("part_numbers")
+    @classmethod
+    def _part_numbers_are_valid(cls, value: list[int]) -> list[int]:
+        if any(not 1 <= number <= MULTIPART_MAX_PART_COUNT for number in value):
+            raise ValueError(f"part numbers must be between 1 and {MULTIPART_MAX_PART_COUNT}")
+        if len(set(value)) != len(value):
+            raise ValueError("part numbers must be unique")
+        return value
+
+
+class SignMultipartPartsResponse(BaseModel):
+    parts: list[MultipartUploadPartInstruction]
+
+
+class CompletedMultipartPart(BaseModel):
+    number: int = Field(ge=1, le=MULTIPART_MAX_PART_COUNT)
+    etag: str = Field(description="ETag object storage returned for this part's PUT response.")
+
+    @field_validator("etag")
+    @classmethod
+    def _strip_surrounding_quotes(cls, value: str) -> str:
+        # An HTTP ETag header carries its value quoted (RFC 7232), so a caller forwarding
+        # `xhr.getResponseHeader('ETag')` verbatim sends it that way. storage's own multipart-complete
+        # call quotes the value again before sending it onward, so passing a still-quoted value
+        # through would double-quote it and the completion would not match what storage has on file.
+        return value.strip('"')
+
+
+class CompleteMultipartUploadRequest(BaseModel):
+    path: RelativePath
+    upload_id: MultipartUploadId
+    parts: list[CompletedMultipartPart] = Field(min_length=1, max_length=MULTIPART_MAX_PART_COUNT)
+
+    @model_validator(mode="after")
+    def _parts_have_unique_numbers(self) -> "CompleteMultipartUploadRequest":
+        numbers = [part.number for part in self.parts]
+        if len(set(numbers)) != len(numbers):
+            raise ValueError("parts must have unique numbers")
+        return self
 
 
 class DownloadInstruction(BaseModel):

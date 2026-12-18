@@ -17,8 +17,13 @@ Resource    resources/airm_projects.resource
 Resource    resources/kubectl_verification.resource
 Resource    resources/common/resource_resolver.resource
 Resource    aiwb_common.resource
+Resource    gpu_quota_headroom.resource
+Library             AIMDeploymentRemoval
 Library             AIMModelHelper
 Library             AIMPodInspector
+Library             ProfileYaml
+Library             AIMWaitMemo
+Library             AIMRunningWaitBudget
 Library             Collections
 Library             DateTime
 Library             MetricsAssertions
@@ -26,6 +31,9 @@ Library             Process
 Library             AutoscalingPayload
 Library             LoadGenerator
 Library             ModelCatalog
+Library             CpuOnlyQuota
+Library             SuiteDeployments
+Library             SetupRetry
 
 
 *** Variables ***
@@ -35,14 +43,38 @@ ${TEST_AIM_ID}              ${None}
 ${TEST_AIM_PROFILE_NAME}    ${None}
 ${TEST_AIM_GPU_COUNT}       ${None}
 ${TEST_AIM_ACCELERATOR_MODEL}    ${EMPTY}
+# Deployments the current suite created; see "AIM deployment is recorded as created by this
+# suite". Declared so a misspelt reader fails loudly instead of reading an empty default. Each
+# suite re-binds it with scope=SUITE (never mutated in place), so suites never see each other's.
+@{AIM_DEPLOYMENTS_CREATED_BY_SUITE}
+# Edited-profile scenarios. The accelerator model is one no cluster node carries, so the
+# deployment that asks for it stays unschedulable and costs no GPU.
+${TEST_PROFILE_YAML}        ${None}
+${TEST_FIRST_PROFILE_YAML}    ${None}
+${TEST_DEPLOYMENT_COUNT_BEFORE}    ${None}
+${PROFILE_UNAVAILABLE_ACCELERATOR_MODEL}    MI999X
+${PROFILE_CONTAINER_ENV_NAME}    PROFILE_E2E_MARKER
+${PROFILE_CONTAINER_ENV_VALUE}    enabled
+${PROFILE_SECRET_ENV_NAME}    PROFILE_E2E_CREDENTIAL
+${PROFILE_REQUEST_CPU}      3
+${PROFILE_REQUEST_MEMORY}    6Gi
+${CUSTOM_PROFILE_ANNOTATION}    aiwb.apps.eai.amd.com/custom-profile
+# Starts the failure of an AIM wait that ended because aiwb-api kept failing, not because the AIM
+# did not start, so "Wait for the AIM once per suite" can tell the two apart.
+${AIWB_API_UNREACHABLE}     aiwb-api unreachable
 # CPU/EPYC serving footprint. A vLLM CPU profile has no GPU; it needs core, memory, and
 # ephemeral-storage headroom to load and serve weights. Sized from the epycenv EPYC serving
 # profile (~188 cores / 80 GiB) with margin. Kept here, not in the scenario, so the Given step
-# reads as a behavioral precondition rather than a wall of byte counts.
+# reads as a behavioral precondition rather than a wall of byte counts. The CPU figure is the
+# footprint the cluster must be able to hold, not a request: the Given step checks it against
+# the cluster's free CPU and fails fast, naming the shortfall, when it does not fit.
 ${CPU_ONLY_GPU_COUNT}            ${0}
-${CPU_ONLY_QUOTA_CPU_MILLICORES}    ${200000}    # 200 CPU cores
+${CPU_ONLY_FOOTPRINT_CPU_MILLICORES}    ${200000}    # 200 CPU cores
 ${CPU_ONLY_QUOTA_MEMORY_BYTES}    ${103079215104}    # 96 GiB
 ${CPU_ONLY_QUOTA_EPHEMERAL_BYTES}    ${21474836480}    # 20 GiB
+${CPU_CHAT_QUOTA_CPU_MILLICORES}    ${16000}    # 16 CPU cores
+${CPU_CHAT_QUOTA_MEMORY_BYTES}    ${53687091200}    # 50 GiB
+${CPU_CHAT_QUOTA_EPHEMERAL_BYTES}    ${1073741824}    # 1 GiB
 
 
 *** Keywords ***
@@ -175,7 +207,7 @@ An AIM exists in system
     [Arguments]    ${profile_requirement}=automatic
 
     ${already_set}=         Get Variable Value      ${TEST_AIM_NAME}    ${None}
-    IF    $already_set != $None and $profile_requirement != "cpu"
+    IF    $already_set != $None and $profile_requirement not in ("cpu", "any-cpu")
         ${profile_name}=    Get Variable Value    ${TEST_AIM_PROFILE_NAME}    ${None}
         ${gpu_count}=    Get Variable Value    ${TEST_AIM_GPU_COUNT}    ${None}
         # Resolve the exact automatic profile/GPU count once for older callers that preselected
@@ -219,13 +251,14 @@ An AIM exists in system
         ${aims_list}=           All Ready AIMs
         ${profiles}=            All inference profiles
         ${aim_resource_name}=   Get Aim With Only Unoptimized Profiles    ${aims_list}    ${profiles}
-    ELSE IF    $profile_requirement == "cpu"
+    ELSE IF    $profile_requirement in ("cpu", "any-cpu")
         ${hf_secret}=           Get Variable Value      ${TEST_HF_TOKEN_SECRET}    ${EMPTY}
         Should Not Be Empty     ${hf_secret}
         ...    msg=A CPU-servable AIM requires an HF token: run `A HuggingFace token is available for AIM deployment` first and provide HF_TOKEN.
         ${aims_list}=           All Ready AIMs
         ${profiles}=            All inference profiles
-        ${aim_resource_name}    ${cpu_profile}    ${accelerator_model}=    Get Smallest Cpu Servable Aim    ${aims_list}    ${profiles}    allow_gated=${True}
+        ${collector_only}=      Evaluate    $profile_requirement == "cpu"
+        ${aim_resource_name}    ${cpu_profile}    ${accelerator_model}=    Get Smallest Cpu Servable Aim    ${aims_list}    ${profiles}    allow_gated=${True}    collector_only=${collector_only}    require_chat=${{not $collector_only}}
         VAR    ${TEST_AIM_PROFILE_NAME}    ${cpu_profile}    scope=TEST
         VAR    ${TEST_AIM_ACCELERATOR_MODEL}    ${accelerator_model}    scope=TEST
     ELSE
@@ -274,13 +307,12 @@ Select AIM
     Set Test Variable       ${TEST_AIM}             ${found_aim}
 
     # Extract display name (title) and canonical name from AIM image metadata
-    ${display_name}=        Evaluate
-    ...    $found_aim.get('status', {}).get('imageMetadata', {}).get('model', {}).get('title') or $aim_resource_name
+    ${model_meta}=          Get AIM Model Metadata                         ${found_aim}
+    ${display_name}=        Evaluate    $model_meta.get('title') or $aim_resource_name
     Set Test Variable       ${TEST_AIM_DISPLAY_NAME}                        ${display_name}
     Log                     AIM display name: ${display_name}               INFO
 
-    ${canonical_name}=      Evaluate
-    ...    $found_aim.get('status', {}).get('imageMetadata', {}).get('model', {}).get('canonicalName') or $aim_resource_name
+    ${canonical_name}=      Evaluate    $model_meta.get('canonicalName') or $aim_resource_name
     Set Test Variable       ${TEST_AIM_CANONICAL_NAME}                      ${canonical_name}
     Log                     AIM canonical name: ${canonical_name}           INFO
 
@@ -338,6 +370,7 @@ Deploy AIM request is sent with runtime profile overrides
     VAR    ${json}    ${response.json()}
     ${service_id}=          Get From Dictionary     ${json}                 id
     VAR    ${TEST_AIM_ID}    ${service_id}    scope=TEST
+    AIM deployment is recorded as created by this suite    ${service_id}    ${namespace}
 
 Deploy AIM request is sent with maximum LoRA adapter rank
     [Documentation]    Deploys the selected AIM with the maximum adapter rank the operator chose.
@@ -417,6 +450,7 @@ Deploy AIM request with adapter settings is sent
     VAR    ${TEST_RESPONSE}    ${response}    scope=TEST
     IF    ${response.status_code} == 202
         VAR    ${TEST_AIM_ID}    ${response.json()}[id]    scope=TEST
+        AIM deployment is recorded as created by this suite    ${TEST_AIM_ID}    ${namespace}
     END
 
 Valid AIM deploy data with autoscaling is prepared
@@ -496,6 +530,9 @@ AIM is deployed with autoscaling
     ${json}=            Set Variable    ${response.json()}
     ${service_id}=      Get From Dictionary     ${json}     id
     Set Test Variable   ${TEST_AIM_ID}          ${service_id}
+    VAR    ${TEST_OWNED_AIM_ID}    ${service_id}    scope=TEST
+    VAR    ${TEST_OWNED_AIM_NAMESPACE}    ${namespace}    scope=TEST
+    AIM deployment is recorded as created by this suite    ${service_id}    ${namespace}
 
     # Wait for backend to persist the configuration before UI tests verify it
     Sleep    10s
@@ -511,13 +548,17 @@ Deploy AIM request is sent
     ${namespace}=           Get Project Namespace
     ${response}=            Deploy AIM              ${TEST_AIM_NAME}                       ${deploy_data}          ${namespace}                            expected_status=any
     Set Test Variable       ${TEST_RESPONSE}             ${response}
+    IF    ${response.status_code} == 202
+        AIM deployment is recorded as created by this suite    ${response.json()}[id]    ${namespace}
+    END
 
 AIM is deployed
     [Documentation]    Ensures an AIM is deployed in the current project.
     ...    Idempotent: if an AIM service already exists for the selected model, reuses it.
     ...    If no service exists, deploys a new one.
     ...    This enables efficient sequential test execution while maintaining test independence.
-    ...    Sets: TEST_AIM_ID
+    ...    Sets: TEST_AIM_ID. A fresh deploy is also recorded via "AIM deployment is recorded as
+    ...    created by this suite", for suites that opt into its teardown.
     An AIM exists in system
     ${namespace}=           Get Project Namespace
 
@@ -548,8 +589,70 @@ AIM is deployed
     ${json}=                Set Variable            ${response.json()}
     ${service_id}=          Get From Dictionary     ${json}                 id
     Set Test Variable       ${TEST_AIM_ID}                         ${service_id}
+    AIM deployment is recorded as created by this suite    ${service_id}    ${namespace}
+
+AIM deployment is recorded as created by this suite
+    [Documentation]    Records a deployment this suite just created, for "AIM deployments created
+    ...    by this suite are removed". Called with the id from the suite's own deploy response,
+    ...    immediately after the deploy is accepted, so ownership never depends on comparing
+    ...    before/after listings in a shared project, and a failure in later setup (waiting for
+    ...    Running, API-key binding) cannot leave the deployment untracked. Suite-scoped, so each
+    ...    suite only ever sees its own deployments.
+    ...    The record is saved first and then gets the deployment's Kubernetes name, so a deployment
+    ...    a test deletes itself can still be waited on until its pods are gone, and a failed name
+    ...    lookup never leaves the deployment out of the cleanup.
+    [Arguments]    ${service_id}    ${namespace}
+    ${created}=    AIM deployments created by this suite
+    VAR    &{deployment}    id=${service_id}    namespace=${namespace}
+    VAR    @{created}    @{created}    ${deployment}
+    VAR    ${AIM_DEPLOYMENTS_CREATED_BY_SUITE}    ${created}    scope=SUITE
+    Kubernetes name is added to the AIM deployment record    ${deployment}
+
+AIM deployments created by this suite
+    [Documentation]    The deployments recorded so far in this suite (empty before the first). The
+    ...    only reader of AIM_DEPLOYMENTS_CREATED_BY_SUITE, and it reads the declared variable
+    ...    directly, so a misspelt name here fails loudly. The recorder's scope=SUITE assignment is
+    ...    the one writer; a typo there would bind a different name and go unnoticed, so keep the
+    ...    two in step.
+    RETURN    ${AIM_DEPLOYMENTS_CREATED_BY_SUITE}
+
+AIM deployments created by this suite are removed
+    [Documentation]    Undeploys every deployment recorded by "AIM deployment is
+    ...    recorded as created by this suite" and waits until each is gone, so the run releases its
+    ...    GPUs even when the suite shares a project that outlives it. Nothing else would remove the
+    ...    last deployment: project cleanup does not reach the shared project. Services the suite
+    ...    reused are never recorded and so never touched. A 404 means the deployment is already
+    ...    gone (a later test replaced it); any other non-2xx DELETE fails the teardown. Takes ids
+    ...    and namespaces from the record because the test-scoped project is not set in suite
+    ...    teardown. Most scenarios never call it between tests: "AIM is deployed and running" waits
+    ...    for a replaced service to be Deleted before redeploying, which is what keeps consecutive
+    ...    tests from contending for the GPU. Scenarios that need the project's GPUs free for a
+    ...    deployment of their own call it mid-suite instead, ahead of that deployment.
+    ...    Assumes no other suite uses the same project concurrently, so a recorded deployment has no
+    ...    other user by teardown time: suites in one run execute sequentially, CI chains its product
+    ...    suite jobs with needs:, and each run gets its own prefixed project. Running suites in
+    ...    parallel against one project would need a lease before this deletes anything.
+    ...    Every deployment is attempted, and any failures are reported together in one message with
+    ...    a count, rather than as separate teardown errors.
+    No project keeps its GPUs for a deployment the suite reuses
+    ${created}=    AIM deployments created by this suite
+    Every AIM deployment is removed    ${created}
+
+AIM deployment should be gone
+    [Documentation]    Passes once the deployment no longer exists (404).
+    [Arguments]    ${service_id}    ${namespace}
+    ${response}=    Get AIM Service    ${service_id}    ${namespace}
+    Should Be Equal As Integers    ${response.status_code}    404
+    ...    msg=AIM ${service_id} still present (HTTP ${response.status_code})
 
 AIM is deployed and running
+    [Documentation]    Ensures an AIM is deployed and running in the current project, running the
+    ...    setup again when the gateway drops a request on a closed aiwb-api connection (see SetupRetry).
+    ...    Only ever a precondition, and idempotent, so a repeat finds and reuses what the first made.
+    ...    Sets: TEST_AIM_ID
+    Run Setup Retrying Gateway Connection Termination    An AIM is ensured deployed and running
+
+An AIM is ensured deployed and running
     [Documentation]    Ensures an AIM is deployed and running in the current project.
     ...    Idempotent: if an AIM service is already running, reuses it immediately.
     ...    If a service is starting up, waits for it to reach Running status.
@@ -560,37 +663,60 @@ AIM is deployed and running
     An AIM exists in system
     ${namespace}=           Get Project Namespace
 
-    # Check for existing AIM service. When a specific profile is pinned (TEST_AIM_PROFILE_NAME,
-    # e.g. the CPU/EPYC profile) a service found by model name alone may serve a *different*
-    # profile, so it is never reused — it is replaced with a fresh deploy that pins the profile.
+    # Check for existing AIM service. When a specific profile is pinned (TEST_AIM_PROFILE_NAME) a
+    # service found by model name alone may serve a *different* profile, so it is reused only when
+    # it is pinned to that same profile; otherwise it is replaced with a fresh deploy that pins it.
     ${existing}=            Find Existing AIM Service    ${namespace}    ${TEST_AIM_NAME}
     IF    $existing != $None
         ${service_id}=          Get From Dictionary     ${existing}             id
-        ${status_dict}=         Get From Dictionary     ${existing}             status
-        ${status}=              Get From Dictionary     ${status_dict}          status
         Set Test Variable       ${TEST_AIM_ID}                         ${service_id}
-        ${profile_pinned}=      Get Variable Value      ${TEST_AIM_PROFILE_NAME}    ${EMPTY}
-        ${reusable}=            Evaluate                "${profile_pinned}" == ""
-        IF    ${reusable} and "${status}" == "Running"
+        ${profile_pinned}=      Get Variable Value      ${TEST_AIM_PROFILE_NAME}    ${None}
+        ${action}=              Existing AIM Service Action    ${existing}    ${profile_pinned}
+        IF    $action == "reuse"
             Log    AIM service ${service_id} already running, reusing    INFO
+            The project keeps its GPUs for a deployment the suite reuses    ${service_id}    ${namespace}
+            RETURN
+        ELSE IF    $action == "wait"
+            Log    AIM service ${service_id} is starting, waiting for Running    INFO
+            Wait for the AIM once per suite    ${service_id}
+            The project keeps its GPUs for a deployment the suite reuses    ${service_id}    ${namespace}
             RETURN
         END
-        ${is_starting}=         Evaluate                ${reusable} and "${status}" in ("Pending", "Starting")
-        IF    ${is_starting}
-            Log    AIM service ${service_id} is ${status}, waiting for Running    INFO
-            Wait for AIM workload to be running
-            RETURN
-        END
-        # Bad state (Failed, Degraded), or a pinned profile that this service may not serve:
+        # Bad state (Failed, Degraded), or pinned to a profile other than the one selected:
         # undeploy and redeploy.
-        Log    Replacing AIM service ${service_id} (status ${status}, pinned profile '${profile_pinned}')    WARN
+        Log    Replacing AIM service ${service_id} (status ${existing}[status][status], pinned profile '${profile_pinned}')    WARN
         Undeploy AIM            ${service_id}           ${namespace}            expected_status=any
         Wait for AIM workload to reach state    Deleted    timeout=60
     END
 
     # No usable service, deploy fresh and wait
     AIM is deployed
-    Wait for AIM workload to be running
+    Wait for the AIM once per suite    ${TEST_AIM_ID}
+    The project keeps its GPUs for a deployment the suite reuses    ${TEST_AIM_ID}    ${namespace}
+
+Wait for the AIM once per suite
+    [Documentation]    Waits for the AIM to be Running, but never pays the deploy timeout twice for the
+    ...    same AIM within a suite. The tests of a suite share one AIM, so one that never comes up is found
+    ...    again by every later test; each would wait out the full timeout, and a suite of such tests outlives
+    ...    the run's time bound and loses its results. A later test fails at once with the first wait's reason.
+    ...    Every such failure names the model as a shared prerequisite, so the nightly report can show the one
+    ...    model that did not start, with the tests it blocked, instead of a regression per test.
+    ...    A wait that ended because aiwb-api itself kept failing says nothing about the AIM, and that
+    ...    outage is usually over by the next test, so it is not remembered: the next test waits again.
+    [Arguments]    ${service_id}
+    VAR    ${prerequisite}    Shared prerequisite 'AIM ${TEST_AIM_NAME}' is unavailable
+    ${earlier}=    Earlier Wait Failure For AIM    ${service_id}
+    IF    $earlier
+        Fail    ${prerequisite}: AIM ${service_id} did not reach Running earlier in this suite, not waiting again: ${earlier}
+    END
+    TRY
+        Wait for AIM workload to be running
+    EXCEPT    AS    ${message}
+        IF    not $message.startswith($AIWB_API_UNREACHABLE)
+            Remember Failed AIM Wait    ${service_id}    ${message}
+        END
+        Fail    ${prerequisite}: ${message}
+    END
 
 AIM deployment is recreated with custom deployment name and running
     [Documentation]    Recreates the current AIM deployment with an explicit display name
@@ -614,30 +740,41 @@ AIM deployment is recreated with custom deployment name and running
     VAR    ${json}    ${response.json()}
     ${service_id}=          Get From Dictionary        ${json}                  id
     VAR    ${TEST_AIM_ID}    ${service_id}    scope=TEST
+    AIM deployment is recorded as created by this suite    ${service_id}    ${namespace}
     VAR    ${TEST_AIM_DEPLOY_DISPLAY_NAME}    ${display_name}    scope=TEST
     Wait for AIM workload to be running
 
-AIM deployment is recreated without custom deployment name and running
-    [Documentation]    Recreates the current AIM deployment without an explicit
-    ...    custom deployment name and waits for Running.
+AIM deployment without custom deployment name is running
+    [Documentation]    Ensures the current AIM is deployed without an explicit custom deployment
+    ...    name and is Running. A Running deployment made with no options is reused, so tests that
+    ...    only look at it share one cold start; one with a custom name, or one another test scaled
+    ...    or gave adapters, is replaced (see "The unnamed AIM deployment is reused or deployed fresh").
     ...    Requires: TEST_AIM_NAME
     ...    Sets: TEST_AIM_ID, TEST_AIM_DEPLOY_DISPLAY_NAME
     An AIM exists in system
-    ${namespace}=           Get Project Namespace
-    ${existing}=            Find Existing AIM Service    ${namespace}    ${TEST_AIM_NAME}
-    IF    $existing != $None
-        ${service_id}=          Get From Dictionary     ${existing}             id
-        VAR    ${TEST_AIM_ID}    ${service_id}    scope=TEST
-        Undeploy AIM            ${service_id}           ${namespace}            expected_status=any
-        Wait for AIM workload to reach state    Deleted    timeout=120
-    END
-    ${deploy_data}=         Valid AIM deploy data is prepared
-    ${response}=            Deploy AIM                 ${TEST_AIM_NAME}         ${deploy_data}    ${namespace}    expected_status=202
-    VAR    ${json}    ${response.json()}
-    ${service_id}=          Get From Dictionary        ${json}                  id
-    VAR    ${TEST_AIM_ID}    ${service_id}    scope=TEST
     VAR    ${TEST_AIM_DEPLOY_DISPLAY_NAME}    ${EMPTY}    scope=TEST
-    Wait for AIM workload to be running
+    The unnamed AIM deployment is reused or deployed fresh
+    ${namespace}=    Get Project Namespace
+    The project keeps its GPUs for a deployment the suite reuses    ${TEST_AIM_ID}    ${namespace}
+
+Any CPU-served AIM is deployed and running
+    [Documentation]    Like `An AIM served on CPU/EPYC is deployed and running`, but accepts any Ready
+    ...    CPU profile, for scenarios that do not exercise the metrics collector. Sets:
+    ...    TEST_AIM_ID, TEST_AIM_PROFILE_NAME.
+    An AIM exists in system    profile_requirement=any-cpu
+    AIM is deployed and running
+
+The project has a small CPU-only quota available
+    [Documentation]    Reserves a CPU footprint sized for one small CPU-served model, small enough to
+    ...    fit the headroom a quota donor lends in the nightly.
+    # Quota other scenarios still hold (their shared project keeps it until suite teardown) must
+    # not decide whether this one is admitted, so the donor is asked for this footprint now.
+    Free Quota Headroom For Run    ${QUOTA_HEADROOM_PROJECT}    ${CPU_CHAT_QUOTA_CPU_MILLICORES}    ${CPU_CHAT_QUOTA_MEMORY_BYTES}    ${CPU_CHAT_QUOTA_EPHEMERAL_BYTES}    ${CPU_ONLY_GPU_COUNT}    force=${True}
+    project quota is set to
+    ...    gpu_count=${CPU_ONLY_GPU_COUNT}
+    ...    cpu_milli_cores=${CPU_CHAT_QUOTA_CPU_MILLICORES}
+    ...    memory_bytes=${CPU_CHAT_QUOTA_MEMORY_BYTES}
+    ...    ephemeral_storage_bytes=${CPU_CHAT_QUOTA_EPHEMERAL_BYTES}
 
 An AIM served on CPU/EPYC is deployed and running
     [Documentation]    Selects the smallest AIM with a CPU/EPYC profile (allowing HF-approval-gated
@@ -892,18 +1029,30 @@ No active AIMService for AIM
 
 Find Existing AIM Service
     [Documentation]    Finds an existing AIM service for a given model in a namespace.
-    ...    Returns the service dictionary if found, ${None} otherwise.
+    ...    Returns the service dictionary if found, ${None} otherwise. Pages through the whole list:
+    ...    a match missed on a later page would read as absent and deploy a second AIM for the model.
     [Arguments]             ${namespace}            ${model_resource_name}
-    ${services_response}=   List AIM Services       ${namespace}            expected_status=200
-    ${services_data}=       Set Variable            ${services_response.json()}
-    ${services_list}=       Set Variable            ${services_data['data']}
-
-    FOR    ${service}    IN    @{services_list}
-        ${model}=               Get From Dictionary     ${service['spec']}      model
-        ${model_name}=          Get From Dictionary     ${model}                name
-        IF    "${model_name}" == "${model_resource_name}"
-            RETURN                  ${service}
+    VAR    ${page}    ${1}
+    VAR    ${seen}    ${0}
+    WHILE    $True    limit=50
+        ${services_response}=   List AIM Services       ${namespace}            expected_status=200
+        ...                     page=${page}            page_size=100
+        VAR    ${body}    ${services_response.json()}
+        VAR    ${services_list}    ${body}[data]
+        FOR    ${service}    IN    @{services_list}
+            ${model}=               Get From Dictionary     ${service['spec']}      model
+            ${model_name}=          Get From Dictionary     ${model}                name
+            IF    "${model_name}" == "${model_resource_name}"
+                RETURN                  ${service}
+            END
         END
+        ${page_count}=    Get Length    ${services_list}
+        ${seen}=    Evaluate    ${seen} + ${page_count}
+        ${total}=    Evaluate    $body.get('pagination', {}).get('total', 0)
+        IF    ${page_count} == 0 or ${seen} >= ${total}
+            BREAK
+        END
+        ${page}=    Evaluate    ${page} + 1
     END
     RETURN                  ${None}
 
@@ -924,14 +1073,18 @@ Wait for AIM workload to reach state
     [Documentation]    Waits for the AIM workload to reach the specified status
     ...    Polls the workload status every 5 seconds for up to 20 minutes
     ...    Gateway errors (502/503/504) are tolerated as transient control-plane blips and
-    ...    retried, but only until max_gateway_errors of them arrive back to back
+    ...    retried. So is an HTTP 500: aiwb-api answers 500 when its own call to the Kubernetes
+    ...    API drops (connection reset), which the next poll rides out. Both count towards one
+    ...    cap, max_transient_errors back to back, so an outage or an API bug that repeats on
+    ...    every poll still fails within about a minute instead of after the full timeout.
     [Arguments]             ${target_state}         ${timeout}=1200         ${interval}=5
-    ...                     ${max_gateway_errors}=12
+    ...                     ${max_transient_errors}=12
     Variable Should Exist                           ${TEST_AIM_ID}                         msg=TEST_AIM_ID is not set
     ${start_time}=          Evaluate                time.time()             modules=time
     ${end_time}=            Evaluate                ${start_time} + ${timeout}
     VAR    ${gateway_errors}=               ${0}
-    VAR    ${consecutive_gateway_errors}=   ${0}
+    VAR    ${server_errors}=                ${0}
+    VAR    ${consecutive_transient_errors}=    ${0}
     VAR    ${last_observation}=             no response received yet
 
     WHILE    True
@@ -940,8 +1093,13 @@ Wait for AIM workload to reach state
 
         # Checked at the top so an expired deadline never buys another poll.
         ${now}=                 Evaluate                time.time()             modules=time
+        # A deadline that runs out while aiwb-api is still failing says nothing about the AIM, so
+        # it ends as an outage, like the cap below, and is not held against the AIM.
+        IF    ${now} >= ${end_time} and ${consecutive_transient_errors} > 0
+            Fail    ${AIWB_API_UNREACHABLE}: still failing (${consecutive_transient_errors} polls in a row) when the wait for AIM workload ${TEST_AIM_ID} to reach ${target_state} status timed out. Last observation: ${last_observation}
+        END
         IF    ${now} >= ${end_time}
-            Fail    Timeout waiting for AIM workload to reach ${target_state} status. Last observation: ${last_observation}. Gateway errors tolerated: ${gateway_errors}
+            Fail    Timeout waiting for AIM workload to reach ${target_state} status. Last observation: ${last_observation}. Gateway errors tolerated: ${gateway_errors}. Server errors tolerated: ${server_errors}
         END
 
         # Force session recreation to avoid connection pool issues
@@ -954,7 +1112,7 @@ Wait for AIM workload to reach state
         # If waiting for Deleted and got 404, the resource is gone - success!
         IF    $target_state == "Deleted" and ${response.status_code} == 404
             Log    AIM workload ${TEST_AIM_ID} successfully deleted (404)    INFO
-            Report tolerated gateway errors    ${gateway_errors}
+            Report tolerated gateway errors    ${gateway_errors}    ${server_errors}
             RETURN
         END
 
@@ -965,29 +1123,34 @@ Wait for AIM workload to reach state
 
         # Tolerate control-plane blips: while the aiwb-api pod restarts or rolls, Envoy
         # answers with a plain-text "upstream connect error ..." body that is not JSON, so
-        # parsing it would abort a run whose workload is progressing normally. Only gateway
-        # statuses are treated this way - a 500 means the API itself raised, which is a real
-        # failure and should surface now rather than after the full timeout. A backend that
-        # stays unreachable is caught by the consecutive cap, so a genuine outage still
-        # fails fast instead of masquerading as a slow deploy.
-        IF    ${response.status_code} in [502, 503, 504]
-            VAR    ${gateway_errors}=               ${gateway_errors + 1}
-            VAR    ${consecutive_gateway_errors}=   ${consecutive_gateway_errors + 1}
-            VAR    ${last_observation}=             HTTP ${response.status_code} from aiwb-api
-            IF    ${consecutive_gateway_errors} >= ${max_gateway_errors}
-                Fail    aiwb-api unreachable while waiting for AIM workload ${TEST_AIM_ID} to reach ${target_state} status: ${consecutive_gateway_errors} consecutive gateway errors (last: HTTP ${response.status_code})
+        # parsing it would abort a run whose workload is progressing normally. A 500 is the
+        # API itself raising, which one dropped Kubernetes API call inside aiwb-api also
+        # causes. Only an unbroken run of these errors ends the wait, so a backend that stays
+        # unreachable, or an API bug that repeats on every poll, still fails fast instead of
+        # masquerading as a slow deploy, while interleaved blips of either kind are ridden out.
+        IF    ${response.status_code} in [500, 502, 503, 504]
+            ${body}=    Evaluate    $response.text[:500]
+            IF    ${response.status_code} == 500
+                VAR    ${server_errors}=    ${server_errors + 1}
+            ELSE
+                VAR    ${gateway_errors}=    ${gateway_errors + 1}
             END
-            Log    Transient ${response.status_code} from aiwb-api while polling AIM status, retrying (${consecutive_gateway_errors}/${max_gateway_errors} consecutive, ${gateway_errors} total)    WARN
+            VAR    ${consecutive_transient_errors}=    ${consecutive_transient_errors + 1}
+            VAR    ${last_observation}=    HTTP ${response.status_code} from aiwb-api: ${body}
+            IF    ${consecutive_transient_errors} >= ${max_transient_errors}
+                Fail    ${AIWB_API_UNREACHABLE}: failed ${consecutive_transient_errors} polls in a row while waiting for AIM workload ${TEST_AIM_ID} to reach ${target_state} status (last: HTTP ${response.status_code}). Body: ${body}
+            END
+            Log    Transient HTTP ${response.status_code} from aiwb-api while polling AIM status, retrying (${consecutive_transient_errors}/${max_transient_errors} consecutive, ${gateway_errors} gateway and ${server_errors} HTTP 500 total). Body: ${body}    WARN
             CONTINUE
         END
 
-        # Any parseable response means the backend is back - only unbroken runs of gateway
-        # errors indicate an outage.
-        VAR    ${consecutive_gateway_errors}=   ${0}
+        # Any parseable response means the backend is back - only unbroken runs of errors
+        # indicate an outage.
+        VAR    ${consecutive_transient_errors}=    ${0}
 
-        # Every remaining error status - a 500 from the API itself above all - is a real
-        # failure. Report it with its status and body instead of falling through to a
-        # .json() that raises JSONDecodeError on a plain-text error page.
+        # Every remaining error status is a real failure. Report it with its status and body
+        # instead of falling through to a .json() that raises JSONDecodeError on a plain-text
+        # error page.
         IF    ${response.status_code} >= 400
             ${body}=    Evaluate    $response.text[:500]
             Fail    aiwb-api returned HTTP ${response.status_code} while waiting for AIM workload ${TEST_AIM_ID} to reach ${target_state} status. Body: ${body}
@@ -1001,7 +1164,7 @@ Wait for AIM workload to reach state
 
         # Check if workload reached target state
         IF    $status == $target_state
-            Report tolerated gateway errors    ${gateway_errors}
+            Report tolerated gateway errors    ${gateway_errors}    ${server_errors}
             RETURN
         END
 
@@ -1018,6 +1181,7 @@ Wait for AIM workload to reach state
             ${aim_name}=    Get From Dictionary    ${meta}    name
             ${aim_ns}=    Get From Dictionary    ${meta}    namespace
             AIM pods should not be in a terminal image or crash state    ${aim_name}    ${aim_ns}
+            AIM Model Download Should Not Be Stuck    ${aim_name}    ${aim_ns}
         END
     END
 
@@ -1025,9 +1189,9 @@ Report tolerated gateway errors
     [Documentation]    Surfaces swallowed gateway errors on an otherwise green wait, so a run
     ...    that rode out a flapping backend is distinguishable from a clean one without
     ...    digging through the log.
-    [Arguments]    ${gateway_errors}
-    IF    ${gateway_errors} > 0
-        Log    AIM status poll succeeded after tolerating ${gateway_errors} gateway error(s) from aiwb-api    WARN
+    [Arguments]    ${gateway_errors}    ${server_errors}=${0}
+    IF    ${gateway_errors} > 0 or ${server_errors} > 0
+        Log    AIM status poll succeeded after tolerating ${gateway_errors} gateway error(s) and ${server_errors} HTTP 500(s) from aiwb-api    WARN
     END
 
 AIM pods should not be in a terminal image or crash state
@@ -1046,13 +1210,26 @@ AIM pods should not be in a terminal image or crash state
     AIM Pods Should Not Be In A Terminal State    ${name}    ${namespace}
 
 Wait for AIM workload to be running
-    [Documentation]    Waits for the AIM workload to reach Running status (backward compatibility)
-    Wait for AIM workload to reach state            Running
+    [Documentation]    Waits for the AIM workload to reach Running status. Every caller goes through here, so
+    ...    the run-wide budget is applied once: after one wait has timed out, the cause is usually the
+    ...    cluster (no free GPU), and later waits get a short grace period instead of the full timeout.
+    ${budget}=    Running Wait Budget
+    TRY
+        Wait for AIM workload to reach state    Running    timeout=${budget}
+    EXCEPT    AS    ${message}
+        Record Running Wait Failure    ${message}
+        Fail    ${message}
+    END
 
 Deployed AIM reaches ${state} state
     [Documentation]    Waits for the deployed AIM workload to reach the specified state
     ...    Example: Deployed AIM reaches Running state
-    Wait for AIM workload to reach state            ${state}
+    ...    Running goes through the shared Running waiter so it honors the run-wide budget.
+    IF    $state == "Running"
+        Wait for AIM workload to be running
+    ELSE
+        Wait for AIM workload to reach state            ${state}
+    END
 
 AIM workload should be accessible externally
     [Documentation]    Verifies the AIM workload is running, has external_host, and the endpoint is accessible.
@@ -1260,20 +1437,15 @@ AIM list endpoint should include workload details
 
 AIM deployment should exist in kubernetes
     [Documentation]    Verifies AIM workload has deployment in Kubernetes
-    ...    AIM deployments are named {aim-name}-{template-hash}-predictor
     ${workload}=    Get AIM Service By ID    ${TEST_AIM_ID}    expected_status=200
     ${data}=    Set variable    ${workload.json()}
     ${metadata}=    Get from dictionary    ${data}    metadata
     ${name}=    Get from dictionary    ${metadata}    name
     ${namespace}=    Get from dictionary    ${metadata}    namespace
-
-    # AIM deployments include a template hash: {name}-{hash}-predictor
-    ${result}=    Run Process    kubectl    get    deployments
-    ...    -n    ${namespace}    --no-headers    -o    custom-columns\=NAME:.metadata.name
-    ${matching}=    Evaluate    [d for d in '''${result.stdout}'''.strip().split('\\n') if d.startswith('${name}-') and d.endswith('-predictor')]
+    @{matching}=    Get AIM predictor deployments    ${name}    ${namespace}
     ${count}=    Get Length    ${matching}
     Should Be True    ${count} > 0
-    ...    msg=No deployment matching ${name}-*-predictor found in namespace ${namespace}
+    ...    msg=No predictor deployment for AIM ${name} found in namespace ${namespace}
 
 AIM deployment should not exist in kubernetes
     [Documentation]    Verifies AIM deployment removed from Kubernetes
@@ -1406,30 +1578,66 @@ The project has GPU quota for that AIM
     ...    Requires: TEST_AIM_GPU_COUNT
     Set project quota for model GPU count    ${TEST_AIM_GPU_COUNT}
 
+The project has GPU quota for ${replicas} replicas of that AIM
+    [Documentation]    Sizes quota for the selected deployable AIM running the given number of
+    ...    replicas at once, so a scaling scenario asks for what its own model needs.
+    An AIM exists in system
+    ${total}=    Evaluate    int($TEST_AIM_GPU_COUNT) * int($replicas)
+    Set project quota for model GPU count    ${total}
+
 The project has runtime-override quota available
     [Documentation]    Reserves the two-GPU footprint requested by runtime profile override tests.
+    ...    Earlier scenarios leave their AIMs running in the shared project, and those keep their
+    ...    GPUs admitted by the project queue; the override deployment would sit gated for lack of
+    ...    quota. They are removed first so the two GPUs are free for this scenario alone.
+    AIM deployments created by this suite are removed
     An AIM exists in system
     Set project quota for model GPU count    ${2}
 
 The project has CPU-only quota available
     [Documentation]    Reserves a GPU-free footprint sized for a single CPU/EPYC-served AIM. Does not
     ...    select a model: the CPU serving footprint is fixed core/memory headroom, and model
-    ...    selection needs the HF token that a later Given step provides.
+    ...    selection needs the HF token that a later Given step provides. The CPU share is checked
+    ...    against the CPU the cluster can still admit (the figure the quota API validates against)
+    ...    and the step fails at once, naming the shortfall, when the cluster cannot hold it.
+    ${project}=    Get project    ${TEST_PROJECT_ID}    expected_status=200
+    ${cluster_response}=    Get cluster    ${project.json()['clusterId']}    expected_status=200
+    ${free_cpu}=    Free Cluster CPU Millicores
+    ...    ${cluster_response.json()}
+    ...    ${project.json()['quota']['cpuMilliCores']}
+    ${cpu_milli_cores}=    Size CPU Only Quota Millicores
+    ...    ${CPU_ONLY_FOOTPRINT_CPU_MILLICORES}
+    ...    ${free_cpu}
     project quota is set to
     ...    gpu_count=${CPU_ONLY_GPU_COUNT}
-    ...    cpu_milli_cores=${CPU_ONLY_QUOTA_CPU_MILLICORES}
+    ...    cpu_milli_cores=${cpu_milli_cores}
     ...    memory_bytes=${CPU_ONLY_QUOTA_MEMORY_BYTES}
     ...    ephemeral_storage_bytes=${CPU_ONLY_QUOTA_EPHEMERAL_BYTES}
 
 Set project quota for model GPU count
     [Documentation]    Sizes project GPU, CPU, and memory quota for one or more model workloads.
+    ...    Waits, within a budget shared by the whole run, while other projects hold the GPUs.
     [Arguments]    ${gpu_count}
+    The project's removed suite deployments stop keeping its GPUs
     ${gpu_count}    ${cpu_milli_cores}    ${memory_bytes}=    Get Model Resource Quota
     ...    ${gpu_count}
-    project quota is set to
-    ...    gpu_count=${gpu_count}
-    ...    cpu_milli_cores=${cpu_milli_cores}
-    ...    memory_bytes=${memory_bytes}
+    The project is given GPU quota once the cluster can grant it    ${gpu_count}    ${cpu_milli_cores}    ${memory_bytes}
+    The project's GPU quota is in force in its queue    ${gpu_count}
+
+The project's removed suite deployments stop keeping its GPUs
+    [Documentation]    A test can delete the suite's shared AIM, so the project's held GPUs no longer
+    ...    protect anything. Each deployment that is gone, or reported Deleted, ends its protection
+    ...    before the next claim, and a project with none left waits its turn like any other.
+    Lane GPU Removed Suite Deployments Stop Protecting    ${TEST_PROJECT_ID}
+
+The project's GPU quota is in force in its queue
+    [Documentation]    Waits until the project's ClusterQueue carries the GPU quota just set. AIRM
+    ...    answers the quota request before it reconciles the queue, so a deployment submitted in
+    ...    that window is judged against the previous quota and its predictor stays gated with
+    ...    'insufficient unused quota' until the scenario times out.
+    [Arguments]    ${gpu_count}
+    ${namespace}=    Get Project Namespace
+    Project GPU quota is in force    ${namespace}    ${gpu_count}
 
 AIM workload details should include profile information
     [Documentation]    Verifies that the AIM service's resolved profile exposes accessible profile
@@ -1499,17 +1707,29 @@ Get Resolved Profile Name
     RETURN    ${profile_name}
 
 Verify AIM deployment gone
-    [Documentation]    Helper to verify no deployment matching AIM name prefix exists
+    [Documentation]    Helper to verify the AIM's predictor deployment no longer exists
     [Arguments]    ${aim_name}    ${namespace}
-    ${result}=    Run process    kubectl    get    deployments
-    ...    -n    ${namespace}    --no-headers    -o    custom-columns\=NAME:.metadata.name
-    ...    stderr=PIPE
-    Should Be Equal As Integers    ${result.rc}    0
-    ...    msg=kubectl get deployments failed: ${result.stderr}
-    ${matching}=    Evaluate    [d for d in '''${result.stdout}'''.strip().split('\\n') if d.startswith('${aim_name}-') and d.endswith('-predictor')]
+    @{matching}=    Get AIM predictor deployments    ${aim_name}    ${namespace}
     ${count}=    Get Length    ${matching}
     Should Be True    ${count} == 0
-    ...    msg=Deployment matching ${aim_name}-*-predictor still exists in namespace ${namespace}
+    ...    msg=Predictor deployment for AIM ${aim_name} still exists in namespace ${namespace}
+
+Get AIM predictor deployments
+    [Documentation]    Returns the names of the predictor deployments serving the named AIMService.
+    ...    Selects by aim-engine's service label rather than a name prefix: aim-engine
+    ...    truncates the AIMService name when it names the InferenceService (to keep
+    ...    derived names within DNS limits), so the predictor's name does not reliably
+    ...    start with the AIMService name. A prefix match then finds nothing, which makes
+    ...    an existence check fail and an absence check pass without checking anything.
+    [Arguments]    ${aim_name}    ${namespace}
+    ${result}=    Run Process    kubectl    get    deployments
+    ...    -n    ${namespace}
+    ...    -l    aim.eai.amd.com/service.name\=${aim_name},component\=predictor
+    ...    --no-headers    -o    custom-columns\=NAME:.metadata.name
+    Should Be Equal As Integers    ${result.rc}    0
+    ...    msg=kubectl get deployments failed: ${result.stderr}
+    @{matching}=    Evaluate    $result.stdout.split()
+    RETURN    @{matching}
 
 Valid AIM scaling policy data is prepared
     [Documentation]    Prepares valid scaling policy configuration for testing.
@@ -1886,15 +2106,10 @@ Get AIM running pod count
     ${metadata}=    Get From Dictionary    ${json}    metadata
     ${name}=    Get From Dictionary    ${metadata}    name
     ${namespace}=    Get From Dictionary    ${metadata}    namespace
-    ${result}=    Run Process    kubectl    get    deployments
-    ...    -n    ${namespace}    --no-headers    -o    custom-columns\=NAME:.metadata.name
-    ...    stderr=PIPE
-    Should Be Equal As Integers    ${result.rc}    0
-    ...    msg=kubectl get deployments failed: ${result.stderr}
-    ${matching}=    Evaluate    [d for d in '''${result.stdout}'''.strip().split('\\n') if d.startswith('${name}-') and d.endswith('-predictor')]
+    @{matching}=    Get AIM predictor deployments    ${name}    ${namespace}
     ${deploy_count}=    Get Length    ${matching}
     Should Be True    ${deploy_count} > 0
-    ...    msg=No deployment matching ${name}-*-predictor found in namespace ${namespace}
+    ...    msg=No predictor deployment for AIM ${name} found in namespace ${namespace}
     ${deployment_name}=    Get From List    ${matching}    0
     ${pod_result}=    Run Process    kubectl    get    pods
     ...    -n    ${namespace}    --field-selector\=status.phase\=Running
@@ -1928,6 +2143,24 @@ Remove AIM deployment if present
     END
     ${namespace}=    Get Project Namespace
     Undeploy AIM    ${aim_id}    ${namespace}    expected_status=any
+
+Remove AIM deployment and project created by this test
+    [Documentation]    Teardown for a scenario that made its own project: undeploys the AIM, then
+    ...    deletes the project and waits for it to go, so its quota is free for the next scenario.
+    ...    Never fails the teardown, so the test's own failure is what gets reported.
+    Remove AIM deployment if present
+    Delete Project And Forget Its Deployments
+
+Remove AIM deployment created by this test
+    [Documentation]    Teardown: removes only a deployment this test deployed fresh (recorded by
+    ...    "AIM is deployed with autoscaling") and waits until it is gone, so the GPU is free for
+    ...    the next test. A reused service belongs to someone else and is never touched. Does
+    ...    nothing when the test failed before deploying.
+    ${owned_id}=    Get Variable Value    ${TEST_OWNED_AIM_ID}    ${None}
+    IF    $owned_id is None
+        RETURN
+    END
+    Recorded AIM deployment is removed    ${owned_id}    ${TEST_OWNED_AIM_NAMESPACE}
 
 The running inference pod should use image "${expected_image}"
     [Documentation]    Asserts the live inference container runs the expected image —
@@ -2230,3 +2463,266 @@ Stop inference load
         ${result}=    Stop Load    ${load_id}
         Log    Load results: sent=${result}[total_sent], completed=${result}[total_completed], failed=${result}[total_failed]    INFO
     END
+
+A downloaded profile of a catalog AIM
+    [Documentation]    A catalog AIM runs in the project and the profile of that deployment has been
+    ...    downloaded, for scenarios that deploy the edited file and need a running deployment to
+    ...    compare against. Scenarios that only need the file use `The profile of a catalog AIM is
+    ...    downloaded without deploying it`. Each scenario deploys its own, after clearing the
+    ...    deployments this suite left behind so the one GPU the scenario needs is free.
+    ...    Requires: a ready project with GPU quota for the selected AIM.
+    ...    Sets: TEST_AIM_ID, TEST_PROFILE_YAML
+    AIM deployments created by this suite are removed
+    An AIM exists in system
+    ${deploy_data}=    Valid AIM deploy data is prepared
+    Deploy AIM request is sent and tracked    ${deploy_data}
+    response status should be 202
+    Deployed AIM reaches Running state
+    The profile of the deployed AIM is downloaded
+
+The profile of a catalog AIM is downloaded without deploying it
+    [Documentation]    Downloads the selected catalog profile through the catalog export, so the
+    ...    scenario needs no running deployment. Requires: TEST_AIM_PROFILE_NAME (set by
+    ...    `An AIM exists in system`). Sets: TEST_PROFILE_YAML
+    An AIM exists in system
+    The catalog profile of the selected AIM is downloaded
+
+The catalog profile of the selected AIM is downloaded
+    [Documentation]    Requires: TEST_AIM_PROFILE_NAME. Sets: TEST_PROFILE_YAML
+    ${profile_name}=    Get Variable Value    ${TEST_AIM_PROFILE_NAME}    ${None}
+    Should Not Be Equal    ${profile_name}    ${None}
+    ...    msg=No catalog profile was selected for the AIM, so there is nothing to download
+    ${response}=    Get AIM Catalog Profile Export    ${profile_name}    expected_status=200
+    ${content}=    Profile Content Of Export Response    ${response}
+    VAR    ${TEST_PROFILE_YAML}    ${content}    scope=TEST
+
+The user downloads the profile of the catalog AIM without deploying it
+    The catalog profile of the selected AIM is downloaded
+
+The downloaded profile names the catalog AIM and its serving settings
+    [Documentation]    Requires: TEST_PROFILE_YAML, TEST_AIM_PROFILE_NAME.
+    Profile Yaml Should Be Based On Profile    ${TEST_PROFILE_YAML}    ${TEST_AIM_PROFILE_NAME}
+
+A running catalog AIM whose profile has been downloaded
+    A downloaded profile of a catalog AIM
+
+Deploy AIM request is sent and tracked
+    [Documentation]    Deploys the selected AIM and records the deployment for cleanup whenever the
+    ...    request is accepted, so a scenario that fails later cannot leave it behind.
+    ...    Sets: TEST_RESPONSE, and TEST_AIM_ID when the request is accepted
+    [Arguments]    ${deploy_data}
+    ${namespace}=    Get Project Namespace
+    ${response}=    Deploy AIM    ${TEST_AIM_NAME}    ${deploy_data}    ${namespace}    expected_status=any
+    VAR    ${TEST_RESPONSE}    ${response}    scope=TEST
+    ${service_id}=    Accepted Deployment Id    ${response}
+    IF    $service_id
+        VAR    ${TEST_AIM_ID}    ${service_id}    scope=TEST
+        AIM deployment is recorded as created by this suite    ${service_id}    ${namespace}
+    END
+
+Profile content of AIM deployment
+    [Documentation]    Returns the YAML of the profile the deployment resolved. Fails until the engine
+    ...    has resolved one, so callers poll it.
+    [Arguments]    ${service_id}    ${namespace}
+    ${response}=    Get AIM Profile    ${service_id}    ${namespace}    expected_status=200
+    ${content}=    Profile Content Of Export Response    ${response}
+    RETURN    ${content}
+
+The profile of the deployed AIM is downloaded
+    [Documentation]    Downloads the profile of the current deployment, polling because the profile is
+    ...    only available once the engine has resolved it.
+    ...    Requires: TEST_AIM_ID. Sets: TEST_PROFILE_YAML
+    Variable Should Exist    ${TEST_AIM_ID}    msg=TEST_AIM_ID is not set
+    ${namespace}=    Get Project Namespace
+    ${content}=    Wait Until Keyword Succeeds    5 min    10 sec
+    ...    Profile content of AIM deployment    ${TEST_AIM_ID}    ${namespace}
+    VAR    ${TEST_PROFILE_YAML}    ${content}    scope=TEST
+
+Deploy AIM request is sent with the edited profile
+    [Documentation]    Deploys the selected AIM with the given profile YAML as the whole profile.
+    ...    ``release_source`` first removes every deployment the suite made, for scenarios that need
+    ...    the new deployment to reach Running on the single GPU the source deployment holds; the
+    ...    downloaded profile text is already in hand, so the source is no longer needed.
+    ...    Sets: TEST_RESPONSE, TEST_AIM_ID
+    [Arguments]    ${profile_yaml}    ${release_source}=${False}
+    IF    ${release_source}
+        AIM deployments created by this suite are removed
+    END
+    ${deploy_data}=    Valid AIM deploy data is prepared
+    Set To Dictionary    ${deploy_data}    profileYaml=${profile_yaml}
+    Deploy AIM request is sent and tracked    ${deploy_data}
+
+Deploy AIM request is sent with the edited profile and the deployments counted
+    [Documentation]    For refusals: remembers how many deployments the project has, then sends the
+    ...    request, so the scenario can show the refusal created nothing.
+    ...    Sets: TEST_DEPLOYMENT_COUNT_BEFORE, TEST_RESPONSE
+    [Arguments]    ${profile_yaml}
+    ${count}=    Number of deployments in the project
+    VAR    ${TEST_DEPLOYMENT_COUNT_BEFORE}    ${count}    scope=TEST
+    Deploy AIM request is sent with the edited profile    ${profile_yaml}
+
+Number of deployments in the project
+    ${namespace}=    Get Project Namespace
+    ${response}=    List AIM Services    ${namespace}    expected_status=200    page_size=100
+    ${count}=    Deployment Count Of List Response    ${response}
+    RETURN    ${count}
+
+The user changes the accelerator settings in the profile and deploys the model with it
+    ${edited}=    Profile Yaml With Accelerator Model
+    ...    ${TEST_PROFILE_YAML}    ${PROFILE_UNAVAILABLE_ACCELERATOR_MODEL}
+    Deploy AIM request is sent with the edited profile    ${edited}
+    response status should be 202
+
+The new deployment targets the accelerator described in the profile
+    [Documentation]    The profile the engine derives for the deployment asks for the edited
+    ...    accelerator. No node has it, so the deployment never resolves that profile or reaches
+    ...    Running; the derived profile is read directly instead. Requires: TEST_AIM_ID.
+    ${cr}=    The deployed AIMService CR
+    ${model}=    Wait Until Keyword Succeeds    3 min    10 sec
+    ...    Accelerator model the engine derived for    ${cr}[metadata][name]    ${cr}[metadata][namespace]
+    Should Be Equal    ${model}    ${PROFILE_UNAVAILABLE_ACCELERATOR_MODEL}
+    ...    msg=The deployment should target the accelerator named in the profile
+
+Accelerator model the engine derived for
+    [Arguments]    ${service_name}    ${namespace}
+    ${result}=    Run Process    kubectl    get    aimprofiles    -n    ${namespace}    -o    json    stderr=PIPE
+    Should Be Equal As Integers    ${result.rc}    0
+    ...    msg=kubectl get aimprofiles failed: ${result.stderr}
+    ${model}=    Derived Profile Accelerator Model    ${result.stdout}    ${service_name}
+    RETURN    ${model}
+
+The user adds a container environment variable to the profile and deploys with it
+    ${edited}=    Profile Yaml With Container Env
+    ...    ${TEST_PROFILE_YAML}    ${PROFILE_CONTAINER_ENV_NAME}    ${PROFILE_CONTAINER_ENV_VALUE}
+    Deploy AIM request is sent with the edited profile    ${edited}    release_source=${True}
+    response status should be 202
+
+The running deployment has that environment variable
+    Deployed AIM reaches Running state
+    The running inference pod should use engine env "${PROFILE_CONTAINER_ENV_NAME}" set to "${PROFILE_CONTAINER_ENV_VALUE}"
+
+The user sets resource requests in the profile and deploys with it
+    ${edited}=    Profile Yaml With Resource Requests
+    ...    ${TEST_PROFILE_YAML}    ${PROFILE_REQUEST_CPU}    ${PROFILE_REQUEST_MEMORY}
+    Deploy AIM request is sent with the edited profile    ${edited}    release_source=${True}
+    response status should be 202
+
+The deployment requests those resources
+    Deployed AIM reaches Running state
+    ${name}    ${namespace}=    Resolve deployed inference service
+    Wait Until Keyword Succeeds    2 min    10 sec
+    ...    Inference Pod Should Request Resources    ${name}    ${namespace}    ${PROFILE_REQUEST_CPU}    ${PROFILE_REQUEST_MEMORY}
+
+A deployment created from an edited profile
+    [Documentation]    Sets: TEST_AIM_ID of a deployment made from a profile edited by the user.
+    A downloaded profile of a catalog AIM
+    ${edited}=    Profile Yaml With Container Env
+    ...    ${TEST_PROFILE_YAML}    ${PROFILE_CONTAINER_ENV_NAME}    ${PROFILE_CONTAINER_ENV_VALUE}
+    Deploy AIM request is sent with the edited profile    ${edited}    release_source=${True}
+    response status should be 202
+
+The user downloads its profile and deploys the model with it unchanged
+    [Documentation]    Keeps the first deployment's downloaded profile for comparison, then deploys
+    ...    that text as it came. Sets: TEST_FIRST_PROFILE_YAML, TEST_AIM_ID
+    The profile of the deployed AIM is downloaded
+    VAR    ${TEST_FIRST_PROFILE_YAML}    ${TEST_PROFILE_YAML}    scope=TEST
+    Deploy AIM request is sent with the edited profile    ${TEST_PROFILE_YAML}    release_source=${True}
+    response status should be 202
+
+The downloaded profile carries the edit
+    [Documentation]    Without this a deployment that ignored the uploaded file would also download
+    ...    the same profile as the first. Requires: TEST_FIRST_PROFILE_YAML.
+    Profile Yaml Should Set Container Env
+    ...    ${TEST_FIRST_PROFILE_YAML}    ${PROFILE_CONTAINER_ENV_NAME}    ${PROFILE_CONTAINER_ENV_VALUE}
+
+The new deployment has the same settings as the first
+    ${namespace}=    Get Project Namespace
+    ${content}=    Wait Until Keyword Succeeds    5 min    10 sec
+    ...    Profile content of AIM deployment    ${TEST_AIM_ID}    ${namespace}
+    Profile Yaml Settings Should Match    ${TEST_FIRST_PROFILE_YAML}    ${content}
+
+The deployment is marked as running a custom profile
+    [Documentation]    Checks the custom-profile annotation in the deployment response, which is what
+    ...    a client reads to tell that the deployment runs an edited profile; it does not render a
+    ...    page. Requires: TEST_AIM_ID.
+    ${response}=    Get AIM Service By ID    ${TEST_AIM_ID}    expected_status=200
+    ${annotations}=    Evaluate    $response.json()['metadata'].get('annotations') or {}
+    Dictionary Should Contain Item    ${annotations}    ${CUSTOM_PROFILE_ANNOTATION}    true
+    ...    msg=The deployment should be marked as running a custom profile
+
+The user changes the precision in the profile and tries to deploy with it
+    ${edited}=    Profile Yaml With Different Precision    ${TEST_PROFILE_YAML}
+    Deploy AIM request is sent with the edited profile and the deployments counted    ${edited}
+
+The user adds a container environment variable that reads a secret and tries to deploy
+    ${edited}=    Profile Yaml With Secret Container Env
+    ...    ${TEST_PROFILE_YAML}    ${PROFILE_SECRET_ENV_NAME}    example-secret    example-key
+    Deploy AIM request is sent with the edited profile and the deployments counted    ${edited}
+
+The deployment is refused with an explanation of what cannot change
+    The profile deployment should have been refused
+    Should Contain    ${TEST_RESPONSE.text}    precision    ignore_case=True
+    ...    msg=Refusal should name the setting at fault, got: ${TEST_RESPONSE.text}
+    Should Contain    ${TEST_RESPONSE.text}    cannot be changed    ignore_case=True
+    ...    msg=Refusal should say the setting cannot change per deployment, got: ${TEST_RESPONSE.text}
+
+The deployment is refused because secret references are not supported
+    [Documentation]    The text asserted is what only the secret-reference refusal says; the variable
+    ...    named in the file would appear in any refusal. Requires: TEST_RESPONSE,
+    ...    TEST_DEPLOYMENT_COUNT_BEFORE.
+    The profile deployment should have been refused
+    Should Contain    ${TEST_RESPONSE.text}    secret references are not supported    ignore_case=True
+    ...    msg=Refusal should say secret references are not supported, got: ${TEST_RESPONSE.text}
+    ${count}=    Number of deployments in the project
+    Should Be Equal As Integers    ${count}    ${TEST_DEPLOYMENT_COUNT_BEFORE}
+    ...    msg=A refused profile should not create a deployment
+
+The user changes the model in the profile and tries to deploy with it
+    ${edited}=    Profile Yaml With Other Aim Id    ${TEST_PROFILE_YAML}
+    Deploy AIM request is sent with the edited profile and the deployments counted    ${edited}
+
+The user asks for more GPUs through tensor parallelism than the profile requests and tries to deploy
+    [Documentation]    The size is quoted, as a hand edit could leave it, so the check cannot rely on
+    ...    the file writing a bare number.
+    ${edited}=    Profile Yaml With Engine Arg    ${TEST_PROFILE_YAML}    tensor-parallel-size    64
+    Deploy AIM request is sent with the edited profile and the deployments counted    ${edited}
+
+The user sets the LoRA rank ceiling in the profile and tries to deploy
+    ${edited}=    Profile Yaml With Engine Arg    ${TEST_PROFILE_YAML}    max_lora_rank    16
+    Deploy AIM request is sent with the edited profile and the deployments counted    ${edited}
+
+The user sets the accelerator count in the profile to ${count} and tries to deploy
+    ${edited}=    Profile Yaml With Accelerator Count    ${TEST_PROFILE_YAML}    ${count}
+    Deploy AIM request is sent with the edited profile and the deployments counted    ${edited}
+
+A running deployment with a LoRA rank ceiling
+    [Documentation]    A deployment serving adapters dynamically, whose rank ceiling the platform
+    ...    manages. Clears the deployments the suite left behind first, so the one GPU it needs is
+    ...    free. Sets: TEST_AIM_ID
+    AIM deployments created by this suite are removed
+    Deploy AIM request is sent with maximum LoRA adapter rank    ${16}
+    response status should be 202
+    Deployed AIM reaches Running state
+    The deployment should honor the maximum LoRA adapter rank    ${16}
+
+The user downloads the profile of the deployment
+    The profile of the deployed AIM is downloaded
+
+The downloaded profile does not set the LoRA rank ceiling
+    Profile Yaml Should Not Set Engine Arg    ${TEST_PROFILE_YAML}    max-lora-rank
+
+The deployment is refused and the message mentions "${text}"
+    [Documentation]    Refused on the request itself, so nothing is created. Requires: TEST_RESPONSE,
+    ...    TEST_DEPLOYMENT_COUNT_BEFORE.
+    The profile deployment should have been refused
+    Should Contain    ${TEST_RESPONSE.text}    ${text}    ignore_case=True
+    ...    msg=Refusal should mention "${text}", got: ${TEST_RESPONSE.text}
+    ${count}=    Number of deployments in the project
+    Should Be Equal As Integers    ${count}    ${TEST_DEPLOYMENT_COUNT_BEFORE}
+    ...    msg=A refused profile should not create a deployment
+
+The profile deployment should have been refused
+    [Documentation]    Refusals of the profile text are client errors decided on the request itself.
+    ...    Requires: TEST_RESPONSE.
+    Should Be True    400 <= ${TEST_RESPONSE.status_code} < 500
+    ...    msg=Expected the deploy to be refused with a client error, got ${TEST_RESPONSE.status_code}: ${TEST_RESPONSE.text}

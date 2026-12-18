@@ -14,13 +14,13 @@ Library             Collections
 Wait for sidebar to load
     [Documentation]    Waits for at least one sidebar navigation link to be visible.
 
-    Wait For Elements State    css=li a[role="link"]    visible    timeout=10s
+    Wait For Elements State    css=nav[aria-label="Navigation"] li a >> nth=0    visible    timeout=10s
 
 Get visible sidebar items
     [Documentation]    Returns the text content of all visible sidebar navigation links.
     ...                The sidebar renders items as links inside list items (li > a).
 
-    VAR    ${sidebar_links}    css=li a[role="link"]
+    VAR    ${sidebar_links}    css=nav[aria-label="Navigation"] li a
     ${elements}=    Get Elements    ${sidebar_links}
     VAR    @{items}
     FOR    ${element}    IN    @{elements}

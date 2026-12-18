@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: MIT
 
 import asyncio
+import json
 import os
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
@@ -45,6 +46,8 @@ from ..workloads.constants import (
     MODEL_ID_LABEL,
     MODEL_NAME_LABEL,
     MODEL_SOURCE_TYPE_LABEL,
+    TRAINING_DATASETS_ANNOTATION,
+    TRAINING_HYPERPARAMETERS_ANNOTATION,
     TRAINING_OUTPUT_ANNOTATION,
     WORKLOAD_ID_LABEL,
     WORKLOAD_TYPE_LABEL,
@@ -61,6 +64,7 @@ from .hyperparameters import (
     PEFT_KWARGS_PATH,
     TRAINING_ARGS_SECTION,
     merge_helm_values,
+    resolve_effective_hyperparameters,
     resolve_hyperparameters,
 )
 from .schemas import (
@@ -77,6 +81,17 @@ from .utils import delete_from_s3, delete_object_from_s3, get_finetuned_model_we
 # is therefore the only safe choice — deriving it from a project or tenant would strand
 # every existing adapter the first time one is renamed.
 ADAPTER_ORGANISATION = "finetuned"
+MAX_KUBERNETES_ANNOTATION_BYTES = 256 * 1024
+
+
+def _validate_annotation_size(annotations: dict[str, str]) -> None:
+    """Reject annotations Kubernetes cannot persist."""
+    size = sum(len(key.encode()) + len(value.encode()) for key, value in annotations.items())
+    if size > MAX_KUBERNETES_ANNOTATION_BYTES:
+        raise ValidationException(
+            "Fine-tuning provenance exceeds Kubernetes' annotation size limit",
+            detail=f"{size} bytes exceeds the {MAX_KUBERNETES_ANNOTATION_BYTES}-byte limit",
+        )
 
 
 def _get_training_output(
@@ -1024,6 +1039,28 @@ async def run_finetune_model_workload(
     if hf_token_secret_name:
         helm_overrides["hfTokenSecret"] = {"name": hf_token_secret_name, "key": "token"}
 
+    dataset_refs = [{"id": str(dataset.id), "name": dataset.name} for dataset in datasets]
+    manifest_annotations = {
+        DISPLAY_NAME_ANNOTATION: finetuning_data.display_name,
+        SUBMITTER_ANNOTATION: submitter,
+        # This JSON survives the code that writes it, so its camelCase aliases are a stored
+        # contract. Renaming one would hide provenance on existing artifacts.
+        TRAINING_HYPERPARAMETERS_ANNOTATION: resolve_effective_hyperparameters(
+            merge_helm_values([*overlay_values, helm_overrides])
+        ).model_dump_json(by_alias=True),
+        TRAINING_DATASETS_ANNOTATION: json.dumps(dataset_refs),
+    }
+    if training_output is not None:
+        manifest_annotations[TRAINING_OUTPUT_ANNOTATION] = training_output.value
+    model_annotations = dict(manifest_annotations)
+    adapter_annotations = dict(manifest_annotations)
+    if finetuning_data.description is not None:
+        if wants_adapter:
+            adapter_annotations[DESCRIPTION_ANNOTATION] = finetuning_data.description
+        else:
+            model_annotations[SOURCE_DESCRIPTION_ANNOTATION] = finetuning_data.description
+    _validate_annotation_size(adapter_annotations if wants_adapter else model_annotations)
+
     workload = await create_workload(
         session=session,
         display_name=finetuning_data.display_name,
@@ -1033,7 +1070,7 @@ async def run_finetune_model_workload(
         submitter=submitter,
         status=WorkloadStatus.PENDING,
         dataset_id=dataset_ids[0],
-        dataset_refs=[{"id": str(dataset.id), "name": dataset.name} for dataset in datasets],
+        dataset_refs=dataset_refs,
     )
 
     # WORKLOAD_TYPE_LABEL is the contract with fine_tuning.service._is_fine_tuning_model, which
@@ -1064,16 +1101,6 @@ async def run_finetune_model_workload(
     # The submitter annotation has no such asymmetry: the engine's own manifest never carries
     # it, so both arms need it stamped here — the same way onboarding already stamps it for
     # artifacts it creates directly (artifacts/service.py).
-    manifest_annotations = {
-        DISPLAY_NAME_ANNOTATION: finetuning_data.display_name,
-        SUBMITTER_ANNOTATION: submitter,
-    }
-    if training_output is not None:
-        manifest_annotations[TRAINING_OUTPUT_ANNOTATION] = training_output.value
-    model_annotations = dict(manifest_annotations)
-    if not wants_adapter and finetuning_data.description is not None:
-        model_annotations[SOURCE_DESCRIPTION_ANNOTATION] = finetuning_data.description
-
     model_manifest: dict[str, Any] = {
         "enabled": not wants_adapter,
         "modelName": workload.name,
@@ -1120,9 +1147,6 @@ async def run_finetune_model_workload(
 
     adapter_manifest: dict[str, Any] = {"enabled": wants_adapter}
     if wants_adapter:
-        adapter_annotations = dict(manifest_annotations)
-        if finetuning_data.description is not None:
-            adapter_annotations[DESCRIPTION_ANNOTATION] = finetuning_data.description
         adapter_manifest |= {
             "adapterName": workload.name,
             "organisation": ADAPTER_ORGANISATION,

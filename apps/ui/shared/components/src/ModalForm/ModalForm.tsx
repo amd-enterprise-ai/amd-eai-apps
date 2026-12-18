@@ -20,7 +20,7 @@ import {
 import { ActionButton } from '../Buttons';
 import ManagedForm from '../ManagedForm/ManagedForm';
 
-import { type ZodType, type ZodTypeDef } from 'zod';
+import { type ZodType } from 'zod';
 
 interface Props<T extends FieldValues> {
   isOpen?: boolean;
@@ -37,8 +37,8 @@ interface Props<T extends FieldValues> {
   onFormFailure?: (errors: FieldErrors<T>, data: T) => void;
   renderFields: (form: UseFormReturn<T>) => React.ReactNode;
   defaultValues?: DefaultValues<T>;
-  validationSchema: ZodType<T, ZodTypeDef, unknown>;
-  resolver?: (schema: ZodType<T, ZodTypeDef, unknown>) => Resolver<T>;
+  validationSchema: ZodType<T, unknown>;
+  resolver?: (schema: ZodType<T, unknown>) => Resolver<T>;
 }
 
 export const ModalForm = <T extends FieldValues>({

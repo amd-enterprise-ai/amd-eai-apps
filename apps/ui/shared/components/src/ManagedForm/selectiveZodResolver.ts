@@ -10,7 +10,7 @@ import {
 } from 'react-hook-form';
 
 import { toNestErrors } from '@hookform/resolvers';
-import { ZodEffects, ZodError, ZodObject, ZodRawShape, z } from 'zod';
+import { ZodError, ZodObject, ZodType, z } from 'zod';
 
 /** Optional map of extra fields that must be re‑checked when a key changes. */
 export type DependencyMap = Record<string, string[]>;
@@ -23,50 +23,37 @@ interface ValidationResult<TData = any> {
 }
 
 /**
- * Type guard to check if a schema is a ZodEffects
- * @param schema The schema to check
- * @returns True if the schema is a ZodEffects instance
+ * Whether fields can be picked out of the schema. Zod refuses to pick from an
+ * object with object-level refinements, and pipes (transform/preprocess) have
+ * no shape, so those are validated whole and their issues filtered instead.
  */
-const isZodEffects = (
-  schema: ZodObject<ZodRawShape> | ZodEffects<ZodObject<ZodRawShape>>,
-): schema is ZodEffects<ZodObject<ZodRawShape>> => {
-  return schema instanceof ZodEffects;
-};
+const isPickable = (schema: ZodType): schema is ZodObject =>
+  schema instanceof ZodObject && !schema._zod.def.checks?.length;
 
 /**
- * Creates a partial schema containing only the specified fields
- * @param schema The full Zod schema
- * @param fieldNames Array of field names to include
- * @returns Partial schema with only the specified fields
+ * Creates a partial schema containing only the specified fields. Names that are
+ * not top-level keys (nested paths, unknown fields) are dropped because Zod
+ * rejects unrecognized pick keys.
  */
 const createPartialSchema = (
-  schema: ZodObject<ZodRawShape> | ZodEffects<ZodObject<ZodRawShape>>,
+  schema: ZodObject,
   fieldNames: string[],
-): ZodObject<ZodRawShape> => {
-  const pickObject = createPickObject(fieldNames);
-
-  return isZodEffects(schema)
-    ? (() => {
-        const underlying = schema._def.schema;
-        if (!(underlying instanceof ZodObject)) {
-          throw new Error(
-            `Expected underlying schema to be a ZodObject, got ${typeof underlying}. ZodEffects must wrap a ZodObject schema.`,
-          );
-        }
-        return underlying.pick(pickObject);
-      })()
-    : schema.pick(pickObject);
-};
+): ZodObject =>
+  schema.pick(
+    createPickObject(
+      fieldNames.filter((fieldName) => Object.hasOwn(schema.shape, fieldName)),
+    ),
+  );
 
 /**
  * Validates values against a partial schema
  * @param schema The schema to validate against
  * @param values The values to validate
- * @param fieldNames The field names to filter errors for (only used for ZodEffects)
+ * @param fieldNames The field names to filter errors for (only used for schemas that cannot be picked)
  * @returns Promise resolving to validation result
  */
 const validatePartialSchema = async <TValues extends FieldValues>(
-  schema: ZodObject<ZodRawShape> | ZodEffects<ZodObject<ZodRawShape>>,
+  schema: ZodType,
   values: TValues,
   fieldNames: string[],
 ): Promise<ValidationResult<TValues>> => {
@@ -77,8 +64,8 @@ const validatePartialSchema = async <TValues extends FieldValues>(
   if (result.success)
     return { success: true, data: (result.data ?? values) as TValues };
 
-  // For ZodEffects, filter errors to relevant fields only
-  if (isZodEffects(schema)) {
+  // The whole schema ran, so keep only the issues for the requested fields
+  if (!isPickable(schema)) {
     const filteredIssues = result.error.issues.filter((issue) => {
       const fieldPath = issue.path.join('.');
       return (
@@ -92,7 +79,6 @@ const validatePartialSchema = async <TValues extends FieldValues>(
       : { success: true, data: values };
   }
 
-  // For ZodObject, return all errors
   return { success: false, error: result.error };
 };
 
@@ -198,9 +184,7 @@ const transformZodErrors = <TValues extends FieldValues>(
  * const { register, handleSubmit } = useForm({ resolver });
  * ```
  */
-export function selectiveZodResolver<
-  TSchema extends ZodObject<ZodRawShape> | ZodEffects<ZodObject<ZodRawShape>>,
->(
+export function selectiveZodResolver<TSchema extends ZodType<FieldValues>>(
   schema: TSchema,
   dependencyMap: DependencyMap = {},
 ): Resolver<z.infer<TSchema>> {
@@ -213,9 +197,9 @@ export function selectiveZodResolver<
     );
 
     const validationResult = await validatePartialSchema(
-      isZodEffects(schema)
-        ? schema
-        : createPartialSchema(schema, expandedFieldNames),
+      isPickable(schema)
+        ? createPartialSchema(schema, expandedFieldNames)
+        : schema,
       values,
       expandedFieldNames,
     );

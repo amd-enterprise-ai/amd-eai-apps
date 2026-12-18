@@ -16,7 +16,10 @@ vi.mock('next-i18next', () => ({
       values?: { selected?: number; count?: number },
     ): string => {
       if (key === 'selection.count') {
-        return `${values?.selected} of ${values?.count} LoRAs selected`;
+        return `${values?.selected} selected`;
+      }
+      if (key === 'selection.nearLimit') {
+        return `${values?.selected} selected (up to ${values?.count} per deployment)`;
       }
       if (key === 'selection.limitReached') {
         return `You can select up to ${values?.count} LoRAs.`;
@@ -286,7 +289,22 @@ it('signals the limit for a selection that already sits at it', () => {
   expect(screen.getByText('You can select up to 2 LoRAs.')).toBeInTheDocument();
 });
 
-it('reports the count while the selection is below the limit', () => {
+it('reports only the selection while the limit is far away', () => {
+  render(
+    <LoraAdapterSelectionTable
+      adapters={adapters}
+      isLoading={false}
+      selectedNames={['one']}
+      onSelectionChange={vi.fn()}
+    />,
+  );
+
+  expect(screen.getByTestId('lora-selection-limit')).toHaveTextContent(
+    /^1 selected$/,
+  );
+});
+
+it('shows the per-deployment limit once the selection nears it', () => {
   render(
     <LoraAdapterSelectionTable
       adapters={adapters}
@@ -297,8 +315,33 @@ it('reports the count while the selection is below the limit', () => {
     />,
   );
 
-  expect(screen.getByText('1 of 2 LoRAs selected')).toBeInTheDocument();
+  expect(
+    screen.getByText('1 selected (up to 2 per deployment)'),
+  ).toBeInTheDocument();
 });
+
+it.each([
+  { selected: 4, expected: /^4 selected$/ },
+  { selected: 5, expected: /^5 selected \(up to 10 per deployment\)$/ },
+  { selected: 10, expected: /^You can select up to 10 LoRAs\.$/ },
+])(
+  'switches the summary at the boundary with $selected of 10 selected',
+  ({ selected, expected }) => {
+    render(
+      <LoraAdapterSelectionTable
+        adapters={adapters}
+        isLoading={false}
+        selectedNames={Array.from({ length: selected }, (_, i) => `a${i}`)}
+        onSelectionChange={vi.fn()}
+        maxSelectionCount={10}
+      />,
+    );
+
+    expect(screen.getByTestId('lora-selection-limit')).toHaveTextContent(
+      expected,
+    );
+  },
+);
 
 it('caps individual row selections at the API limit', () => {
   const onSelectionChange = vi.fn();

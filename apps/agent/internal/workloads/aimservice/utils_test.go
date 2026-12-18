@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	aimv1alpha1 "github.com/amd-enterprise-ai/aim-engine/api/v1alpha1"
+	aimv1alpha2 "github.com/amd-enterprise-ai/aim-engine/api/v1alpha2"
 	"github.com/stretchr/testify/assert"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -15,14 +16,14 @@ import (
 func TestGetStatus(t *testing.T) {
 	tests := []struct {
 		name                string
-		aimService          *aimv1alpha1.AIMService
+		aimService          *aimv1alpha2.AIMService
 		expectedStatus      string
 		expectedReason      string
 		statusShouldBeEmpty bool
 	}{
 		{
 			name: "Running status",
-			aimService: &aimv1alpha1.AIMService{
+			aimService: &aimv1alpha2.AIMService{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-aimservice",
 					Namespace: "test-ns",
@@ -36,7 +37,7 @@ func TestGetStatus(t *testing.T) {
 		},
 		{
 			name: "Pending status",
-			aimService: &aimv1alpha1.AIMService{
+			aimService: &aimv1alpha2.AIMService{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-aimservice",
 					Namespace: "test-ns",
@@ -50,7 +51,7 @@ func TestGetStatus(t *testing.T) {
 		},
 		{
 			name: "Empty status",
-			aimService: &aimv1alpha1.AIMService{
+			aimService: &aimv1alpha2.AIMService{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-aimservice",
 					Namespace: "test-ns",

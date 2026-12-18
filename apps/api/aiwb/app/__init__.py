@@ -22,7 +22,6 @@ except ImportError:
     pass
 
 from fastapi import APIRouter, Depends, FastAPI
-from fastapi_mcp import FastApiMCP
 from kubernetes.client.exceptions import ApiException
 from loguru import logger
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -64,19 +63,23 @@ from api_common.middleware import CamelCaseMiddleware
 from .aims.syncer import sync_aim_services
 from .apikeys.router import router as apikeys_router
 from .apikeys.service import ensure_store_matches_existing_keys
+from .artifacts.router import EXPORT_OPERATION_ID
 from .artifacts.router import router as artifacts_router
+from .artifacts.service import ExportBusyException
+from .blueprints.router import router as blueprints_router
 from .charts.router import router as charts_router
 from .cluster.router import router as cluster_router
 from .common_responses import AUTH_RESPONSES
-from .config import LOG_LEVEL
+from .config import API_KEYS_MANAGEMENT_ENABLED, BLUEPRINTS_EXPERIMENTAL_ENABLED, LOG_LEVEL
 from .datasets.router import router as datasets_router
 from .dispatch import poller
 from .dispatch.config import load_k8s_config
 from .dispatch.kube_client import close_dynamic_client, init_kube_client
-from .exceptions import api_exception_handler
+from .exceptions import api_exception_handler, export_busy_exception_handler
 from .fine_tuning.router import router as fine_tuning_router
 from .inference.router import router as inference_router
 from .logs.client import close_loki_client, init_loki_client
+from .mcp import LazyFastApiMCP
 from .metrics.client import init_prometheus_client
 from .minio import init_minio_client
 from .minio.config import MINIO_EXTERNAL_URL
@@ -127,14 +130,16 @@ async def init_services(app_state: FastAPI) -> None:
     except Exception as e:
         logger.exception("Failed to initialize Loki client", e)
 
-    # OpenBao/ESO is the sole API-key store. A chart with openBao.enabled=false renders no
-    # address or token, so the client stays None and API-key mutations answer with an error.
-    # startup_event then refuses to run if keys already exist without the store.
-    try:
-        app_state.openbao_client = init_openbao_client()
-    except Exception as e:
-        logger.warning(f"Failed to initialize OpenBao client - API-key operations will fail: {e}")
-        app_state.openbao_client = None
+    # OpenBao/ESO is the sole API-key store. With API-key management off (apiKeysManagement.enabled
+    # or openBao.enabled false) the store is never contacted and no API-key endpoint is served. With
+    # it on but initialization failing, the client stays None and API-key mutations answer with an
+    # error. startup_event then refuses to run if keys already exist without the store.
+    app_state.openbao_client = None
+    if API_KEYS_MANAGEMENT_ENABLED:
+        try:
+            app_state.openbao_client = init_openbao_client()
+        except Exception as e:
+            logger.warning(f"Failed to initialize OpenBao client - API-key operations will fail: {e}")
 
     bind_orphan_clients(app_state)
 
@@ -238,18 +243,20 @@ api_secured_router.include_router(workloads_router, prefix="/v1")
 api_secured_router.include_router(workspaces_router, prefix="/v1")
 api_secured_router.include_router(secrets_router, prefix="/v1")
 api_secured_router.include_router(storages_router, prefix="/v1")
-api_secured_router.include_router(apikeys_router, prefix="/v1")
+if API_KEYS_MANAGEMENT_ENABLED:
+    api_secured_router.include_router(apikeys_router, prefix="/v1")
+if BLUEPRINTS_EXPERIMENTAL_ENABLED:
+    api_secured_router.include_router(blueprints_router, prefix="/v1")
 
 app.add_middleware(CamelCaseMiddleware, exclude_path_suffixes=["/mcp/messages/"])
 
 app.include_router(api_unsecured_router)
 app.include_router(api_secured_router)
 
-# Initialize MCP support AFTER routers are included
-mcp = FastApiMCP(app)
+# The MCP tool list is built from the OpenAPI schema on the first MCP request, not here. The export
+# streams a zip that can run to gigabytes, and a tool call buffers the whole response in memory.
+mcp = LazyFastApiMCP(app, exclude_operations=[EXPORT_OPERATION_ID])
 mcp.mount()
-# Refresh MCP server to ensure all routes are discovered
-mcp.setup_server()
 
 
 # Register exception handlers
@@ -269,3 +276,4 @@ app.add_exception_handler(UnhealthyException, unhealthy_exception_handler)
 app.add_exception_handler(PreconditionNotMetException, precondition_not_met_exception_handler)
 app.add_exception_handler(ExternalServiceError, external_service_error_handler)
 app.add_exception_handler(InconsistentStateException, inconsistent_state_exception_handler)
+app.add_exception_handler(ExportBusyException, export_busy_exception_handler)

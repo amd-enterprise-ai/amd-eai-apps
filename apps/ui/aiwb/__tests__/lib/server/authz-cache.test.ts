@@ -25,13 +25,17 @@ describe('authz-cache', () => {
       userId: 'alice',
       deploymentId: 'dep-1',
       internalUrl: 'http://internal.svc/v1',
+      capability: 'chat',
       ttlMs: 60_000,
     });
     const result = getCachedAccess({
       userId: 'alice',
       deploymentId: 'dep-1',
     });
-    expect(result).toEqual({ internalUrl: 'http://internal.svc/v1' });
+    expect(result).toEqual({
+      internalUrl: 'http://internal.svc/v1',
+      capability: 'chat',
+    });
   });
 
   it('returns undefined after TTL expires', () => {
@@ -39,6 +43,7 @@ describe('authz-cache', () => {
       userId: 'alice',
       deploymentId: 'dep-1',
       internalUrl: 'http://internal.svc/v1',
+      capability: 'chat',
       ttlMs: 1_000,
     });
     vi.advanceTimersByTime(1_500);
@@ -54,28 +59,32 @@ describe('authz-cache', () => {
       userId: 'alice',
       deploymentId: 'dep-1',
       internalUrl: 'http://alice-dep1.svc/v1',
+      capability: 'chat',
       ttlMs: 60_000,
     });
     setCachedAccess({
       userId: 'bob',
       deploymentId: 'dep-1',
       internalUrl: 'http://bob-dep1.svc/v1',
+      capability: 'chat',
       ttlMs: 60_000,
     });
     setCachedAccess({
       userId: 'alice',
       deploymentId: 'dep-2',
       internalUrl: 'http://alice-dep2.svc/v1',
+      capability: 'chat',
       ttlMs: 60_000,
     });
     expect(getCachedAccess({ userId: 'alice', deploymentId: 'dep-1' })).toEqual(
-      { internalUrl: 'http://alice-dep1.svc/v1' },
+      { internalUrl: 'http://alice-dep1.svc/v1', capability: 'chat' },
     );
     expect(getCachedAccess({ userId: 'bob', deploymentId: 'dep-1' })).toEqual({
       internalUrl: 'http://bob-dep1.svc/v1',
+      capability: 'chat',
     });
     expect(getCachedAccess({ userId: 'alice', deploymentId: 'dep-2' })).toEqual(
-      { internalUrl: 'http://alice-dep2.svc/v1' },
+      { internalUrl: 'http://alice-dep2.svc/v1', capability: 'chat' },
     );
   });
 
@@ -85,10 +94,11 @@ describe('authz-cache', () => {
       userId: 'alice',
       deploymentId: 'dep-1',
       internalUrl: 'http://internal.svc/v1',
+      capability: 'chat',
     });
     vi.advanceTimersByTime(4_000);
     expect(getCachedAccess({ userId: 'alice', deploymentId: 'dep-1' })).toEqual(
-      { internalUrl: 'http://internal.svc/v1' },
+      { internalUrl: 'http://internal.svc/v1', capability: 'chat' },
     );
     vi.advanceTimersByTime(2_000);
     expect(
@@ -101,10 +111,11 @@ describe('authz-cache', () => {
       userId: 'alice',
       deploymentId: 'dep-1',
       internalUrl: 'http://internal.svc/v1',
+      capability: 'chat',
     });
     vi.advanceTimersByTime(DEFAULT_AUTHZ_CACHE_TTL_MS - 1);
     expect(getCachedAccess({ userId: 'alice', deploymentId: 'dep-1' })).toEqual(
-      { internalUrl: 'http://internal.svc/v1' },
+      { internalUrl: 'http://internal.svc/v1', capability: 'chat' },
     );
     vi.advanceTimersByTime(2);
     expect(
@@ -118,6 +129,7 @@ describe('authz-cache', () => {
       userId: 'alice',
       deploymentId: 'dep-1',
       internalUrl: 'http://internal.svc/v1',
+      capability: 'chat',
       ttlMs: 1_000,
     });
     vi.advanceTimersByTime(1_500);
@@ -131,12 +143,14 @@ describe('authz-cache', () => {
       userId: 'alice',
       deploymentId: 'dep-1',
       internalUrl: 'http://alice-dep1.svc/v1',
+      capability: 'chat',
       ttlMs: 1_000,
     });
     setCachedAccess({
       userId: 'carol',
       deploymentId: 'dep-9',
       internalUrl: 'http://carol-dep9.svc/v1',
+      capability: 'chat',
       ttlMs: 1_000,
     });
     vi.advanceTimersByTime(1_500);
@@ -144,6 +158,7 @@ describe('authz-cache', () => {
       userId: 'bob',
       deploymentId: 'dep-2',
       internalUrl: 'http://bob-dep2.svc/v1',
+      capability: 'chat',
       ttlMs: 60_000,
     });
     // Expired entries should no longer be reachable, even before their own get-time check.
@@ -155,6 +170,7 @@ describe('authz-cache', () => {
     ).toBeUndefined();
     expect(getCachedAccess({ userId: 'bob', deploymentId: 'dep-2' })).toEqual({
       internalUrl: 'http://bob-dep2.svc/v1',
+      capability: 'chat',
     });
   });
 });

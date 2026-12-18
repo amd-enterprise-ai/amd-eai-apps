@@ -7,6 +7,7 @@ Documentation       Keycloak browser login flow for UI E2E tests.
 ...                 Handles the three-step login: NextAuth → Keycloak email → password → redirect.
 ...                 Credentials are extracted from the kubeconfig OIDC configuration.
 Library             UICredentials
+Library             ../../libraries/KeycloakFirstLogin.py
 
 
 *** Variables ***
@@ -51,8 +52,9 @@ Log in via Keycloak With Credentials
     Fill Text    css=#password    ${password}
     Click    css=#kc-login
 
-    # Wait for redirect back to the app (main content loads)
-    Wait For Elements State    css=main    visible    timeout=${LOGIN_TIMEOUT}
+    # Wait for redirect back to the app (main content loads). A user whose password is temporary
+    # is first asked to change it, and any profile form, before Keycloak redirects back.
+    Complete Keycloak required actions    ${password}    ${LOGIN_TIMEOUT}
     Log    Successfully logged in as ${username}    INFO
 
 User logs out

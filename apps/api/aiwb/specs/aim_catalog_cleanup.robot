@@ -21,7 +21,7 @@ Documentation       Real E2E regression for the AIM catalog cleanup keywords.
 ...                 testing" (the full wrapper, which also deletes the project) mid-test; the
 ...                 project is only torn down by Suite Teardown once every test has finished.
 ...
-...                 Deploys a single small, non-gated catalog model — this suite regression
+...                 Deploys a single small, non-gated Ready catalog model chosen at runtime — this suite regression
 ...                 tests the cleanup mechanism itself, not catalog coverage (that is
 ...                 aim_catalog.robot's job). Deploying an AIMService only waits for the API's
 ...                 asynchronous create to be accepted, not for aim-engine's controller to
@@ -45,7 +45,6 @@ Test Timeout        20 minutes
 
 *** Variables ***
 ${MAX_GPU_COUNT}                       1
-${AIM_CATALOG_CLEANUP_SMOKE_IMAGE}     aim-openai-gpt-oss-20b    # small, non-gated; only needs to exist, not reach Running
 
 
 *** Test Cases ***
@@ -64,8 +63,8 @@ Undeploy all tracked AIM catalog services removes a tracked model's predictor fr
     ...    the project namespace still exists. Static AST parsing
     ...    (test_aim_catalog_cleanup.py) can only prove the keyword is *called* correctly; this
     ...    proves it *works*.
-    [Tags]    aims    cleanup    gpu    kubectl
-    Given A catalog AIM is deployed for cleanup testing    ${AIM_CATALOG_CLEANUP_SMOKE_IMAGE}
+    [Tags]    aims    cleanup    requires-gpu    kubectl    requires-gpu-unallocated:1
+    Given A small Ready catalog AIM is deployed for cleanup testing
     And The catalog AIM's predictor should be running in kubernetes
     And The deployed catalog AIM's Kubernetes name is captured
     Then Predictor absence verification should fail while the predictor exists
@@ -82,8 +81,8 @@ Undeploy all tracked AIM catalog services still confirms kubernetes removal when
     ...    whose own Undeploy test failed or was excluded — then drives the real cleanup keyword
     ...    and confirms it still verifies Kubernetes-level predictor absence rather than
     ...    trusting the API's 404 alone, while the project namespace still exists.
-    [Tags]    aims    cleanup    gpu    kubectl
-    Given A catalog AIM is deployed for cleanup testing    ${AIM_CATALOG_CLEANUP_SMOKE_IMAGE}
+    [Tags]    aims    cleanup    requires-gpu    kubectl    requires-gpu-unallocated:1
+    Given A small Ready catalog AIM is deployed for cleanup testing
     And The catalog AIM's predictor should be running in kubernetes
     And The deployed catalog AIM's Kubernetes name is captured
     When The deployed catalog AIM is undeployed directly via the API

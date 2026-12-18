@@ -2,6 +2,7 @@
 #
 # SPDX-License-Identifier: MIT
 
+from collections.abc import Sequence
 from datetime import datetime
 
 from prometheus_client.core import GaugeMetricFamily
@@ -130,25 +131,33 @@ def __format_quotas_for_message(
 
 
 async def calculate_dynamic_catch_all_quota_allocation(
-    session: AsyncSession, cluster: Cluster
+    session: AsyncSession, cluster: Cluster, released_quotas: Sequence[Quota] = ()
 ) -> ClusterQuotaAllocation:
+    """Compute what is left for the catch-all quota.
+
+    ``released_quotas`` are active quotas that are not being sent to the cluster, so the capacity they hold
+    stays available for borrowing instead of vanishing until the next allocation change.
+    """
     cluster_resources = await get_cluster_with_resources(session, cluster)
+    allocated = cluster_resources.allocated_resources
+    released_cpu = sum(q.cpu_milli_cores for q in released_quotas)
+    released_memory = sum(q.memory_bytes for q in released_quotas)
+    released_storage = sum(q.ephemeral_storage_bytes for q in released_quotas)
+    released_gpu = sum(q.gpu_count for q in released_quotas)
 
     remaining_cpu = max(
         0,
-        cluster_resources.available_resources.cpu_milli_cores - cluster_resources.allocated_resources.cpu_milli_cores,
+        cluster_resources.available_resources.cpu_milli_cores - (allocated.cpu_milli_cores - released_cpu),
     )
     remaining_memory = max(
-        0, cluster_resources.available_resources.memory_bytes - cluster_resources.allocated_resources.memory_bytes
+        0, cluster_resources.available_resources.memory_bytes - (allocated.memory_bytes - released_memory)
     )
     remaining_storage = max(
         0,
         cluster_resources.available_resources.ephemeral_storage_bytes
-        - cluster_resources.allocated_resources.ephemeral_storage_bytes,
+        - (allocated.ephemeral_storage_bytes - released_storage),
     )
-    remaining_gpu = max(
-        0, cluster_resources.available_resources.gpu_count - cluster_resources.allocated_resources.gpu_count
-    )
+    remaining_gpu = max(0, cluster_resources.available_resources.gpu_count - (allocated.gpu_count - released_gpu))
 
     return ClusterQuotaAllocation(
         cpu_milli_cores=remaining_cpu,

@@ -27,6 +27,8 @@ export interface CopySnippetProps {
   variant?: FormFieldVariant;
   className?: string;
   'aria-label'?: string;
+  /** Lands on the read-only field itself so tests can read its value. */
+  'data-testid'?: string;
 }
 
 const COPIED_RESET_MS = 2000;
@@ -74,6 +76,7 @@ export const CopySnippet = ({
   variant,
   className,
   'aria-label': ariaLabel,
+  'data-testid': dataTestId,
 }: CopySnippetProps): React.JSX.Element => {
   const { t } = useTranslation('sharedComponents');
   const [copied, setCopied] = useState(false);
@@ -144,6 +147,7 @@ export const CopySnippet = ({
         className={className}
         classNames={{ input: MONO_INPUT_CLASS }}
         aria-label={ariaLabel}
+        data-testid={dataTestId}
       />
     );
   }
@@ -159,6 +163,7 @@ export const CopySnippet = ({
       className={className}
       classNames={{ input: MONO_INPUT_CLASS }}
       aria-label={ariaLabel}
+      data-testid={dataTestId}
     />
   );
 };

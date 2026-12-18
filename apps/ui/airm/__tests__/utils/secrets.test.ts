@@ -25,6 +25,11 @@ describe('doesSecretDataNeedToBeRefreshed', () => {
     expect(doesSecretDataNeedToBeRefreshed([])).toBe(false);
   });
 
+  it('should return false for null and non-array inputs', () => {
+    expect(doesSecretDataNeedToBeRefreshed(null as any)).toBe(false);
+    expect(doesSecretDataNeedToBeRefreshed({} as any)).toBe(false);
+  });
+
   it('should return true if an entry has status Pending', () => {
     const secrets = generateMockSecrets(2);
     secrets[0].status = SecretStatus.PENDING;
@@ -52,6 +57,11 @@ describe('doesSecretDataNeedToBeRefreshed', () => {
 describe('doesProjectSecretDataNeedToBeRefreshed', () => {
   it('should return false if list is empty', () => {
     expect(doesProjectSecretDataNeedToBeRefreshed([])).toBe(false);
+  });
+
+  it('should return false for null and non-array inputs', () => {
+    expect(doesProjectSecretDataNeedToBeRefreshed(null as any)).toBe(false);
+    expect(doesProjectSecretDataNeedToBeRefreshed({} as any)).toBe(false);
   });
 
   it('should return true if an entry has status Pending', () => {

@@ -11,6 +11,7 @@ import pytest
 from pydantic import ValidationError
 
 from api_common.slugs import is_slug_stable
+from app.projects.constants import RESTRICTED_PROJECT_NAMES
 from app.projects.enums import GpuPreemptionPolicy, ProjectStatus
 from app.projects.schemas import (
     PROJECT_NAME_PATTERN,
@@ -99,6 +100,18 @@ def test_a_project_name_that_would_be_rewritten_into_another_projects_prefix_is_
     clears the pattern and still fails to survive slugging, so it is what this rule adds.
     """
     with pytest.raises(ValidationError):
+        _project_create(name)
+
+
+@pytest.mark.parametrize("name", RESTRICTED_PROJECT_NAMES)
+def test_a_name_the_platform_already_uses_for_itself_is_rejected(name: str) -> None:
+    """These names address the cluster's own catch-all quota and identity groups.
+
+    A project taking one of them would collide with platform-managed objects that share the
+    project's namespace and group naming, so the clash has to be refused at creation rather
+    than surfacing later as a provisioning failure.
+    """
+    with pytest.raises(ValidationError, match="restricted project name"):
         _project_create(name)
 
 

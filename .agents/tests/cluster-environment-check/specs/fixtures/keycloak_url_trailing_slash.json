@@ -1,0 +1,12 @@
+{
+  "get deploy aiwb-api -n aiwb -o json": [
+    0,
+    "{\"status\": {\"conditions\": [{\"type\": \"Available\", \"status\": \"True\"}], \"readyReplicas\": 1}, \"spec\": {\"selector\": {\"matchLabels\": {\"app\": \"aiwb-api\"}}, \"template\": {\"spec\": {\"containers\": [{\"env\": [{\"name\": \"OIDC_ISSUER\", \"value\": \"https://kc.example.com/realms/airm\"}, {\"name\": \"OPENID_CONFIGURATION_URL\", \"value\": \"http://keycloak.keycloak.svc.cluster.local:8080/realms/airm/.well-known/openid-configuration\"}, {\"name\": \"KEYCLOAK_INTERNAL_URL\", \"value\": \"http://keycloak.keycloak.svc.cluster.local:8080/\"}, {\"name\": \"KEYCLOAK_REALM\", \"value\": \"airm\"}], \"name\": \"aiwb\"}]}}}}",
+    ""
+  ],
+  "get --raw /api/v1/namespaces/keycloak/services/keycloak:8080/proxy//realms/airm/.well-known/openid-configuration": [
+    1,
+    "",
+    "Error from server (NotFound): the server could not find the requested resource"
+  ]
+}

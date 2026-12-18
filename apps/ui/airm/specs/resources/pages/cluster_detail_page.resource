@@ -12,7 +12,7 @@ Documentation       Page object for AIRM UI cluster detail page.
 ${ACTIONS_BUTTON_TEXT}               Actions
 ${NODES_HEADING}                    Nodes
 ${GPU_UTILIZATION_TITLE}            GPU device utilization
-${EDIT_CLUSTER_TITLE}               Edit Cluster
+${EDIT_CLUSTER_TITLE}               Edit cluster
 ${KUBECONFIG_TITLE}                 View cluster kubeconfig
 
 
@@ -20,7 +20,7 @@ ${KUBECONFIG_TITLE}                 View cluster kubeconfig
 Cluster detail should be loaded
     [Documentation]    Waits for the cluster detail page to load by checking for key elements.
     Wait For Elements State    css=main    visible    timeout=15s
-    VAR    ${breadcrumb}    css=nav[aria-label="Breadcrumbs"]
+    VAR    ${breadcrumb}    css=nav[aria-label="Breadcrumb"]
     Wait For Elements State    ${breadcrumb}    visible    timeout=10s
 
 Get cluster detail stats text
@@ -32,12 +32,12 @@ Get cluster detail stats text
 Nodes section should be visible
     [Documentation]    Waits for the Nodes accordion section heading to be visible.
     ...                Scrolls to the Nodes section since it may be below the viewport.
-    Scroll To Element    css=h2:has-text("${NODES_HEADING}")
-    Wait For Elements State    css=h2:has-text("${NODES_HEADING}")    visible    timeout=15s
+    Scroll To Element    css=:is(h1,h2,h3,h4):has-text("${NODES_HEADING}")
+    Wait For Elements State    css=:is(h1,h2,h3,h4):has-text("${NODES_HEADING}")    visible    timeout=15s
 
 GPU utilization chart should be visible
     [Documentation]    Waits for the GPU device utilization chart section to be visible.
-    Wait For Elements State    css=span:text-is("${GPU_UTILIZATION_TITLE}")    visible    timeout=15s
+    Wait For Elements State    css=*:text-is("${GPU_UTILIZATION_TITLE}")    visible    timeout=15s
 
 Get node row count
     [Documentation]    Returns the number of node rows visible in the nodes table.

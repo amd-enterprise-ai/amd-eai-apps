@@ -5,6 +5,7 @@
 from datetime import UTC, datetime
 
 import pytest
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api_common.exceptions import ConflictException
@@ -15,6 +16,7 @@ from app.users.repository import (
     get_user_by_email,
     get_users,
     get_users_by_ids,
+    get_users_by_keycloak_ids,
     update_last_active_at,
 )
 from tests import factory  # type: ignore[attr-defined]
@@ -115,7 +117,20 @@ async def test_creates_user_duplicate_email_raises_exception(db_session: AsyncSe
     # Try to create duplicate user (case-insensitive email should fail)
     with pytest.raises(ConflictException) as exc_info:
         duplicate_email = "Duplicate@Test.com"  # Different case
-        await create_user(db_session, duplicate_email, keycloak_user_id, creator)
+        await create_user(db_session, duplicate_email, "0bb18e92-002c-45b7-a06e-dcdb0277974c", creator)
+    assert "email" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_creates_user_duplicate_keycloak_id_raises_exception(db_session: AsyncSession) -> None:
+    email = "first@test.com"
+    creator = "test_creator"
+    keycloak_user_id = "0aa18e92-002c-45b7-a06e-dcdb0277974c"
+
+    await create_user(db_session, email, keycloak_user_id, creator)
+
+    with pytest.raises(ConflictException) as exc_info:
+        await create_user(db_session, "second@test.com", keycloak_user_id, creator)
     assert "Keycloak ID" in str(exc_info.value)
 
 
@@ -134,3 +149,23 @@ async def test_update_last_active_at_sets_timestamp_and_flushes(db_session: Asyn
 
     assert user.last_active_at == new_timestamp
     assert user.last_active_at != original_timestamp
+
+
+@pytest.mark.asyncio
+async def test_get_users_by_keycloak_ids_empty_list(db_session: AsyncSession) -> None:
+    _ = await factory.create_basic_test_environment(db_session)
+
+    result = await get_users_by_keycloak_ids(db_session, [])
+
+    assert result == []
+
+
+@pytest.mark.asyncio
+async def test_create_user_reraises_unexpected_integrity_error(db_session: AsyncSession) -> None:
+    with pytest.raises(IntegrityError):
+        await create_user(
+            db_session,
+            None,  # type: ignore[arg-type]
+            "kc-id",
+            "creator",
+        )

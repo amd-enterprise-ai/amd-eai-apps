@@ -64,7 +64,7 @@ async def create_workspace_endpoint(
     request: DevelopmentWorkspaceRequest,
     query: QueryParam[DisplayNameQuery],
     project: str = Depends(ensure_access_to_project),
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_session, scope="function"),
     submitter: str = Depends(get_user_email),
     kube_client: KubernetesClient = Depends(get_kube_client),
 ) -> WorkloadResponse:
@@ -103,6 +103,6 @@ async def create_workspace_endpoint(
 async def delete_workspace_endpoint(
     workload_id: UUID = Path(..., description="Workload UUID of the workspace"),
     project: str = Depends(ensure_access_to_project),
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_session, scope="function"),
 ) -> None:
     await delete_development_workspace(session=session, namespace=project, workload_id=workload_id)

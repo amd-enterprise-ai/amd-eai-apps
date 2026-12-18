@@ -1,0 +1,7 @@
+{
+  "get applications.argoproj.io -A -o json": [
+    0,
+    "{\"items\": [{\"metadata\": {\"name\": \"workbench\"}, \"spec\": {\"source\": {\"repoURL\": \"https://example.com/repo.git\", \"targetRevision\": \"release/2.5.x\"}}, \"status\": {\"sync\": {\"status\": \"Unknown\"}, \"health\": {\"status\": \"Healthy\"}, \"conditions\": [{\"type\": \"ComparisonError\", \"message\": \"Failed to load target state: unable to resolve 'release/2.5.x' to a commit SHA\"}]}}]}",
+    ""
+  ]
+}

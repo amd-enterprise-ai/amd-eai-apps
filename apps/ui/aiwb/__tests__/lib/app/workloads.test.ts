@@ -2,7 +2,82 @@
 //
 // SPDX-License-Identifier: MIT
 
-import { transformTimeSeriesDataToChartData } from '@/lib/app/workloads';
+import {
+  transformTimeSeriesDataToChartData,
+  workloadsForCatalogItem,
+} from '@/lib/app/workloads';
+import type { components } from '@/types/api';
+
+type WorkloadResponse = components['schemas']['WorkloadResponse'];
+
+const workload = (overrides: Partial<WorkloadResponse>): WorkloadResponse =>
+  ({
+    id: 'workload',
+    name: 'wb-dev-workspace-vscode-1793909416-5402',
+    chartId: 'vscode',
+    status: 'Running',
+    createdBy: 'user@example.com',
+    ...overrides,
+  }) as WorkloadResponse;
+
+describe('workloadsForCatalogItem', () => {
+  const vscode = { id: 'vscode', usageScope: 'user' as const };
+
+  it('matches workloads to the catalog item they were deployed from, whatever their name', () => {
+    const deployed = workload({ id: 'deployed' });
+
+    expect(
+      workloadsForCatalogItem(vscode, [deployed], 'user@example.com'),
+    ).toEqual([deployed]);
+  });
+
+  it('ignores workloads deployed from other catalog items', () => {
+    const other = workload({ chartId: 'jupyterlab' });
+
+    expect(
+      workloadsForCatalogItem(vscode, [other], 'user@example.com'),
+    ).toEqual([]);
+  });
+
+  it('only reports running, pending or failed workloads', () => {
+    const statuses: WorkloadResponse['status'][] = [
+      'Running',
+      'Pending',
+      'Failed',
+      'Deleted',
+      'Complete',
+    ];
+    const workloads = statuses.map((status) =>
+      workload({ id: status, status }),
+    );
+
+    expect(
+      workloadsForCatalogItem(vscode, workloads, 'user@example.com').map(
+        (w) => w.id,
+      ),
+    ).toEqual(['Running', 'Pending', 'Failed']);
+  });
+
+  it("leaves out other users' workloads for a per-user workspace", () => {
+    const someoneElses = workload({ createdBy: 'other@example.com' });
+
+    expect(
+      workloadsForCatalogItem(vscode, [someoneElses], 'user@example.com'),
+    ).toEqual([]);
+  });
+
+  it("includes other users' workloads for a project-wide workspace", () => {
+    const mlflow = { id: 'mlflow', usageScope: 'namespace' as const };
+    const someoneElses = workload({
+      chartId: 'mlflow',
+      createdBy: 'other@example.com',
+    });
+
+    expect(
+      workloadsForCatalogItem(mlflow, [someoneElses], 'user@example.com'),
+    ).toEqual([someoneElses]);
+  });
+});
 
 describe('transformTimeSeriesDataToChartData', () => {
   it('should transform time series data into chart data', () => {

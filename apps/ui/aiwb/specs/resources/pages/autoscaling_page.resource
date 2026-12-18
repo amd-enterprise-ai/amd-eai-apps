@@ -10,7 +10,8 @@ Documentation       Page object for autoscaling-related UI elements.
 ${SCALING_STATUS_CARD_SELECTOR}         css=[data-testid="scaling-status-card"]
 ${SETTINGS_BUTTON_SELECTOR}             css=[data-testid="scaling-settings-button"]
 ${DEPLOYMENT_SETTINGS_DRAWER_SELECTOR}  css=[data-testid="deployment-settings-drawer"]
-${AUTOSCALING_TOGGLE_SELECTOR}          css=[role="switch"][aria-label="Enable autoscaling"]
+${AUTOSCALING_TOGGLE_SELECTOR}          css=[data-testid="autoscaling-toggle"] [role="switch"]
+${AUTOSCALING_TOGGLE_CONTROL_SELECTOR}  css=[data-testid="autoscaling-toggle"] [data-slot="switch-control"]
 ${SCALING_METRIC_LABEL_SELECTOR}        text="Scaling metric"
 ${TARGET_VALUE_LABEL_SELECTOR}          text="Target value"
 ${REPLICAS_TOGGLE_SELECTOR}             css=button[aria-label="Toggle replicas table"]
@@ -22,14 +23,14 @@ ${REPLICA_ROW_SELECTOR}                 css=[data-testid="scaling-status-card"] 
 Wait for autoscaling toggle
     [Documentation]    Waits for the autoscaling toggle to become visible in the deploy wizard.
 
-    Wait For Elements State    ${AUTOSCALING_TOGGLE_SELECTOR}    visible    timeout=15s
+    Wait For Elements State    ${AUTOSCALING_TOGGLE_CONTROL_SELECTOR}    visible    timeout=15s
 
 Click autoscaling toggle
     [Documentation]    Clicks the autoscaling enable/disable toggle in the deploy wizard.
 
-    Wait For Elements State    ${AUTOSCALING_TOGGLE_SELECTOR}    visible    timeout=15s
-    # HeroUI Switch uses a checkbox internally; Check Checkbox toggles it reliably
-    Check Checkbox    ${AUTOSCALING_TOGGLE_SELECTOR}
+    # The role="switch" input is visually hidden, so wait for and click its visible control.
+    Wait For Elements State    ${AUTOSCALING_TOGGLE_CONTROL_SELECTOR}    visible    timeout=15s
+    Click    ${AUTOSCALING_TOGGLE_CONTROL_SELECTOR}
 
 Wait for autoscaling fields
     [Documentation]    Waits for all autoscaling configuration fields to become visible.
@@ -62,10 +63,14 @@ Wait for deployment settings drawer
 
     Wait For Elements State    text="Autoscaling settings"    visible    timeout=15s
 
-Check deployment settings drawer has autoscaling toggle
-    [Documentation]    Returns whether the autoscaling toggle is visible in the settings drawer.
+Check deployment settings drawer has autoscaling fields
+    [Documentation]    Returns whether the settings drawer shows the autoscaling form fields.
+    ...                The drawer has no enable toggle (that is a deploy-wizard control);
+    ...                it always renders the replica range, so that is what is checked.
 
-    ${visible}=    Get Element States    ${AUTOSCALING_TOGGLE_SELECTOR}    then    bool(value & visible)
+    ${visible}=    Get Element States
+    ...    css=[role="dialog"]:has-text("Autoscaling settings") >> text="Replica range"
+    ...    then    bool(value & visible)
     RETURN    ${visible}
 
 Get scaling metric text

@@ -10,8 +10,10 @@ Documentation       BDD keywords for dataset UI features.
 ...                 Layer: Feature (tests import this, NOT page resources directly)
 Library             String
 Resource            common/session.resource
+Resource            common/gateway_outage.resource
 Resource            pages/datasets_page.resource
 Resource            resources/aiwb_datasets.resource
+Resource            resources/airm_projects.resource
 
 
 *** Variables ***
@@ -197,3 +199,17 @@ The user can navigate to the next page
     ${before}=    Get first dataset row text
     Click next page in datasets pagination
     Wait until first dataset row text changes from    ${before}
+
+Clean Up Dataset UI Suite
+    [Documentation]    Deletes the projects created during this suite, and with them any dataset
+    ...                a test teardown could not delete.
+
+    Clean Up All Created Projects
+
+Tear down dataset test
+    [Documentation]    Deletes the datasets this test created while its project is still the
+    ...                current one, then closes the browser. Datasets are deleted here, not at
+    ...                suite teardown, because only a test knows which project they belong to.
+
+    Run Keyword And Continue On Failure    Clean Up Dataset Test Resources
+    Close test browser

@@ -318,8 +318,7 @@ async def insert_workload_time_summary(
         await session.flush()
         return summary
     except IntegrityError as e:
-        error_message = str(e)
-        if "workload_time_summaries_workload_id_status_key" in error_message:
+        if "ix_workload_time_summaries_workload_id_status" in str(e):
             raise ConflictException(f"A time summary already exists for workload status '{status}'")
         raise e
 

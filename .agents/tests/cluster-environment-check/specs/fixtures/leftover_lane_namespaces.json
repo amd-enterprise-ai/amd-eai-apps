@@ -1,0 +1,7 @@
+{
+  "get namespaces -o json": [
+    0,
+    "{\"items\": [{\"metadata\": {\"name\": \"airm\"}}, {\"metadata\": {\"name\": \"e2e-apiserver-proj-leftover\", \"deletionTimestamp\": \"2026-10-23T14:47:00Z\"}, \"status\": {\"phase\": \"Terminating\"}}, {\"metadata\": {\"name\": \"e2e-runner\"}}, {\"metadata\": {\"name\": \"e2e-test-runner\"}}]}",
+    ""
+  ]
+}

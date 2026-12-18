@@ -1,0 +1,7 @@
+{
+  "get aimmodels.aim.eai.amd.com -A -o json": [
+    0,
+    "{\"items\": [{\"metadata\": {\"namespace\": \"project-example\", \"name\": \"fine-tuned-0\"}, \"status\": {\"status\": \"Degraded\"}}, {\"metadata\": {\"namespace\": \"project-example\", \"name\": \"fine-tuned-1\"}, \"status\": {\"status\": \"Degraded\"}}, {\"metadata\": {\"namespace\": \"project-example\", \"name\": \"fine-tuned-2\"}, \"status\": {\"status\": \"Degraded\"}}, {\"metadata\": {\"namespace\": \"project-example\", \"name\": \"fine-tuned-3\"}, \"status\": {\"status\": \"Degraded\"}}]}",
+    ""
+  ]
+}

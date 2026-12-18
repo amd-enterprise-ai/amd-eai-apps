@@ -1,0 +1,7 @@
+{
+  "get deploy aiwb-api -n aiwb -o json": [
+    0,
+    "{\"status\": {\"conditions\": [{\"type\": \"Available\", \"status\": \"True\"}], \"readyReplicas\": 1}, \"spec\": {\"selector\": {\"matchLabels\": {\"app\": \"aiwb-api\"}}, \"template\": {\"spec\": {\"containers\": [{\"env\": [{\"name\": \"OIDC_ISSUER\", \"value\": \"https://kc.example.com/realms/airm\"}, {\"name\": \"OIDC_JWKS_URL\", \"value\": \"http://keycloak.keycloak.svc.cluster.local:8080/realms/airm/protocol/openid-connect/certs\"}, {\"name\": \"OPENID_CONFIGURATION_URL\", \"value\": \"https://[64:ff9b::169.254.169.254]/realms/airm/.well-known/openid-configuration\"}], \"name\": \"aiwb\"}]}}}}",
+    ""
+  ]
+}

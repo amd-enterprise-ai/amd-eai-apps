@@ -22,4 +22,5 @@ dev = [
     # Required by the AIWB API specs' AIMModelHelper library, which UI specs reuse
     # for object-storage fixtures; without it the whole library fails to import.
     "minio>=7.2.20",
+    "pytest>=9.0.3",
 ]

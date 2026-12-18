@@ -15,12 +15,15 @@ vi.mock('@amdenterpriseai/components', () => ({
   StatsWithLineChart: ({
     title,
     isLoading,
+    dataFormatter,
   }: {
     title: string;
     isLoading: boolean;
+    dataFormatter: (value: number) => string;
   }) => (
     <div data-testid="stats-chart" data-loading={isLoading}>
       {title}
+      <span>{dataFormatter(42)}</span>
     </div>
   ),
 }));
@@ -50,5 +53,11 @@ describe('GpuMetricsLoadingSkeleton', () => {
     for (const chart of charts) {
       expect(chart).toHaveAttribute('data-loading', 'true');
     }
+  });
+
+  it('should pass formatter variants for percent and watt units', () => {
+    render(<GpuMetricsLoadingSkeleton />, { wrapper });
+    expect(screen.getAllByText('42%').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('42W').length).toBeGreaterThan(0);
   });
 });

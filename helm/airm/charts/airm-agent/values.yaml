@@ -22,6 +22,33 @@ airm:
         cpu: "500m"
       limits:
         memory: "4Gi"
+    # ServiceAccounts, besides the agent's own, that the agent binds to a ClusterRole inside
+    # every project namespace. This is how the AI Workbench API gets write access to project
+    # workloads without a cluster-wide grant. Match these to the AIWB release: its namespace,
+    # its rbac.serviceAccountName, and "<release name>-project".
+    # The AI Gateway discovery controller gets its write access to project InferenceServices the
+    # same way; match its entry to that release: "<release>-sa", its namespace, "<release>-project".
+    # An entry for a release that is not installed binds a role that does not exist, which grants
+    # nothing.
+    projectGrants:
+      - serviceAccount: aiwb
+        namespace: aiwb
+        clusterRole: aiwb-project
+      - serviceAccount: ai-gateway-discovery-sa
+        namespace: envoy-ai-gateway-system
+        clusterRole: ai-gateway-discovery-project
+    # Confines the agent's writes to project namespaces. The agent creates RoleBindings in
+    # namespaces it provisions, so without this policy a compromised agent could bind its
+    # project role in any namespace. Requires Kubernetes 1.30 or later.
+    admissionPolicy:
+      enabled: true
+    # Pod Security Standard the agent keeps on every project namespace: privileged, baseline or
+    # restricted. Project members can create pods in their namespace, and baseline is what stops
+    # a privileged or host-mounting pod from reaching the node. Grant a namespace an exception
+    # through the cluster's Pod Security exemptions; set "" only when pod security is enforced
+    # another way, since the agent then leaves the label as the namespace was created with.
+    podSecurity:
+      enforce: baseline
   webhook:
     servicePort: 9443
     resources:

@@ -15,6 +15,7 @@ Library             Collections
 Library             String
 Library             OperatingSystem
 Library             Process
+Library             SecretDeletion
 
 
 *** Variables ***
@@ -35,11 +36,12 @@ ${AIRM_CONTROLLER_DEPLOYMENT}    airm-agent
 
 A valid ExternalSecret manifest exists
     [Documentation]    Creates a valid ExternalSecret manifest for testing.
-    ...    Loads template file and replaces placeholder name with unique timestamp-based name.
+    ...    Loads template file and replaces placeholder name with a unique random-suffix name.
     ...    Sets: TEST_VALID_MANIFEST, TEST_SECRET_NAME
 
-    ${timestamp}=    Evaluate    int(__import__('time').time())
-    ${unique_name}=    Set Variable    e2e-test-secret-${timestamp}
+    # Seconds alone collide when two tests run in the same second and target one ExternalSecret name
+    ${suffix}=    Evaluate    __import__('uuid').uuid4().hex[:8]
+    VAR    ${unique_name}    e2e-test-secret-${suffix}
 
     # Store the target secret name for later use
     Set Test Variable    ${TEST_SECRET_NAME}    ${unique_name}
@@ -452,24 +454,18 @@ Secret creation should fail with validation error
 
 Secret should be deleted or deleting
     [Documentation]    Verifies that secret is either already deleted (404) or in Deleting status
-    ...    This handles the case where deletion happens very quickly
+    ...    Polls because the controller moves the secret out of Synced asynchronously, so a single
+    ...    read right after the delete request can still see the previous status.
     Should Not Be Equal    ${TEST_SECRET_ID}    ${None}
     ...    msg=TEST_SECRET_ID not set. Create secret first.
 
-    # Try to get the secret - expect either 404 (deleted) or 200 (deleting)
-    ${secret_response}=    Get secret    ${TEST_SECRET_ID}    expected_status=any
+    Wait Until Keyword Succeeds    2 min    2 sec
+    ...    Secret status should be Deleting or gone
 
-    IF    ${secret_response.status_code} == 404
-        Log    Secret already deleted (not found) - deletion was immediate    INFO
-    ELSE IF    ${secret_response.status_code} == 200
-        ${json}=    Set Variable    ${secret_response.json()}
-        ${status}=    Get From Dictionary    ${json}    status
-        Should Be Equal    ${status}    Deleting
-        ...    msg=Expected secret status to be Deleting, but got ${status}
-        Log    Secret status: ${status} (will be fully deleted soon)    INFO
-    ELSE
-        Fail    Unexpected response status: ${secret_response.status_code}
-    END
+Secret status should be Deleting or gone
+    [Documentation]    Single attempt used with polling
+    ${secret_response}=    Get secret    ${TEST_SECRET_ID}    expected_status=any
+    Assert Secret Deleting Or Gone    ${TEST_SECRET_ID}    ${secret_response}
 
 Listing all secrets
     [Documentation]    Lists all secrets for the organization

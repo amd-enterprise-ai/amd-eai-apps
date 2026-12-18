@@ -5,6 +5,10 @@
 {{- $labelPrefixUnderscore := replace "." "_" (replace "/" "_" .Values.metadataPrefix.eaiApps) }}
 {{- $collectorName := printf "%s-vllm-otel" (include "aiwb.fullname" .) }}
 ---
+# Pod discovery for the vLLM scrape is the collector's only Kubernetes access. It lists pods
+# cluster-wide because Prometheus discovery cannot follow project namespaces as they are created;
+# the selectors below narrow what it receives to the AIM pods on its own node. They are not an
+# access boundary: RBAC cannot scope a pod list to labels or a node.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -13,16 +17,8 @@ metadata:
     {{- include "aiwb.labels" . | nindent 4 }}
 rules:
   - apiGroups: [""]
-    resources:
-      - pods
-      - nodes
-      - services
-      - endpoints
-    verbs: ["get", "list", "watch"]
-  - apiGroups: [""]
-    resources:
-      - nodes/metrics
-    verbs: ["get"]
+    resources: ["pods"]
+    verbs: ["list", "watch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -101,6 +97,13 @@ spec:
               scrape_interval: {{ .Values.otelCollector.scrapeInterval | quote }}
               kubernetes_sd_configs:
                 - role: pod
+                  # Filtered by the API server to cut the data the collector receives. This is
+                  # data reduction, not authorization: its pod list/watch permission still
+                  # covers every pod, so a request outside these selectors would succeed.
+                  selectors:
+                    - role: pod
+                      label: {{ printf "%s/workload-id" .Values.metadataPrefix.eaiApps | quote }}
+                      field: "spec.nodeName=${env:NODE_NAME}"
               relabel_configs:
                 # DaemonSet: only scrape pods on this collector's own node, so each pod is
                 # scraped exactly once (no N-way duplication across the fleet of collectors).

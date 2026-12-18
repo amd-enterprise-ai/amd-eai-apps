@@ -1,0 +1,12 @@
+{
+  "get --raw /api/v1/namespaces/aiwb/services/aiwb-ui/proxy/api/auth/providers": [
+    1,
+    "",
+    "Error from server (NotFound): services \"aiwb-ui\" not found"
+  ],
+  "get --raw /api/v1/namespaces/aiwb/services/aiwb-ui/proxy/api/auth/session": [
+    1,
+    "",
+    "Error from server (NotFound): services \"aiwb-ui\" not found"
+  ]
+}

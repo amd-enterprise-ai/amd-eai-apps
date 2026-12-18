@@ -11,6 +11,8 @@ import {
   within,
 } from '@testing-library/react';
 
+import { APIRequestError } from '@amdenterpriseai/utils/app';
+
 import { streamChatResponse } from '@/lib/app/chat';
 
 import { Model } from '@/types/models';
@@ -222,10 +224,53 @@ describe('ChatView Component', () => {
       });
 
       await waitFor(() => {
-        expect(mockToast.error).toHaveBeenCalled();
+        expect(mockToast.error).toHaveBeenCalledWith(
+          'errors.chatResponseFailed',
+        );
       });
 
       expect(consoleErrorSpy).toHaveBeenCalled();
+    } finally {
+      consoleErrorSpy.mockRestore();
+    }
+  });
+
+  it('shows the refusal when the deployment does not serve chat', async () => {
+    const consoleErrorSpy = vi
+      .spyOn(console, 'error')
+      .mockImplementation(() => undefined);
+    const refusal =
+      'Failed to send chat request: This deployment serves diffusion, not chat';
+
+    try {
+      (streamChatResponse as Mock).mockRejectedValue(
+        new APIRequestError(refusal, 422),
+      );
+
+      await act(async () => {
+        render(
+          <ProviderWrapper>
+            <ChatView workloads={mockWorkloads} />
+          </ProviderWrapper>,
+        );
+      });
+
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('model-deployment-select'));
+      });
+      await act(async () => {
+        fireEvent.click(screen.getAllByText('Model 1')[0]);
+      });
+
+      const input = screen.getByTestId('chat-input');
+      await act(async () => {
+        fireEvent.change(input, { target: { value: 'Test message' } });
+        fireEvent.keyDown(input, { key: 'Enter', code: 'Enter' });
+      });
+
+      await waitFor(() => {
+        expect(mockToast.error).toHaveBeenCalledWith(refusal);
+      });
     } finally {
       consoleErrorSpy.mockRestore();
     }

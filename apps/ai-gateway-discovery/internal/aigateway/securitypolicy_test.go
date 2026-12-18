@@ -5,6 +5,7 @@
 package aigateway
 
 import (
+	"slices"
 	"testing"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -143,8 +144,9 @@ func TestBuildCatchAllExtAuthSecurityPolicy_Shape(t *testing.T) {
 	// request be authorized for one model and served as another. Without this header multipart
 	// requests are denied rather than mis-authorized, but they are denied.
 	h2e, _, _ := unstructured.NestedStringSlice(sp.Object, "spec", "extAuth", "headersToExtAuth")
-	if len(h2e) != 2 || h2e[0] != "authorization" || h2e[1] != "content-type" {
-		t.Errorf("headersToExtAuth = %v, want [authorization content-type]", h2e)
+	// anthropic-version must be forwarded too, or Anthropic clients get the OpenAI models list.
+	if want := []string{"authorization", "content-type", AnthropicVersionHeader}; !slices.Equal(h2e, want) {
+		t.Errorf("headersToExtAuth = %v, want %v", h2e, want)
 	}
 }
 

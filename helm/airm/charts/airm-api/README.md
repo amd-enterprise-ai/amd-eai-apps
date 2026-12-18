@@ -80,6 +80,9 @@ helm upgrade -n airm --set airm.appDomain=<PUBLIC-DOMAIN-HERE> airm-api ./airm-a
 | airm.backend.image.pullPolicy                         | Backend API image pull policy                                   | string | `IfNotPresent`                                             |
 | airm.backend.servicePort                              | Backend API service port                                        | int    | `80`                                                       |
 | airm.backend.servicePortMetrics                       | Backend API metrics service port                                | int    | `9009`                                                     |
+| airm.backend.startupRetryMaxSeconds                   | How long the API retries dependencies at startup before exiting | number | `90`                                                       |
+| airm.backend.startupProbeMarginSeconds                | Startup room on top of the retry budget; sizes the startupProbe | number | `60`                                                       |
+| airm.backend.startupProbePeriodSeconds                | Seconds between startupProbe attempts                           | int    | `5`                                                        |
 | airm.backend.resources.limits.memory                  | Memory limit for backend API container                          | string | `1Gi`                                                      |
 | airm.backend.resources.requests.cpu                   | CPU request for backend API container                           | string | `500m`                                                     |
 | airm.backend.resources.requests.memory                | Memory request for backend API container                        | string | `1Gi`                                                      |

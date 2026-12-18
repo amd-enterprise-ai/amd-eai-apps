@@ -43,7 +43,7 @@ Cluster detail shows statistics and nodes
 Node detail shows GPU device information
     [Documentation]    Verify that navigating to a specific node from the cluster detail
     ...                shows node specs and GPU device metrics.
-    [Tags]    ui    airm    clusters    nodes    gpu
+    [Tags]    ui    airm    clusters    nodes    requires-gpu
 
     Given an admin user is logged in to AIRM
     And the user is on the clusters page

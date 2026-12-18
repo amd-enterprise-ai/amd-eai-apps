@@ -1,0 +1,7 @@
+{
+  "get aimclustermodels.aim.eai.amd.com -A -o json": [
+    0,
+    "{\"items\": [{\"metadata\": {\"name\": \"catalog-model\"}, \"status\": {\"status\": \"Ready\", \"conditions\": [{\"type\": \"ManagedProfilesReady\", \"status\": \"False\", \"reason\": \"NoSupportedProfiles\"}]}}, {\"metadata\": {\"name\": \"base-only\"}, \"status\": {\"status\": \"Ready\", \"managedProfiles\": {\"base\": 1}, \"conditions\": [{\"type\": \"ManagedProfilesReady\", \"status\": \"True\", \"reason\": \"SupportedProfilesFound\"}]}}]}",
+    ""
+  ]
+}

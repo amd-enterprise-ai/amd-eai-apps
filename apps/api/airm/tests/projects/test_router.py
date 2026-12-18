@@ -62,7 +62,7 @@ from app.utilities.security import (
     get_projects_accessible_to_user,
 )
 from app.workloads.enums import WorkloadStatus
-from app.workloads.schemas import WorkloadStatusCount, WorkloadStatusStats, WorkloadType
+from app.workloads.schemas import Workloads, WorkloadStatusCount, WorkloadStatusStats, WorkloadType
 from tests.dependency_overrides import (
     ADMIN_FORBIDDEN_OVERRIDES,
     ADMIN_OVERRIDES,
@@ -2597,3 +2597,101 @@ async def test_create_project_secret(
         assert data["projectSecrets"][0]["project"]["id"] == project_id
 
         mock_create_project_scoped_secret.assert_called_once()
+
+
+@pytest.mark.asyncio
+@patch("app.projects.router.get_workloads_by_project", new_callable=AsyncMock)
+@patch("app.projects.router.validate_and_get_project_from_query", new_callable=AsyncMock)
+@override_dependencies(USER_PROJECT_VIEW_OVERRIDES)
+async def test_get_project_workloads_validates_access_and_returns_workloads(
+    mock_validate_project_access: AsyncMock,
+    mock_get_workloads: AsyncMock,
+) -> None:
+    project_id = uuid4()
+    mock_get_workloads.return_value = Workloads(data=[])
+    allowed_project = Project(id=project_id, name="project-1", description="desc")
+
+    with runtime_dependency_overrides({get_projects_accessible_to_user: lambda: [allowed_project]}):
+        with TestClient(app) as client:
+            response = client.get(f"/v1/projects/{project_id}/workloads")
+
+    assert response.status_code == status.HTTP_200_OK
+    mock_validate_project_access.assert_awaited_once()
+    mock_get_workloads.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@patch("app.projects.router.get_secret", return_value=object())
+@patch("app.projects.router.ensure_can_remove_secret_from_projects")
+@override_dependencies(USER_EMAIL_WITH_SESSION_OVERRIDES)
+async def test_delete_project_secret_unknown_type_returns_validation_error(
+    mock_ensure_can_remove: AsyncMock,
+    _: MagicMock,
+) -> None:
+    project_id = uuid4()
+    secret_id = uuid4()
+    mock_project = Project(id=project_id, name="project-1", description="desc")
+    mock_claimset: dict[str, dict[str, list[str]]] = {"realm_access": {"roles": []}}
+
+    with runtime_dependency_overrides(
+        {
+            get_projects_accessible_to_user: lambda: [mock_project],
+            auth_token_claimset: lambda: mock_claimset,
+        }
+    ):
+        with TestClient(app) as client:
+            response = client.delete(f"/v1/projects/{project_id}/secrets/{secret_id}")
+
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    assert "Unknown secret type for deletion" in response.json()["detail"]
+    mock_ensure_can_remove.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@patch("app.projects.router.create_project_scoped_secret", new_callable=AsyncMock)
+@patch("app.projects.router.validate_and_get_project_from_query", new_callable=AsyncMock)
+@patch("app.projects.router.is_user_in_role", return_value=False)
+@override_dependencies(USER_EMAIL_WITH_SESSION_OVERRIDES)
+async def test_create_project_secret_non_admin_validates_project_membership(
+    _mock_is_user_in_role: MagicMock,
+    mock_validate_project_access: AsyncMock,
+    mock_create_project_secret: AsyncMock,
+) -> None:
+    project_id = uuid4()
+    now = datetime.now(UTC)
+    mock_create_project_secret.return_value = SecretWithProjects(
+        id=uuid4(),
+        name="test-secret",
+        type=SecretKind.KUBERNETES_SECRET,
+        scope=SecretScope.PROJECT,
+        status=SecretStatus.PENDING,
+        status_reason=None,
+        created_at=now,
+        updated_at=now,
+        created_by="test@example.com",
+        updated_by="test@example.com",
+        use_case=SecretUseCase.HUGGING_FACE,
+        project_secrets=[],
+    )
+    member_project = Project(id=project_id, name="project-1", description="desc")
+
+    payload = {
+        "name": "test-secret",
+        "scope": "Project",
+        "type": "KubernetesSecret",
+        "useCase": "HuggingFace",
+        "manifest": "apiVersion: v1\nkind: Secret\nmetadata:\n  name: test-secret\ntype: Opaque\ndata:\n  token: dG9rZW4=",
+    }
+
+    with runtime_dependency_overrides(
+        {
+            auth_token_claimset: lambda: {"realm_access": {"roles": []}},
+            get_projects_accessible_to_user: lambda: [member_project],
+        }
+    ):
+        with TestClient(app) as client:
+            response = client.post(f"/v1/projects/{project_id}/secrets", json=payload)
+
+    assert response.status_code == status.HTTP_200_OK
+    mock_validate_project_access.assert_awaited_once()
+    mock_create_project_secret.assert_awaited_once()

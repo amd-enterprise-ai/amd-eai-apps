@@ -2,19 +2,25 @@
 #
 # SPDX-License-Identifier: MIT
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
 from keycloak import KeycloakAdmin
+from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+import api_common.database as common_db
 from api_common.exceptions import ConflictException, NotFoundException, UnhealthyException, ValidationException
+from app.clusters.schemas import ClusterResponse
 from app.messaging.sender import MessageSender
 from app.namespaces.enums import NamespaceStatus
-from app.namespaces.repository import get_namespace_by_project_and_cluster
+from app.namespaces.models import Namespace
+from app.namespaces.repository import get_namespace_by_project_and_cluster, update_namespace_status
 from app.projects.enums import GpuPreemptionPolicy, ProjectStatus
+from app.projects.models import Project
 from app.projects.repository import get_project_by_id, get_project_by_name
 from app.projects.schemas import (
     GpuPreemptionConfig,
@@ -28,6 +34,9 @@ from app.projects.service import (
     create_project,
     delete_project_if_components_deleted,
     delete_project_with_cleanup,
+    get_project_with_users,
+    get_projects_in_cluster,
+    get_projects_in_cluster_with_resource_allocation,
     get_projects_with_resource_allocation,
     get_projects_with_resource_allocation_in_clusters,
     get_submittable_projects,
@@ -36,7 +45,12 @@ from app.projects.service import (
     update_project,
     update_project_status_from_components,
 )
+from app.projects.service import (
+    get_project_by_id as get_project_by_id_from_service,
+)
 from app.quotas.enums import QuotaStatus
+from app.quotas.models import Quota
+from app.quotas.repository import update_quota_status
 from app.quotas.schemas import QuotaBase
 from app.secrets.enums import ProjectSecretStatus, SecretScope, SecretStatus
 from app.secrets.repository import get_secret
@@ -726,6 +740,169 @@ async def test_update_project_status_from_components_success(
 
 
 @pytest.mark.asyncio
+async def test_component_update_does_not_undo_a_delete_committed_after_the_project_was_loaded(
+    db_session: AsyncSession,
+) -> None:
+    env = await factory.create_basic_test_environment(db_session, create_project_quota=True)
+    project = env.project
+    await factory.create_namespace(db_session, env.cluster, project, status=NamespaceStatus.ACTIVE)
+    await db_session.refresh(project, ["quota"])
+    project.quota.status = QuotaStatus.READY
+    # PENDING, not READY: the stale status must differ from the one derived from the components, or an
+    # unfixed update assigns the same value, writes nothing and leaves the stored DELETING untouched.
+    project.status = ProjectStatus.PENDING
+    await db_session.flush()
+
+    # A delete request commits while the message consumer still holds the project it loaded earlier.
+    await db_session.execute(
+        update(Project)
+        .where(Project.id == project.id)
+        .values(status=ProjectStatus.DELETING)
+        .execution_options(synchronize_session=False)
+    )
+    assert project.status == ProjectStatus.PENDING
+
+    await update_project_status_from_components(AsyncMock(spec=KeycloakAdmin), db_session, project)
+
+    await db_session.flush()
+    stored = await db_session.scalar(
+        select(Project.status).where(Project.id == project.id).execution_options(populate_existing=True)
+    )
+    assert stored == ProjectStatus.DELETING
+
+
+async def _wait_until_blocked_by(blocker_pid: int, task: asyncio.Task[None]) -> None:
+    """Return once another backend waits on a lock held by the given backend.
+
+    Observes from its own short transactions: pg_stat_activity is snapshotted per transaction, so asking from
+    the blocker's open transaction would never show the new waiter.
+    """
+    while True:
+        async with common_db.session_maker() as observer:
+            blocked = await observer.scalar(
+                text("SELECT count(*) FROM pg_stat_activity WHERE :blocker = ANY(pg_blocking_pids(pid))"),
+                {"blocker": blocker_pid},
+            )
+        if blocked:
+            return
+        if task.done():
+            task.result()
+            raise AssertionError("reconciliation finished without waiting on the delete")
+        await asyncio.sleep(0.05)
+
+
+@pytest.mark.asyncio
+async def test_component_update_reads_the_project_only_after_an_in_flight_delete_commits(
+    db_session: AsyncSession,
+) -> None:
+    env = await factory.create_basic_test_environment(db_session, create_project_quota=True)
+    project = env.project
+    await factory.create_namespace(db_session, env.cluster, project, status=NamespaceStatus.ACTIVE)
+    await db_session.refresh(project, ["quota"])
+    project.quota.status = QuotaStatus.READY
+    project.status = ProjectStatus.PENDING
+    project_id = project.id
+    await db_session.flush()
+    await db_session.commit()
+    session_maker = common_db.session_maker
+
+    reconciliation_finished = asyncio.Event()
+
+    async def reconcile() -> None:
+        async with session_maker() as session:
+            loaded = await get_project_by_id(session, project_id)
+            await update_project_status_from_components(AsyncMock(spec=KeycloakAdmin), session, loaded)
+            await session.commit()
+        reconciliation_finished.set()
+
+    # A delete has written DELETING but not committed yet when the reconciliation starts.
+    async with session_maker() as delete_session:
+        await delete_session.execute(
+            update(Project).where(Project.id == project_id).values(status=ProjectStatus.DELETING)
+        )
+        delete_pid = await delete_session.scalar(text("SELECT pg_backend_pid()"))
+        reconciliation = asyncio.create_task(reconcile())
+        # Commit the delete only once the reconciliation is waiting on a lock this delete holds, so it cannot
+        # commit first on a slow runner. With the row lock the wait is at the locked read; without it the
+        # reconciliation reads the old status and waits at its write instead, then overwrites DELETING with
+        # the status it derived, which the stored-status assertion below catches.
+        await asyncio.wait_for(_wait_until_blocked_by(delete_pid, reconciliation), timeout=30)
+        assert not reconciliation_finished.is_set()
+        await delete_session.commit()
+
+    await asyncio.wait_for(reconciliation, timeout=30)
+
+    async with session_maker() as session:
+        stored = await session.scalar(select(Project.status).where(Project.id == project_id))
+    assert stored == ProjectStatus.DELETING
+
+
+@pytest.mark.asyncio
+async def test_quota_reconciliation_and_project_finalization_do_not_deadlock(db_session: AsyncSession) -> None:
+    env = await factory.create_basic_test_environment(db_session, create_project_quota=True)
+    project = env.project
+    await factory.create_namespace(db_session, env.cluster, project, status=NamespaceStatus.ACTIVE)
+    await db_session.refresh(project, ["quota"])
+    project.quota.status = QuotaStatus.READY
+    project_id = project.id
+    quota_id = project.quota.id
+    await db_session.flush()
+    await db_session.commit()
+    session_maker = common_db.session_maker
+
+    async def reconcile_quota() -> None:
+        async with session_maker() as session:
+            quota = await session.get(Quota, quota_id)
+            await update_quota_status(session, quota, QuotaStatus.DELETED, "gone", "system")
+            loaded = await get_project_by_id(session, project_id)
+            await update_project_status_from_components(AsyncMock(spec=KeycloakAdmin), session, loaded)
+            await session.commit()
+
+    # Finalization holds the project row first and then writes the quota; the reconciliation must queue
+    # behind the project instead of taking the quota first and waiting for the project, which deadlocks.
+    async with session_maker() as finalize_session:
+        await finalize_session.execute(select(Project.id).where(Project.id == project_id).with_for_update())
+        finalize_pid = await finalize_session.scalar(text("SELECT pg_backend_pid()"))
+        reconciliation = asyncio.create_task(reconcile_quota())
+        await asyncio.wait_for(_wait_until_blocked_by(finalize_pid, reconciliation), timeout=30)
+        await finalize_session.execute(update(Quota).where(Quota.id == quota_id).values(status=QuotaStatus.DELETED))
+        await finalize_session.commit()
+
+    await asyncio.wait_for(reconciliation, timeout=30)
+
+
+@pytest.mark.asyncio
+async def test_namespace_status_update_and_project_delete_do_not_deadlock(db_session: AsyncSession) -> None:
+    env = await factory.create_basic_test_environment(db_session, create_project_quota=True)
+    project = env.project
+    namespace = await factory.create_namespace(db_session, env.cluster, project, status=NamespaceStatus.ACTIVE)
+    project_id = project.id
+    namespace_id = namespace.id
+    await db_session.commit()
+    session_maker = common_db.session_maker
+
+    async def report_namespace_status() -> None:
+        async with session_maker() as session:
+            loaded = await session.get(Namespace, namespace_id)
+            await update_namespace_status(session, loaded, NamespaceStatus.TERMINATING, "gone", "system")
+            await session.commit()
+
+    # A delete holds the project row and then writes the namespace; the status writer must queue behind the
+    # project instead of writing the namespace first and then waiting for the project.
+    async with session_maker() as delete_session:
+        await delete_session.execute(select(Project.id).where(Project.id == project_id).with_for_update())
+        delete_pid = await delete_session.scalar(text("SELECT pg_backend_pid()"))
+        status_writer = asyncio.create_task(report_namespace_status())
+        await asyncio.wait_for(_wait_until_blocked_by(delete_pid, status_writer), timeout=30)
+        await delete_session.execute(
+            update(Namespace).where(Namespace.id == namespace_id).values(status=NamespaceStatus.TERMINATING)
+        )
+        await delete_session.commit()
+
+    await asyncio.wait_for(status_writer, timeout=30)
+
+
+@pytest.mark.asyncio
 async def test_update_project_status_from_components_namespace_not_found(db_session: AsyncSession) -> None:
     """Test update when namespace is not found."""
     env = await factory.create_basic_test_environment(db_session)
@@ -1149,3 +1326,155 @@ async def test_update_project_no_namespace_update_when_preemption_unchanged(db_s
     # Only the quota message — no namespace update
     assert mock_message_sender.enqueue.call_count == 1
     assert mock_message_sender.enqueue.call_args.args[1].message_type != "project_namespace_update"
+
+
+@pytest.mark.asyncio
+async def test_get_projects_in_cluster_service(db_session: AsyncSession) -> None:
+    env = await factory.create_basic_test_environment(db_session, create_project_quota=True)
+    project2 = await factory.create_project(db_session, env.cluster, name="project-2")
+    await factory.create_quota(db_session, env.cluster, project2)
+
+    result = await get_projects_in_cluster(db_session, ClusterResponse.model_validate(env.cluster))
+
+    project_ids = {project.id for project in result.data}
+    assert env.project.id in project_ids
+    assert project2.id in project_ids
+
+
+@pytest.mark.asyncio
+async def test_get_projects_in_cluster_with_resource_allocation(db_session: AsyncSession) -> None:
+    env = await factory.create_basic_test_environment(db_session, create_project_quota=True)
+    await factory.create_cluster_node(
+        db_session, env.cluster, name="node-1", gpu_count=2, is_ready=True, status="Ready"
+    )
+
+    result = await get_projects_in_cluster_with_resource_allocation(db_session, env.cluster)
+
+    assert len(result.data) == 1
+    assert result.data[0].id == env.project.id
+    assert result.data[0].cluster.id == env.cluster.id
+
+
+@pytest.mark.asyncio
+@patch("app.projects.service.get_users_in_role")
+@patch("app.projects.service.get_group_members")
+async def test_get_project_with_users_merges_active_and_invited_members(
+    mock_get_group_members: AsyncMock,
+    mock_get_users_in_role: AsyncMock,
+    db_session: AsyncSession,
+) -> None:
+    env = await factory.create_basic_test_environment(db_session, create_project_quota=True)
+    active_user = await factory.create_user(
+        db_session,
+        email="active@example.com",
+        keycloak_user_id="kc-active",
+    )
+    invited_user = await factory.create_user(
+        db_session,
+        email="invited@example.com",
+        keycloak_user_id="kc-invited",
+    )
+    await db_session.refresh(env.project, ["quota", "cluster"])
+
+    mock_get_group_members.return_value = [
+        {"id": "kc-active", "firstName": "Ada", "lastName": "Lovelace"},
+        {"id": "kc-invited"},
+    ]
+    mock_get_users_in_role.return_value = [{"id": "kc-active"}]
+
+    result = await get_project_with_users(AsyncMock(spec=KeycloakAdmin), db_session, env.project)
+
+    assert len(result.users) == 1
+    assert result.users[0].id == active_user.id
+    assert len(result.invited_users) == 1
+    assert result.invited_users[0].id == invited_user.id
+
+
+@pytest.mark.asyncio
+async def test_get_project_by_id_service_raises_not_found(db_session: AsyncSession) -> None:
+    with pytest.raises(NotFoundException, match="not found"):
+        await get_project_by_id_from_service(db_session, uuid4())
+
+
+@pytest.mark.asyncio
+async def test_get_project_by_id_service_returns_project(db_session: AsyncSession) -> None:
+    env = await factory.create_basic_test_environment(db_session)
+
+    result = await get_project_by_id_from_service(db_session, env.project.id)
+
+    assert result.id == env.project.id
+
+
+@pytest.mark.asyncio
+@patch("app.projects.service.logger.warning")
+@patch("app.projects.service.delete_group", side_effect=RuntimeError("keycloak down"))
+async def test_delete_project_if_components_deleted_handles_keycloak_error(
+    _mock_delete_group: AsyncMock,
+    mock_logger_warning: MagicMock,
+    db_session: AsyncSession,
+) -> None:
+    env = await factory.create_basic_test_environment(db_session)
+    project, quota = await factory.create_project_with_quota(
+        db_session, env.cluster, project_name="delete-with-kc-error"
+    )
+    project.status = ProjectStatus.DELETING
+    quota.status = QuotaStatus.DELETED
+    namespace = MagicMock(status=NamespaceStatus.DELETED)
+
+    deleted = await delete_project_if_components_deleted(
+        AsyncMock(spec=KeycloakAdmin), db_session, project, quota, namespace
+    )
+
+    assert deleted is True
+    assert await get_project_by_id(db_session, project.id) is None
+    mock_logger_warning.assert_called_once()
+
+
+@pytest.mark.asyncio
+@patch("app.projects.service.get_users_in_role", return_value=[])
+@patch("app.projects.service.get_group_members", return_value=[{"id": "kc-unknown"}])
+@patch("app.projects.service.is_keycloak_user_active", return_value=False)
+@patch("app.projects.service.is_keycloak_user_inactive", return_value=False)
+async def test_get_project_with_users_ignores_unknown_member_state(
+    _mock_inactive: MagicMock,
+    _mock_active: MagicMock,
+    _mock_get_group_members: AsyncMock,
+    _mock_get_users_in_role: AsyncMock,
+    db_session: AsyncSession,
+) -> None:
+    env = await factory.create_basic_test_environment(db_session, create_project_quota=True)
+    unknown_user = await factory.create_user(
+        db_session,
+        email="unknown-state@example.com",
+        keycloak_user_id="kc-unknown",
+    )
+    await db_session.refresh(env.project, ["quota", "cluster"])
+
+    result = await get_project_with_users(AsyncMock(spec=KeycloakAdmin), db_session, env.project)
+
+    assert unknown_user.id not in {user.id for user in result.users}
+    assert unknown_user.id not in {user.id for user in result.invited_users}
+    assert result.users == []
+    assert result.invited_users == []
+
+
+@pytest.mark.asyncio
+@patch("app.projects.service.recalculate_storage_status")
+@patch("app.projects.service.recalculate_organization_secret_status")
+@patch("app.projects.service.delete_project")
+@patch("app.projects.service.get_storages_for_project", return_value=[])
+@patch("app.projects.service.get_secrets_for_project")
+async def test_delete_project_with_cleanup_skips_non_org_secrets(
+    mock_get_secrets: AsyncMock,
+    _mock_get_storages: AsyncMock,
+    _mock_delete_project: AsyncMock,
+    mock_recalc_org_secret: AsyncMock,
+    _mock_recalc_storage: AsyncMock,
+    db_session: AsyncSession,
+) -> None:
+    env = await factory.create_basic_test_environment(db_session)
+    mock_get_secrets.return_value = [MagicMock()]  # Not an OrganizationScopedSecret instance.
+
+    await delete_project_with_cleanup(db_session, env.project)
+
+    mock_recalc_org_secret.assert_not_called()

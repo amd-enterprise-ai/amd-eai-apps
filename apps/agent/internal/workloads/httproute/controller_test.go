@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	agent "github.com/silogen/agent/internal/common"
 	"github.com/stretchr/testify/assert"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -36,6 +37,7 @@ func createTestHTTPRoute(name, namespace string, labels map[string]string) *gate
 
 func TestReconcile_AddsFinalizer(t *testing.T) {
 	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
 	_ = gatewayv1.Install(scheme)
 
 	httpRoute := createTestHTTPRoute("test-httproute", "test-namespace", map[string]string{
@@ -61,6 +63,7 @@ func TestReconcile_AddsFinalizer(t *testing.T) {
 
 func TestReconcile_HandlesDeletion(t *testing.T) {
 	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
 	_ = gatewayv1.Install(scheme)
 
 	workloadID := uuid.New()

@@ -95,7 +95,8 @@ Admin removes an invited user from the platform
     ...                invitation disappears from the invited users list.
     [Tags]    ui    airm    users    delete
 
-    Given a non-admin user exists on the users page
+    Given a ready project with user access exists
+    And a non-admin user exists on the users page
     And an admin user is on the users page
     When the user removes the invited user and confirms
     Then the invited user is no longer listed
@@ -105,7 +106,8 @@ Admin cancels a pending invitation
     ...                invitation is removed from the invited users list.
     [Tags]    ui    airm    users    invite    cancel
 
-    Given a pending invitation exists
+    Given a ready project with user access exists
+    And a pending invitation exists
     And an admin user is on the users page
     When the admin cancels the invitation
     Then the invitation is removed from the invited users list
@@ -113,9 +115,23 @@ Admin cancels a pending invitation
 Admin resends an invitation
     [Documentation]    Verify that an admin can resend a pending invitation
     ...                and the action is confirmed.
-    [Tags]    ui    airm    users    invite    resend
+    [Tags]    ui    airm    users    invite    resend    smtp
 
-    Given a pending invitation exists
+    Given the organization has email sending enabled
+    And a ready project with user access exists
+    And a pending invitation exists
     And an admin user is on the users page
     When the admin resends the invitation
     Then the invitation status is updated
+
+Admin is not offered resend when email sending is disabled
+    [Documentation]    Verify that an admin cannot resend an invitation when the organization
+    ...                has no way to send email.
+    [Tags]    ui    airm    users    invite    resend    no-smtp
+
+    Given the organization has email sending disabled
+    And a ready project with user access exists
+    And a pending invitation exists
+    And an admin user is on the users page
+    When the admin opens the actions of the invitation
+    Then resending the invitation is not offered

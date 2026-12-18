@@ -17,7 +17,7 @@ from api_common.schemas import QueryParam
 from ..common_responses import PROJECT_ACCESS_RESPONSES
 from ..minio import MinioClient, get_minio_client
 from ..projects.security import ensure_access_to_project
-from .config import MAX_FILE_SIZE_MB
+from .config import MAX_DATASET_NAME_LENGTH, MAX_FILE_SIZE_MB
 from .models import DatasetType
 from .schemas import DatasetResponse, DatasetsList, ListDatasetsQuery
 from .service import (
@@ -62,6 +62,7 @@ router = APIRouter(tags=["Datasets"])
 async def upload_dataset(
     name: str = Form(
         ...,
+        max_length=MAX_DATASET_NAME_LENGTH,
         description="The name for the dataset (unique within the project).",
         examples=["imdb-sentiment-v1"],
     ),
@@ -77,7 +78,7 @@ async def upload_dataset(
     ),
     jsonl: UploadFile = File(..., description="The JSONL file to upload"),
     author: str = Depends(get_user_email),
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_session, scope="function"),
     minio_client: MinioClient = Depends(get_minio_client),
     project: str = Depends(ensure_access_to_project),
 ) -> DatasetResponse:
@@ -117,7 +118,7 @@ async def upload_dataset(
 )
 async def get_datasets(
     query: QueryParam[ListDatasetsQuery],
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_session, scope="function"),
     minio_client: MinioClient = Depends(get_minio_client),
     project: str = Depends(ensure_access_to_project),
 ) -> DatasetsList:
@@ -160,7 +161,7 @@ async def get_datasets(
 )
 async def get_dataset(
     dataset_id: UUID,
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_session, scope="function"),
     minio_client: MinioClient = Depends(get_minio_client),
     project: str = Depends(ensure_access_to_project),
 ) -> DatasetResponse:
@@ -187,7 +188,7 @@ async def get_dataset(
 )
 async def download_dataset(
     dataset_id: UUID,
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_session, scope="function"),
     minio_client: MinioClient = Depends(get_minio_client),
     project: str = Depends(ensure_access_to_project),
 ) -> StreamingResponse:
@@ -215,7 +216,7 @@ async def download_dataset(
 )
 async def delete_dataset_endpoint(
     dataset_id: UUID,
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_session, scope="function"),
     minio_client: MinioClient = Depends(get_minio_client),
     project: str = Depends(ensure_access_to_project),
 ) -> None:

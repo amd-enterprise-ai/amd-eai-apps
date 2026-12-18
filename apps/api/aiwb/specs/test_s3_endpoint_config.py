@@ -45,6 +45,13 @@ def test_default_uses_a_pathless_endpoint_and_separate_default_bucket(monkeypatc
     assert helper._MINIO_BUCKET == "default-bucket"
 
 
+def test_empty_bucket_url_falls_back_to_the_in_cluster_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An unset CI variable arrives as an empty string and must not replace the default."""
+    helper = _load_helper(monkeypatch, AIWB_SPECS_S3_BUCKET_URL="")
+
+    assert helper._MINIO_ENDPOINT == "filer-s3.seaweedfs-instance.svc.cluster.local:80"
+
+
 def test_bucket_url_may_override_the_bucket_via_a_path(monkeypatch: pytest.MonkeyPatch) -> None:
     """An explicit path is honoured, but one is not required by the endpoint contract."""
     helper = _load_helper(monkeypatch, AIWB_SPECS_S3_BUCKET_URL="https://store.example:9443/other-bucket")
@@ -149,3 +156,28 @@ def test_endpoint_override_accepts_only_an_origin(
     helper = _load_helper(monkeypatch, AIWB_SPECS_MINIO_ENDPOINT=endpoint)
     assert helper._MINIO_ENDPOINT == expected
     assert helper._MINIO_SECURE is secure
+
+
+@pytest.mark.parametrize(
+    ("resource", "env_var", "default"),
+    [
+        (
+            "apps/api/aiwb/specs/resources/aiwb_storages.resource",
+            "AIWB_SPECS_S3_BUCKET_URL",
+            "http://filer-s3.seaweedfs-instance.svc.cluster.local:80",
+        ),
+        (
+            "apps/api/airm/specs/resources/airm_storage.resource",
+            "AIRM_SPECS_S3_BUCKET_URL",
+            "http://filer-s3.seaweedfs-instance.svc.cluster.local:80/default-bucket",
+        ),
+    ],
+)
+def test_resource_bucket_url_default_treats_an_empty_variable_as_unset(
+    resource: str, env_var: str, default: str
+) -> None:
+    """Robot's %{NAME=default} keeps an empty value, so each resource needs an explicit empty check on its own variable."""
+    text = (Path(__file__).resolve().parents[4] / resource).read_text(encoding="utf-8")
+
+    assert f"%{{{env_var}=" not in text
+    assert f"${{{{ os.environ.get('{env_var}') or '{default}' }}}}" in text

@@ -8,6 +8,7 @@ from uuid import uuid4
 
 import pytest
 import yaml
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from api_common.exceptions import ValidationException
 from api_common.secrets import SecretUseCase
@@ -18,10 +19,11 @@ from app.secrets import utils as packgeUtils
 from app.secrets.constants import PROJECT_SECRET_ID_LABEL, PROJECT_SECRET_SCOPE_LABEL, PROJECT_SECRET_USE_CASE_LABEL
 from app.secrets.enums import ProjectSecretStatus, SecretKind, SecretScope, SecretStatus
 from app.secrets.messaging import ExternalSecretManifest, KubernetesSecretManifest
-from app.secrets.models import OrganizationScopedSecret, OrganizationSecretAssignment
+from app.secrets.models import OrganizationScopedSecret, OrganizationSecretAssignment, ProjectScopedSecret
 from app.secrets.schemas import BaseSecretIn
 from app.secrets.utils import (
     build_project_secret_response,
+    build_secret_response,
     calculate_assignment_changes,
     parse_manifest_yaml_to_model,
     publish_project_secret_creation_message,
@@ -32,6 +34,17 @@ from app.secrets.utils import (
     validate_and_patch_secret_manifest,
 )
 from app.utilities.messaging import KubernetesMetadata
+from tests import factory  # type: ignore[attr-defined]
+
+
+def test_kubernetes_secret_manifest_rejects_invalid_api_version() -> None:
+    with pytest.raises(ValueError, match="apiVersion must be 'v1'"):
+        KubernetesSecretManifest(
+            apiVersion="v2",
+            kind="Secret",
+            metadata=KubernetesMetadata(name="my-secret"),
+            data={"key": "value"},
+        )
 
 
 def test_removes_namespace_from_metadata():
@@ -422,6 +435,40 @@ spec:
     assert result.metadata.labels[PROJECT_SECRET_USE_CASE_LABEL] == "s3"
 
 
+def test_load_single_manifest_rejects_multiple_documents() -> None:
+    manifest_yaml = """
+apiVersion: v1
+kind: Secret
+metadata:
+  name: one
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: two
+"""
+
+    with pytest.raises(ValidationException, match="Expected 1 manifest, but got 2"):
+        packgeUtils._load_single_manifest(manifest_yaml)
+
+
+def test_load_single_manifest_rejects_non_dict_manifest() -> None:
+    with pytest.raises(ValidationException, match="Manifest is malformed"):
+        packgeUtils._load_single_manifest("- just-a-list-item")
+
+
+def test_validate_kubernetes_secret_manifest_raises_wrapped_error() -> None:
+    invalid_manifest = """
+apiVersion: v1
+kind: ExternalSecret
+metadata:
+  name: not-a-secret
+"""
+
+    with pytest.raises(Exception, match="Invalid Kubernetes Secret manifest"):
+        packgeUtils.validate_kubernetes_secret_manifest(invalid_manifest)
+
+
 # Tests for calculate_assignment_changes
 
 
@@ -495,6 +542,63 @@ def test_calculate_assignment_changes_empty_new():
 
     assert to_add == set()
     assert to_remove == {1, 2, 3}
+
+
+@pytest.mark.asyncio
+async def test_build_secret_response_handles_project_scoped_secret(db_session: AsyncSession) -> None:
+    env = await factory.create_basic_test_environment(db_session)
+    secret = await factory.create_project_scoped_secret(
+        db_session,
+        env.project,
+        name="project-secret",
+        secret_type=SecretKind.KUBERNETES_SECRET.value,
+        secret_status=SecretStatus.SYNCED.value,
+    )
+
+    response = build_secret_response(secret)
+
+    assert response.id == secret.id
+    assert len(response.project_secrets) == 1
+
+
+def test_validate_and_patch_secret_manifest_skips_scope_label_when_scope_missing() -> None:
+    secret_in = Mock(spec=BaseSecretIn)
+    secret_in.name = "test-secret"
+    secret_in.type = SecretKind.KUBERNETES_SECRET
+    secret_in.scope = None
+    secret_in.use_case = None
+    secret_in.manifest = """
+apiVersion: v1
+kind: Secret
+metadata:
+  name: test-secret
+type: Opaque
+data:
+  key: dmFsdWU=
+"""
+
+    result = validate_and_patch_secret_manifest(secret_in)
+
+    assert isinstance(result, KubernetesSecretManifest)
+    assert result.metadata.labels is None or PROJECT_SECRET_SCOPE_LABEL not in result.metadata.labels
+
+
+def test_build_project_secret_response_skips_project_scoped_secret_for_other_project() -> None:
+    target_project = Project(id=uuid4(), name="target-project")
+    other_project_secret = ProjectScopedSecret(
+        id=uuid4(),
+        project_id=uuid4(),
+        name="other-project-secret",
+        type=SecretKind.KUBERNETES_SECRET,
+        scope=SecretScope.PROJECT,
+        status=SecretStatus.SYNCED,
+        created_by="user@example.com",
+        updated_by="user@example.com",
+    )
+
+    result = build_project_secret_response([other_project_secret], target_project)
+
+    assert result.data == []
 
 
 # Tests for message publishing functions

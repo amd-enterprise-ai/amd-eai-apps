@@ -1,0 +1,12 @@
+{
+  "get pods -A -l app.kubernetes.io/name in (metrics-exporter,device-metrics-exporter) -o json": [
+    0,
+    "{\"items\": []}",
+    ""
+  ],
+  "get nodes -o json": [
+    0,
+    "{\"items\": [{\"metadata\": {\"labels\": {}}, \"status\": {\"capacity\": {\"cpu\": \"64\"}, \"allocatable\": {\"cpu\": \"64\"}}}]}",
+    ""
+  ]
+}

@@ -91,14 +91,21 @@ class Workload:
 
     @property
     def chart_name(self) -> str | None:
-        """Chart name from metadata."""
+        """Chart name from Chart.yaml, which AIWB looks charts up by.
+
+        Taken from Chart.yaml rather than the metadata id so the registered name matches the
+        name the chart is published under, which upstream enforces as the aiworkload- prefix.
+        """
+        chart_file = self.chart_path / "Chart.yaml"
+        if not chart_file.exists():
+            return None
         try:
-            if self.metadata:
-                return self.metadata.id
+            chart = yaml.safe_load(chart_file.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, yaml.YAMLError) as e:
+            logger.error(f"Unreadable Chart.yaml at {chart_file}: {e}")
             return None
-        except Exception as e:
-            logger.exception(f"Error getting chart name: {e}")
-            return None
+        name = chart.get("name") if isinstance(chart, dict) else None
+        return name.strip() if isinstance(name, str) and name.strip() else None
 
     @property
     def type(self) -> str | None:

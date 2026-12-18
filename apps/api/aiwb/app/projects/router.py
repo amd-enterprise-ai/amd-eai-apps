@@ -12,7 +12,7 @@ from api_common.schemas import ListResponse, QueryParam
 
 from ..aims.crds import AIMProfileResource
 from ..aims.service import get_aim_profile, list_aim_profiles
-from ..common_responses import PROJECT_ACCESS_RESPONSES
+from ..common_responses import EXTERNAL_SERVICE_RESPONSES, PROJECT_ACCESS_RESPONSES
 from ..custom_models.constants import DEFAULT_PROFILE_ALIAS
 from ..custom_models.schemas import (
     BaseImageRuntimeProfileOptions,
@@ -86,8 +86,8 @@ async def list_projects(
     summary="Get runtime profile options for custom model onboarding",
     description=dedent("""
         Return the runtime options a custom (BYOM) model will support in this
-        project, derived from the namespace base-image model's base-role
-        AIMProfiles.
+        project, derived from the base-role AIMProfiles of every base-image
+        model in the namespace.
 
         A custom model inherits its runtime matrix from the base model, so the
         onboard wizard offers and presets these accelerator/precision/count
@@ -99,7 +99,10 @@ async def list_projects(
         `combinations` carries the emitted four-axis tuples (acceleratorModel,
         acceleratorCount, precision, metric); a create/update must resolve to one
         base profile, so clients narrow their selectors to reachable combinations
-        rather than offering a cartesian product the base never emits.
+        rather than offering a cartesian product the base never emits. The
+        matrix is the union across base models: a tuple that only one base
+        resolves uniquely is offered, and a create/update for a model of a base
+        where it is ambiguous is rejected with 400.
     """),
     responses=PROJECT_ACCESS_RESPONSES,
 )
@@ -132,6 +135,7 @@ async def get_runtime_profile_options_endpoint(
     """),
     responses={
         **PROJECT_ACCESS_RESPONSES,
+        **EXTERNAL_SERVICE_RESPONSES,
         404: {"description": "No AIMClusterModel found for the selected base image."},
         422: {"description": "imageRepository and imageTag are required."},
     },
@@ -170,7 +174,7 @@ async def get_runtime_profile_options_for_base_image_endpoint(
         Returns 200 + empty `data` when no profiles match; 404 is reserved
         for project-access failures.
     """),
-    responses=PROJECT_ACCESS_RESPONSES,
+    responses={**PROJECT_ACCESS_RESPONSES, **EXTERNAL_SERVICE_RESPONSES},
 )
 async def list_project_profiles_endpoint(
     query: QueryParam[ListInferenceProfilesQuery],
@@ -230,6 +234,7 @@ async def get_project_profile_endpoint(
     description="List all models that were onboarded into the project via the preview endpoint.",
     responses={
         403: {"description": "User does not have access to the project"},
+        **EXTERNAL_SERVICE_RESPONSES,
     },
 )
 async def list_custom_models_endpoint(
@@ -265,6 +270,7 @@ async def list_custom_models_endpoint(
     """),
     responses={
         **PROJECT_ACCESS_RESPONSES,
+        **EXTERNAL_SERVICE_RESPONSES,
         404: {"description": "No custom model with that name exists in the project"},
     },
 )
@@ -475,7 +481,7 @@ async def update_custom_model_profile_endpoint(
     # engine-owned Default fails at the request boundary with the contract's 422.
     if profile == DEFAULT_PROFILE_ALIAS:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=(
                 "The Default profile cannot be edited here; change it through the model settings "
                 "(PATCH /projects/{project}/models/{model_name})."
@@ -549,7 +555,7 @@ async def delete_custom_model_profile_endpoint(
     except DefaultProfileImmutableError as exc:
         # The Default is engine-reconciled and undeletable; surface it as an
         # unprocessable request (422) distinct from a malformed one (400).
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=exc.message) from exc
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=exc.message) from exc
 
 
 @router.post(
@@ -562,16 +568,27 @@ async def delete_custom_model_profile_endpoint(
 
         The copied model carries the same source identity/runtime settings and
         receives a new display name derived from the source with a `-copy`
-        suffix. Copy is refused (409) when that runtime image conflicts with
-        the shared base model already provisioned for the family in this project.
+        suffix. Copy is refused (409) when that runtime image is a different tag
+        of a family whose shared base model is in use in this project: a
+        model or profile set is built on it or a deployment serves it. An unused base is
+        repointed to the copied image instead.
     """),
     responses={
         **PROJECT_ACCESS_RESPONSES,
+        **EXTERNAL_SERVICE_RESPONSES,
         404: {"description": "No custom model with that name exists in the project"},
         409: {
             "description": (
-                "The source model's runtime image conflicts with the shared base "
-                "model already provisioned for that family in the project."
+                "The source model's runtime image is a different tag of a family whose "
+                "shared base model is in use in the project, or a concurrent onboard moved that base "
+                "to another tag while the copy was created. The detail names the blocker."
+            )
+        },
+        500: {
+            "description": (
+                "A model in the project cannot be read, so whether the family's shared base "
+                "model is in use cannot be determined. The detail names the model a cluster "
+                "administrator must repair or remove."
             )
         },
     },
@@ -666,9 +683,11 @@ async def preview_model_source_endpoint(
         stale or forged preview payload fails before any CR or S3 mirror is
         written. Re-submitting the same form — same `(displayName, modelId)`
         and the same runtime `image` — is idempotent and safe. A different
-        tag of a runtime family already provisioned in the project is refused
-        (409) so the shared base-model CR is not silently repointed. Change
-        only this model's container image with `PATCH /projects/{project}/models/{model_name}`.
+        tag of a runtime family is refused (409) while the family's shared
+        base model is in use — a model or profile set is built on it or a deployment
+        serves it — so it is not silently repointed under them. An unused base
+        is repointed to the selected tag. Change only this model's container
+        image with `PATCH /projects/{project}/models/{model_name}`.
 
         When `customProfile` is supplied it is written verbatim to
         `AIMModel.spec.profiles.overrides`; aim-engine bakes those values into
@@ -701,16 +720,26 @@ async def preview_model_source_endpoint(
         409: {
             "description": (
                 "A custom model with the same display name already exists in the project "
-                "with a different source, or the requested runtime image conflicts with "
-                "the shared base model already provisioned for that family. Choose a "
-                "different name, keep the existing runtime tag, or PATCH this model's image."
+                "with a different source, or the requested runtime image is a different tag "
+                "of a family whose shared base model is in use in the project (the detail "
+                "names the blocker), or a concurrent onboard moved that base to another tag "
+                "while this one ran. Choose a different name, keep the existing runtime tag, "
+                "PATCH this model's image, or retry the onboard."
+            )
+        },
+        500: {
+            "description": (
+                "A model in the project cannot be read, so whether the family's shared base "
+                "model is in use cannot be determined. The detail names the model a cluster "
+                "administrator must repair or remove."
             )
         },
         502: {
             "description": (
                 "Upstream failure: contacting Hugging Face Hub for re-verification "
                 "(timeout, network error, 5xx, oversized or unparseable response), "
-                "applying the AIMModel CR, or uploading the S3 manifest mirror."
+                "checking whether the family's shared base model is in use, applying "
+                "the AIMModel CR, or uploading the S3 manifest mirror."
             )
         },
     },

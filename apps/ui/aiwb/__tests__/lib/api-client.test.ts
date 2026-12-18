@@ -3,7 +3,10 @@
 // SPDX-License-Identifier: MIT
 
 import { describe, it, expect } from 'vitest';
-import { getApiClientErrorMessage } from '@/lib/api-client';
+import {
+  getApiClientErrorMessage,
+  readErrorBodyMessage,
+} from '@/lib/api-client';
 
 describe('getApiClientErrorMessage', () => {
   // openapi-fetch has already drained the body, so the response body is
@@ -62,4 +65,26 @@ describe('getApiClientErrorMessage', () => {
       'An unknown error occurred',
     );
   });
+});
+
+describe('readErrorBodyMessage', () => {
+  it.each([
+    ['a string', 'boom', 'boom'],
+    ['the API detail envelope', { detail: 'from detail' }, 'from detail'],
+    ['a nested message', { error: { message: 'nested' } }, 'nested'],
+  ])('reads %s', (_label, body, message) => {
+    expect(readErrorBodyMessage(body)).toBe(message);
+  });
+
+  it.each([
+    ['nothing', undefined],
+    ['an empty string', ''],
+    ['an object without a reason', { foo: 1 }],
+    ['an unusable nested message', { error: { message: null } }],
+  ])(
+    'reports no message for %s, leaving the fallback to the caller',
+    (_label, body) => {
+      expect(readErrorBodyMessage(body)).toBeUndefined();
+    },
+  );
 });

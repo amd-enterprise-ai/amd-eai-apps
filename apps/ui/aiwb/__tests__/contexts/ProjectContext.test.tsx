@@ -47,6 +47,7 @@ vi.mock('@amdenterpriseai/hooks', () => ({
 }));
 
 import { ProjectProvider, useProject } from '@/contexts/ProjectContext';
+import { getAppConfig } from '@/lib/app/app-config';
 
 const createWrapper = () => {
   const queryClient = new QueryClient({
@@ -68,6 +69,51 @@ const waitForProjectsLoaded = async (result: {
 };
 
 describe('ProjectContext', () => {
+  describe('install configuration', () => {
+    it('keeps API-key management off until the configuration has loaded', async () => {
+      const { result } = renderHook(() => useProject(), {
+        wrapper: createWrapper(),
+      });
+
+      expect(result.current.isAppConfigLoading).toBe(true);
+      expect(result.current.apiKeysManagementEnabled).toBe(false);
+
+      await waitFor(() => {
+        expect(result.current.isAppConfigLoading).toBe(false);
+      });
+    });
+
+    it('takes API-key management from the loaded configuration', async () => {
+      vi.mocked(getAppConfig).mockResolvedValueOnce({
+        isStandaloneMode: false,
+        defaultNamespace: null,
+        apiKeysManagementEnabled: true,
+        aiGatewayEnabled: true,
+      });
+
+      const { result } = renderHook(() => useProject(), {
+        wrapper: createWrapper(),
+      });
+
+      await waitFor(() => {
+        expect(result.current.apiKeysManagementEnabled).toBe(true);
+      });
+    });
+
+    it('keeps API-key management off, and stops loading, when the configuration cannot be fetched', async () => {
+      vi.mocked(getAppConfig).mockRejectedValueOnce(new Error('unavailable'));
+
+      const { result } = renderHook(() => useProject(), {
+        wrapper: createWrapper(),
+      });
+
+      await waitFor(() => {
+        expect(result.current.isAppConfigLoading).toBe(false);
+      });
+      expect(result.current.apiKeysManagementEnabled).toBe(false);
+    });
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
     mockRouter.query = {};

@@ -14,7 +14,7 @@ Library             TestPrefix
 
 *** Variables ***
 @{CREATED_AIWB_STORAGE_NAMES}    # Track created storage configmaps for cleanup
-${AIWB_E2E_S3_BUCKET_URL}        %{AIWB_SPECS_S3_BUCKET_URL=http://filer-s3.seaweedfs-instance.svc.cluster.local:80}
+${AIWB_E2E_S3_BUCKET_URL}        ${{ os.environ.get('AIWB_SPECS_S3_BUCKET_URL') or 'http://filer-s3.seaweedfs-instance.svc.cluster.local:80' }}
 
 
 *** Keywords ***

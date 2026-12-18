@@ -15,6 +15,7 @@ import {
 import { APIRequestError } from '@amdenterpriseai/utils/app';
 import { fetchProjectWorkloadMetrics } from '@/lib/app/projects';
 import { resolveAIMServiceDisplay } from '@/lib/app/aims';
+import { listCustomModels } from '@/lib/app/custom-models';
 import {
   deleteInferenceDeployment,
   getInferenceModel,
@@ -28,9 +29,10 @@ import {
   AIM_CANONICAL_NAME_ANNOTATION,
   NAMESPACE_AIM_MODEL_LABEL,
 } from '@/types/aims';
-import type { AIMService } from '@/types/aims';
+import type { AggregatedAIM, AIMService } from '@/types/aims';
 
 import wrapper from '@/__tests__/ProviderWrapper';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { Mock, vi } from 'vitest';
 
 const mockUseCustomProfileDeployments = vi.hoisted(() =>
@@ -64,6 +66,11 @@ vi.mock('@/lib/app/aims', async (importOriginal) => ({
   resolveAIMServiceDisplay: vi.fn(),
 }));
 
+vi.mock('@/lib/app/custom-models', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/app/custom-models')>()),
+  listCustomModels: vi.fn().mockResolvedValue([]),
+}));
+
 vi.mock('@/lib/app/inference', () => ({
   getInferenceModel: vi.fn(),
   listAllInferenceDeployments: vi.fn(),
@@ -82,13 +89,15 @@ vi.mock('next/router', () => ({
   }),
 }));
 
+const { mockToastError } = vi.hoisted(() => ({ mockToastError: vi.fn() }));
+
 vi.mock('@amdenterpriseai/hooks', async (importOriginal) => ({
   __esModule: true,
   ...(await importOriginal()),
   useSystemToast: () => ({
     toast: {
       success: vi.fn(),
-      error: vi.fn(),
+      error: mockToastError,
     },
   }),
 }));
@@ -212,6 +221,106 @@ describe('NamespaceWorkloadsTable', () => {
     });
   });
 
+  it('tells the user deployment details are missing when deployments cannot be read', async () => {
+    mockListInferenceDeployments.mockRejectedValue(new Error('Bad Gateway'));
+
+    await act(async () => {
+      render(<NamespaceWorkloadsTable namespace="test-ns" />, { wrapper });
+    });
+
+    await waitFor(() => {
+      expect(mockToastError).toHaveBeenCalledWith(
+        'notifications.deployments.error',
+      );
+    });
+    expect(screen.getByText('Regular Workload')).toBeInTheDocument();
+  });
+
+  it('warns once, not on every failed refetch, during a sustained outage', async () => {
+    mockListInferenceDeployments.mockRejectedValue(new Error('Bad Gateway'));
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const clientWrapper = ({ children }: { children: React.ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+
+    await act(async () => {
+      render(<NamespaceWorkloadsTable namespace="test-ns" />, {
+        wrapper: clientWrapper,
+      });
+    });
+    await waitFor(() => {
+      expect(mockToastError).toHaveBeenCalledTimes(1);
+    });
+
+    const callsBefore = mockListInferenceDeployments.mock.calls.length;
+    await act(async () => {
+      await queryClient.refetchQueries({
+        queryKey: ['namespace', 'test-ns', 'aim-services'],
+      });
+    });
+    expect(mockListInferenceDeployments.mock.calls.length).toBeGreaterThan(
+      callsBefore,
+    );
+    expect(mockToastError).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps warning that deployment details are unavailable until they can be read again', async () => {
+    mockListInferenceDeployments.mockRejectedValue(new Error('Bad Gateway'));
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const clientWrapper = ({ children }: { children: React.ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+
+    await act(async () => {
+      render(<NamespaceWorkloadsTable namespace="test-ns" />, {
+        wrapper: clientWrapper,
+      });
+    });
+    expect(
+      await screen.findByTestId('deployments-unavailable-alert'),
+    ).toBeInTheDocument();
+
+    mockListInferenceDeployments.mockResolvedValue([]);
+    await act(async () => {
+      await queryClient.refetchQueries({
+        queryKey: ['namespace', 'test-ns', 'aim-services'],
+      });
+    });
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId('deployments-unavailable-alert'),
+      ).not.toBeInTheDocument();
+    });
+  });
+
+  it('offers no chat or connect action for an AIM service whose details could not be read', async () => {
+    mockListInferenceDeployments.mockRejectedValue(new Error('Bad Gateway'));
+
+    await act(async () => {
+      render(<NamespaceWorkloadsTable namespace="test-ns" />, { wrapper });
+    });
+    await waitFor(() => {
+      expect(screen.getByText('AIM Service')).toBeInTheDocument();
+    });
+
+    const aimRow = screen
+      .getAllByRole('row')
+      .find((r) => r.textContent?.includes('AIM Service'));
+    await act(async () => {
+      fireEvent.click(
+        within(aimRow!).getByRole('button', { name: 'list.actions.label' }),
+      );
+    });
+
+    await screen.findByTestId('logs');
+    expect(screen.queryByTestId('chat')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('connect')).not.toBeInTheDocument();
+  });
+
   it('navigates to workload details when details action is clicked', async () => {
     await act(async () => {
       render(<NamespaceWorkloadsTable namespace="test-ns" />, { wrapper });
@@ -304,6 +413,24 @@ describe('NamespaceWorkloadsTable', () => {
   });
 
   it('shows Connect to model action for running AIM workloads', async () => {
+    mockListInferenceDeployments.mockResolvedValue([
+      {
+        id: 'aim-service-1',
+        metadata: {
+          name: 'llama-service',
+          namespace: 'test-ns',
+          uid: 'uid-llama',
+          labels: {},
+          annotations: {},
+          creationTimestamp: '2024-01-01T00:00:00Z',
+          ownerReferences: [],
+        },
+        spec: { model: { name: 'llama' }, replicas: 1 },
+        status: { status: 'Running', resolvedModel: { name: 'llama' } },
+        statusValue: '',
+        endpoints: { external: 'https://llama.example.com', internal: '' },
+      } as AIMService,
+    ]);
     await act(async () => {
       render(<NamespaceWorkloadsTable namespace="test-ns" />, { wrapper });
     });
@@ -324,6 +451,30 @@ describe('NamespaceWorkloadsTable', () => {
     await waitFor(() => {
       expect(screen.getByTestId('connect')).toBeInTheDocument();
     });
+  });
+
+  it('offers no chat or connect for an AIM row whose deployment cannot be found', async () => {
+    // The metrics list the row, but the deployment list does not include it, so
+    // what it serves is unknown.
+    await act(async () => {
+      render(<NamespaceWorkloadsTable namespace="test-ns" />, { wrapper });
+    });
+    await waitFor(() => {
+      expect(screen.getByText('AIM Service')).toBeInTheDocument();
+    });
+
+    const aimRow = screen
+      .getAllByRole('row')
+      .find((r) => r.textContent?.includes('AIM Service'));
+    await act(async () => {
+      fireEvent.click(
+        within(aimRow!).getByRole('button', { name: 'list.actions.label' }),
+      );
+    });
+
+    await screen.findByTestId('logs');
+    expect(screen.queryByTestId('chat')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('connect')).not.toBeInTheDocument();
   });
 
   it('suppresses chat and uses the transcription snippet for a transcription AIM row', async () => {
@@ -398,6 +549,188 @@ describe('NamespaceWorkloadsTable', () => {
     expect(
       screen.queryByText('actions.connect.modal.openChat'),
     ).not.toBeInTheDocument();
+  });
+
+  it('suppresses chat and uses the video snippet for a diffusion AIM row', async () => {
+    const wanService: AIMService = {
+      id: 'aim-service-1',
+      metadata: {
+        name: 'wan-service',
+        namespace: 'test-ns',
+        uid: 'uid-wan',
+        labels: {},
+        annotations: {},
+        creationTimestamp: '2024-01-01T00:00:00Z',
+        ownerReferences: [],
+      },
+      spec: {
+        model: { name: 'wan' },
+        replicas: 1,
+        runtimeConfigName: 'default',
+      },
+      status: { status: 'Running', resolvedModel: { name: 'wan' } },
+      statusValue: '',
+      endpoints: {
+        external: 'https://wan.example.com',
+        internal: 'http://wan.test-ns.svc.cluster.local',
+      },
+    };
+    mockGetInferenceModel.mockRejectedValue(
+      new APIRequestError('not found', 404),
+    );
+    mockListInferenceDeployments.mockResolvedValue([wanService]);
+    mockResolveAIMServiceDisplay.mockImplementation(() => ({
+      canonicalName: 'Wan-AI/Wan2.2-T2V-A14B-Diffusers',
+      imageVersion: '1.0',
+      metric: 'default',
+      title: 'Wan2.2',
+      name: 'wan',
+      tags: ['text-to-video', 'diffusion'],
+    }));
+
+    await act(async () => {
+      render(<NamespaceWorkloadsTable namespace="test-ns" />, { wrapper });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('AIM Service')).toBeInTheDocument();
+    });
+
+    const rows = screen.getAllByRole('row');
+    const aimRow = rows.find((r) => r.textContent?.includes('AIM Service'));
+    const trigger = within(aimRow!).getByRole('button', {
+      name: 'list.actions.label',
+    });
+    await act(async () => {
+      fireEvent.click(trigger);
+    });
+
+    const connectAction = await screen.findByTestId('connect');
+    expect(screen.queryByTestId('chat')).not.toBeInTheDocument();
+
+    await act(async () => {
+      fireEvent.click(connectAction);
+    });
+
+    await waitFor(() => {
+      expect(document.body).toHaveTextContent('/v1/videos/sync');
+    });
+    expect(document.body).not.toHaveTextContent('/v1/chat/completions');
+    expect(
+      screen.queryByText('actions.connect.modal.openChat'),
+    ).not.toBeInTheDocument();
+  });
+
+  describe('custom-model deployment', () => {
+    const customService: AIMService = {
+      id: 'aim-service-1',
+      metadata: {
+        name: 'custom-service',
+        namespace: 'test-ns',
+        uid: 'uid-custom',
+        labels: { [NAMESPACE_AIM_MODEL_LABEL]: 'true' },
+        annotations: {},
+        creationTimestamp: '2024-01-01T00:00:00Z',
+        ownerReferences: [],
+      },
+      spec: {
+        model: { name: 'whisper-custom' },
+        replicas: 1,
+        runtimeConfigName: 'default',
+      },
+      status: { status: 'Running', resolvedModel: { name: 'whisper-custom' } },
+      statusValue: '',
+      endpoints: {
+        external: 'https://whisper.example.com',
+        internal: 'http://whisper.test-ns.svc.cluster.local',
+      },
+    };
+
+    const openAimRowActions = async () => {
+      await act(async () => {
+        render(<NamespaceWorkloadsTable namespace="test-ns" />, { wrapper });
+      });
+      await waitFor(() => {
+        expect(screen.getByText('AIM Service')).toBeInTheDocument();
+        expect(listCustomModels).toHaveBeenCalled();
+      });
+      const aimRow = screen
+        .getAllByRole('row')
+        .find((r) => r.textContent?.includes('AIM Service'));
+      await act(async () => {
+        fireEvent.click(
+          within(aimRow!).getByRole('button', { name: 'list.actions.label' }),
+        );
+      });
+      await screen.findByTestId('logs');
+    };
+
+    beforeEach(() => {
+      mockListInferenceDeployments.mockResolvedValue([customService]);
+    });
+
+    it('treats a custom speech-to-text deployment as transcription', async () => {
+      (listCustomModels as Mock).mockResolvedValue([
+        {
+          repository: 'whisper-custom',
+          // Tags edited to look like chat; the recorded capability decides.
+          aggregated: {
+            tags: ['text-generation'],
+            capability: 'transcription',
+          },
+        } as unknown as AggregatedAIM,
+      ]);
+
+      await openAimRowActions();
+      const connectAction = await screen.findByTestId('connect');
+      expect(screen.queryByTestId('chat')).not.toBeInTheDocument();
+
+      await act(async () => {
+        fireEvent.click(connectAction);
+      });
+      await waitFor(() => {
+        expect(document.body).toHaveTextContent('/v1/audio/transcriptions');
+      });
+    });
+
+    it('keeps chat for a custom chat deployment', async () => {
+      // The other half of the policy: a custom model classified as chat keeps
+      // the chat action and the chat-completions snippet.
+      (listCustomModels as Mock).mockResolvedValue([
+        {
+          repository: 'whisper-custom',
+          aggregated: { capability: 'chat' },
+        } as unknown as AggregatedAIM,
+      ]);
+
+      await openAimRowActions();
+      expect(await screen.findByTestId('chat')).toBeInTheDocument();
+
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('connect'));
+      });
+      await waitFor(() => {
+        expect(document.body).toHaveTextContent('/v1/chat/completions');
+      });
+      expect(document.body).not.toHaveTextContent('/v1/audio/transcriptions');
+    });
+
+    it('offers no chat or connect when the deployment model is missing from the custom models', async () => {
+      // A deleted or hidden model could be a speech model; do not guess chat.
+      (listCustomModels as Mock).mockResolvedValue([]);
+
+      await openAimRowActions();
+      expect(screen.queryByTestId('chat')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('connect')).not.toBeInTheDocument();
+    });
+
+    it('offers no chat or connect while the custom model cannot be classified', async () => {
+      (listCustomModels as Mock).mockRejectedValue(new Error('unavailable'));
+
+      await openAimRowActions();
+      expect(screen.queryByTestId('chat')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('connect')).not.toBeInTheDocument();
+    });
   });
 
   it('renders the served model id (status.resolvedModel.name) in the connect snippet', async () => {
@@ -871,6 +1204,91 @@ describe('NamespaceWorkloadsTable', () => {
       .find((r) => r.textContent?.includes('test/model (1.0)'));
     expect(aimRow).toBeDefined();
     expect(within(aimRow!).getByText('test/model (1.0)')).toBeInTheDocument();
+  });
+
+  it('drops deployment-derived names once a refetch of the deployment list fails', async () => {
+    mockFetchNamespaceMetrics.mockResolvedValue({
+      data: [
+        createMockResourceMetrics({
+          id: 'aim-service-1',
+          name: 'cluster-aim-service',
+          displayName: 'cluster-aim-service',
+          resourceType: 'AIMService',
+        }),
+      ],
+      pagination: { page: 1, pageSize: 20, total: 1 },
+    });
+    const clusterAimService = {
+      id: 'aim-service-1',
+      metadata: {
+        name: 'cluster-aim-service',
+        namespace: 'test-ns',
+        uid: 'uid-cluster-1',
+        labels: {},
+        annotations: {},
+        creationTimestamp: '2024-01-01T00:00:00Z',
+        ownerReferences: [],
+      },
+      spec: {
+        model: { name: 'cluster-model' },
+        replicas: 1,
+        runtimeConfigName: 'default',
+      },
+      status: { status: 'Running', resolvedModel: { name: 'cluster-model' } },
+      statusValue: '',
+      endpoints: {
+        internal: 'http://cluster-aim-service.test-ns.svc.cluster.local',
+      },
+    } as AIMService;
+    mockListInferenceDeployments.mockResolvedValue([clusterAimService]);
+    mockGetInferenceModel.mockImplementation(
+      async (name: string) =>
+        ({
+          metadata: {
+            name,
+            namespace: '',
+            uid: '',
+            labels: {},
+            annotations: {},
+          },
+          spec: { image: `${name}:latest` },
+          status: {
+            status: 'Ready',
+            aimId: name,
+            imageMetadata: { model: { tags: [] }, oci: {} },
+          },
+        }) as unknown as Awaited<ReturnType<typeof getInferenceModel>>,
+    );
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const clientWrapper = ({ children }: { children: React.ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+
+    await act(async () => {
+      render(<NamespaceWorkloadsTable namespace="test-ns" />, {
+        wrapper: clientWrapper,
+      });
+    });
+    await waitFor(() => {
+      expect(screen.getByText('test/model (1.0)')).toBeInTheDocument();
+    });
+
+    mockListInferenceDeployments.mockRejectedValue(new Error('Bad Gateway'));
+    await act(async () => {
+      await queryClient.refetchQueries({
+        queryKey: ['namespace', 'test-ns', 'aim-services'],
+      });
+    });
+
+    await waitFor(() => {
+      expect(mockToastError).toHaveBeenCalledTimes(1);
+    });
+    await waitFor(() => {
+      expect(screen.queryByText('test/model (1.0)')).not.toBeInTheDocument();
+    });
+    expect(screen.getByText('cluster-aim-service')).toBeInTheDocument();
   });
 
   it('shows the custom model profile display name beneath the deployment name', async () => {

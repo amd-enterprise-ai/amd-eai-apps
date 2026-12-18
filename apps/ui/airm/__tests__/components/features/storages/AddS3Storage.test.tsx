@@ -400,7 +400,7 @@ describe('AddS3Storage', () => {
 
     await fillFormAndSubmit({
       name: 'test-storage-1',
-      bucketUrl: 'http://amd.com/bucket',
+      bucketUrl: 'http://example.com/bucket',
       accessKeyName: 'test-access-key',
       secretKeyName: 'test-secret-key',
       secretName: 'secret-001',
@@ -471,7 +471,7 @@ describe('AddS3Storage', () => {
 
     await fillFormAndSubmit({
       name: 'test-storage-1',
-      bucketUrl: 'http://amd.com/bucket',
+      bucketUrl: 'http://example.com/bucket',
       accessKeyName: 'test-access-key',
       secretKeyName: 'test-secret-key',
       secretName: 'secret-001',
@@ -486,7 +486,7 @@ describe('AddS3Storage', () => {
         scope: StorageScope.ORGANIZATION,
         type: StorageType.S3,
         spec: {
-          bucketUrl: 'http://amd.com/bucket',
+          bucketUrl: 'http://example.com/bucket',
           accessKeyName: 'test-access-key',
           secretKeyName: 'test-secret-key',
         },
@@ -585,7 +585,7 @@ describe('AddS3Storage', () => {
     await fireEvent.change(
       screen.getByRole('textbox', { name: /form.add.field.bucketUrl.label/i }),
       {
-        target: { value: 'http://amd.com/s3' },
+        target: { value: 'http://example.com/s3' },
       },
     );
 
@@ -625,7 +625,7 @@ describe('AddS3Storage', () => {
 
     await fillFormAndSubmit({
       name: 'test-storage-1',
-      bucketUrl: 'http://amd.com/bucket',
+      bucketUrl: 'http://example.com/bucket',
       accessKeyName: 'test-access-key',
       secretKeyName: 'test-secret-key',
       secretName: 'secret-001',
@@ -633,6 +633,49 @@ describe('AddS3Storage', () => {
     });
 
     await waitFor(() => {
+      expect(onClose).toHaveBeenCalled();
+    });
+  });
+
+  it('disables project selection and uses fixed project when project prop is provided', async () => {
+    const onClose = vi.fn();
+    act(() => {
+      render(
+        <AddS3Storage
+          storages={[]}
+          secrets={[mockSecret]}
+          isOpen
+          project={mockProject}
+          onClose={onClose}
+          openAddSecret={mockOpenAddSecret}
+        />,
+        {
+          wrapper,
+        },
+      );
+    });
+
+    expect(
+      screen.getByRole('button', {
+        name: /form.add.field.projectIds.label/i,
+      }),
+    ).toBeDisabled();
+
+    await fillFormAndSubmit({
+      name: 'test-storage-project-prop',
+      bucketUrl: 'http://example.com/bucket',
+      accessKeyName: 'test-access-key',
+      secretKeyName: 'test-secret-key',
+      secretName: 'secret-001',
+    });
+
+    await waitFor(() => {
+      expect(createStorage).toHaveBeenCalledWith(
+        expect.objectContaining({
+          projectIds: ['project-001-uuid'],
+          name: 'test-storage-project-prop',
+        }),
+      );
       expect(onClose).toHaveBeenCalled();
     });
   });
@@ -659,7 +702,7 @@ describe('AddS3Storage', () => {
 
     await fillFormAndSubmit({
       name: 'test-storage-1',
-      bucketUrl: 'http://amd.com/bucket',
+      bucketUrl: 'http://example.com/bucket',
       accessKeyName: 'test-access-key',
       secretKeyName: 'test-secret-key',
       secretName: 'secret-001',
@@ -696,7 +739,7 @@ describe('AddS3Storage', () => {
 
     await fillFormAndSubmit({
       name: 'test-storage-1',
-      bucketUrl: 'http://amd.com/bucket',
+      bucketUrl: 'http://example.com/bucket',
       accessKeyName: 'test-access-key',
       secretKeyName: 'test-secret-key',
       secretName: 'secret-001',

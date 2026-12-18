@@ -4,6 +4,7 @@
 from uuid import uuid4
 
 import pytest
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api_common.exceptions import ConflictException
@@ -319,3 +320,29 @@ async def test_get_project_by_name(db_session: AsyncSession) -> None:
     assert await get_project_by_name(db_session, None) is None  # No name
     assert await get_project_by_name(db_session, "NonExistent") is None  # Different name
     assert await get_project_by_name(db_session, name.title()) is None  # Capitalization
+
+
+@pytest.mark.asyncio
+async def test_create_project_reraises_unexpected_integrity_error(db_session: AsyncSession) -> None:
+    env = await factory.create_basic_test_environment(db_session)
+    project_data = ProjectCreate(
+        name="error-project",
+        description="A test project",
+        cluster_id=env.cluster.id,
+        status=ProjectStatus.READY,
+        quota=QuotaBase(
+            cpu_milli_cores=1000,
+            memory_bytes=1024**3,
+            ephemeral_storage_bytes=5 * 1024**3,
+            gpu_count=0,
+            description="desc",
+        ),
+    )
+
+    with pytest.raises(IntegrityError):
+        await create_project(
+            db_session,
+            project_data,
+            "creator",
+            keycloak_group_id=env.project.keycloak_group_id,
+        )

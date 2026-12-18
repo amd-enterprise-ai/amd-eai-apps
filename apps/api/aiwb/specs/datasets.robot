@@ -17,7 +17,7 @@ Test Teardown       Clean Up Dataset Test Resources
 *** Test Cases ***
 Upload dataset
     [Documentation]    Verify that a new dataset can be uploaded via POST /datasets
-    [Tags]                  datasets                upload                  smoke
+    [Tags]                  datasets                upload                  smoke    pr-smoke
     Given a ready project with user access exists
     And valid dataset upload data is prepared
     When upload dataset request is sent
@@ -28,7 +28,7 @@ Upload dataset
 
 List datasets
     [Documentation]    Verify that datasets can be listed via GET /datasets
-    [Tags]                  datasets                list                    smoke
+    [Tags]                  datasets                list                    smoke    pr-smoke
     Given a ready project with user access exists
     And multiple datasets exist
     When list datasets request is sent

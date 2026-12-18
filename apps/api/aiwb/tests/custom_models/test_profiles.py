@@ -77,6 +77,28 @@ from app.workloads.constants import DISPLAY_NAME_ANNOTATION, WORKLOAD_ID_LABEL
 from tests.dependency_overrides import BASE_OVERRIDES, override_dependencies
 from tests.factory import make_aim_profile_set
 
+# The fields the AIMProfileSet v1alpha2 CRD allows under spec.overrides (aim-engine
+# config/crd/bases/aim.eai.amd.com_aimprofilesets.yaml); precision, metric and type
+# exist only on spec.selector.
+_AIM_PROFILE_SET_OVERRIDE_FIELDS = frozenset(
+    {
+        "acceleratorCount",
+        "acceleratorModel",
+        "acceleratorPartitioningMode",
+        "acceleratorVendor",
+        "aimId",
+        "containerEnv",
+        "engineArgs",
+        "engineEnv",
+        "features",
+        "image",
+        "modelId",
+        "modelSources",
+        "profileId",
+    }
+)
+
+
 _NAMESPACE = "test-namespace"
 _MODEL_NAME = "tinyllama-import-abc12345"
 _DEFAULT_SET = f"{_MODEL_NAME}-profiles-5935b717"
@@ -1277,6 +1299,8 @@ async def test_create_composes_narrowed_set_and_returns_row() -> None:
     overrides = manifest["spec"]["overrides"]
     # Count is composed from the single typed field, so selector and overrides cannot drift.
     assert overrides["acceleratorCount"] == selector["acceleratorCount"]
+    # precision and metric narrow the selector only; the overrides schema has neither.
+    assert set(overrides) <= _AIM_PROFILE_SET_OVERRIDE_FIELDS, set(overrides) - _AIM_PROFILE_SET_OVERRIDE_FIELDS
     # Weights/identity copied from the model so the profile is self-contained.
     assert overrides["modelSources"] == [{"modelId": "org/model", "sourceUri": "s3://bucket/model"}]
     labels = manifest["metadata"]["labels"]
@@ -1481,7 +1505,7 @@ async def test_create_surfaces_base_profile_list_failure_as_external_service_err
                 AsyncMock(), _NAMESPACE, _MODEL_NAME, "user@example.com", _make_create_request()
             )
     # The list is requested in strict mode so upstream failures propagate instead of degrading to [].
-    mock_base.assert_awaited_once_with(ANY, _NAMESPACE, strict=True)
+    mock_base.assert_awaited_once_with(ANY, _NAMESPACE, model_name="aim-base", strict=True)
     mock_create.assert_not_awaited()
 
 
@@ -1533,7 +1557,7 @@ def test_create_endpoint_returns_201(mock_create: AsyncMock) -> None:
 def test_create_endpoint_rejects_reserved_name_with_422(mock_create: AsyncMock) -> None:
     with TestClient(app) as client:
         response = client.post(_CREATE_URL, json=_create_payload(displayName="Default"))
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
     mock_create.assert_not_awaited()
 
 
@@ -1716,7 +1740,7 @@ async def test_update_config_change_rewrites_selector_and_overrides_together() -
     env = _patch_update_environment(
         cr=cr, profile_sets=[default_set, named], profiles=[], services=[], base_profiles=[base]
     )
-    with env[0], env[1], env[2], env[3], env[4], env[5] as mock_patch, env[6]:
+    with env[0], env[1], env[2], env[3], env[4] as mock_base, env[5] as mock_patch, env[6]:
         await update_custom_model_profile(
             AsyncMock(),
             AsyncMock(),
@@ -1727,6 +1751,9 @@ async def test_update_config_change_rewrites_selector_and_overrides_together() -
             CustomProfilePatchRequest(accelerator_count=4),
         )
 
+    # Axes resolve against the model's own base, so another base image serving the
+    # same configuration cannot make the edit ambiguous.
+    mock_base.assert_awaited_once_with(ANY, _NAMESPACE, model_name="aim-base", strict=True)
     patch_body = mock_patch.await_args.args[3]
     selector = patch_body["spec"]["selector"]
     overrides = patch_body["spec"]["overrides"]
@@ -1735,6 +1762,7 @@ async def test_update_config_change_rewrites_selector_and_overrides_together() -
     assert selector["acceleratorModel"] == "MI300X"
     assert selector["precision"] == "fp8"
     assert selector["metric"] == "latency"
+    assert set(overrides) <= _AIM_PROFILE_SET_OVERRIDE_FIELDS, set(overrides) - _AIM_PROFILE_SET_OVERRIDE_FIELDS
     # Weights/identity are carried from the model so the profile stays self-contained.
     assert overrides["modelSources"] == [{"modelId": "org/model", "sourceUri": "s3://bucket/model"}]
 
@@ -2012,7 +2040,7 @@ def test_update_endpoint_rejects_default_literal_with_422(mock_update: AsyncMock
     """The 'default' path segment is refused at the path boundary before the service runs."""
     with TestClient(app) as client:
         response = client.patch(_UPDATE_DEFAULT_URL, json={"displayName": "High speed v2"})
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
     mock_update.assert_not_awaited()
 
 
@@ -2021,7 +2049,7 @@ def test_update_endpoint_rejects_default_literal_with_422(mock_update: AsyncMock
 def test_update_endpoint_rejects_reserved_name_with_422(mock_update: AsyncMock) -> None:
     with TestClient(app) as client:
         response = client.patch(_UPDATE_URL, json={"displayName": "Default"})
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
     mock_update.assert_not_awaited()
 
 
@@ -2395,7 +2423,7 @@ def test_delete_endpoint_returns_204(mock_delete: AsyncMock) -> None:
 def test_delete_endpoint_returns_422_on_default(mock_delete: AsyncMock) -> None:
     with TestClient(app) as client:
         response = client.delete(f"/v1/projects/{_NAMESPACE}/models/{_MODEL_NAME}/profiles/default")
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies(_DELETE_OVERRIDES)

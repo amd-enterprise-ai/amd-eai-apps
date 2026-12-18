@@ -16,6 +16,15 @@ class K8sMetadata(BaseModel):
     name: str
     namespace: str | None = None
     uid: str | None = None
+    generation: int | None = Field(
+        None,
+        description=(
+            "Version of the object's spec: increases each time the spec is edited, and not when its status is updated."
+        ),
+    )
+    # Internal: the precondition token for a write. Excluded so it never reaches clients, whose
+    # version token is ``generation``.
+    resource_version: str | None = Field(None, exclude=True)
     labels: dict[str, str] = Field(default_factory=dict)
     annotations: dict[str, str] = Field(default_factory=dict)
     creation_timestamp: datetime | None = None

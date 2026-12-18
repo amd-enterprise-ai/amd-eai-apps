@@ -44,10 +44,6 @@ import { getClusterNodes } from '@/services/server/clusters';
 
 import { getWorkloadStatusVariants } from '@/utils/workloads';
 import { getCurrentTimeRange } from '@amdenterpriseai/utils/app';
-import {
-  DOCS_RESOURCE_MANAGER_BASE,
-  WithDocumentationLink,
-} from '@amdenterpriseai/utils/app';
 import { authOptions } from '@amdenterpriseai/utils/server';
 import { APIRequestError } from '@amdenterpriseai/utils/app';
 
@@ -70,10 +66,7 @@ interface Props {
   clusterNodes: ClusterNode[];
 }
 
-const WorkloadDetailPage: React.FC<Props> & WithDocumentationLink = ({
-  workload,
-  clusterNodes,
-}) => {
+const WorkloadDetailPage: React.FC<Props> = ({ workload, clusterNodes }) => {
   const { t } = useTranslation(['workloads', 'common']);
   const { t: workloadsT } = useTranslation('workloads');
   const router = useRouter();
@@ -345,8 +338,6 @@ const WorkloadDetailPage: React.FC<Props> & WithDocumentationLink = ({
     </div>
   );
 };
-
-WorkloadDetailPage.documentationLink = `${DOCS_RESOURCE_MANAGER_BASE}/workloads/workload-detail.html`;
 
 export default WorkloadDetailPage;
 

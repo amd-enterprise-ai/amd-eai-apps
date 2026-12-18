@@ -71,7 +71,7 @@ spec:
             - name: DEFAULT_NAMESPACE
               value: {{ .Values.defaultNamespace | quote }}
             - name: API_KEYS_MANAGEMENT_ENABLED
-              value: {{ and .Values.apiKeysManagement.enabled .Values.openBao.enabled | quote }}
+              value: {{ include "aiwb.apiKeysManagementEnabled" . | quote }}
             - name: AI_GATEWAY_ENABLED
               value: {{ .Values.aiGateway.enabled | quote }}
             - name: AI_GATEWAY_URL

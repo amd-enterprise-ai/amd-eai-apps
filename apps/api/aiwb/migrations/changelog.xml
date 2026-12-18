@@ -23,5 +23,7 @@ SPDX-License-Identifier: MIT
     <include file="012_readd_cluster_auth_key_id_if_missing.xml" relativeToChangelogFile="true"/>
     <include file="013_add_workload_dataset_refs.xml" relativeToChangelogFile="true"/>
     <include file="014_add_overlays_source_path.xml" relativeToChangelogFile="true"/>
+    <include file="015_rename_charts_to_aiworkload_prefix.xml" relativeToChangelogFile="true"/>
+
 
 </databaseChangeLog>

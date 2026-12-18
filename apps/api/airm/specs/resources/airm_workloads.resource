@@ -23,6 +23,12 @@ Library             OperatingSystem
 
 
 *** Variables ***
+# Preemption workloads must outlive every wait the scenarios perform on them: settlement, the
+# 3-minute admission and preemption polls, and the 2-minute negative observation windows. At the
+# submit keyword's 600 s default a filler can run out its sleep mid-scenario, and a completed Job
+# is then TTL-reaped into nothing — which reads as an incumbent that stopped holding its GPU, or
+# vanished, in exactly the checks that exist to notice that.
+${PREEMPTION_WORKLOAD_SLEEP_SECONDS}    ${3600}
 # CREATED_WORKLOAD_IDS is lazy-initialized by Track Workload For Cleanup
 @{CREATED_HELM_RELEASES}        # List to track helm releases for cleanup
 ${TEST_WORKLOAD_RELEASE_NAME}   ${EMPTY}
@@ -375,72 +381,161 @@ Job should fail
     Log    Job ${TEST_WORKLOAD_RELEASE_NAME} failed as expected    INFO
 
 Verify GPU capacity is exhausted
-    [Documentation]    Verifies that some jobs are Suspended, indicating GPU capacity is full
-    ...    This is critical for preemption testing - we need resource pressure
-    [Arguments]    @{job_names}
+    [Documentation]    Polled helper: fails until Kueue has run out of quota, every admitted filler
+    ...    could actually be placed, and no filler can still change state. Returns that settled
+    ...    census of every filler Job — the baseline later preemption assertions are measured
+    ...    against.
+    ...    ``require_suspended=${False}`` is for a caller that already proved no quota remains, so
+    ...    every filler may be admitted with none suspended.
+    [Arguments]    ${job_names}    ${namespace}=${TEST_PROJECT}[name]    ${require_suspended}=${True}
 
-    ${suspended_count}=    Set Variable    ${0}
-    ${running_count}=    Set Variable    ${0}
-    ${pending_count}=    Set Variable    ${0}
+    ${jobs}=    Get job snapshot in namespace    ${namespace}
+    ${pods}=    Get pod snapshot in namespace    ${namespace}
+    ${baseline}=    Assert quota is exhausted    ${jobs}    ${pods}    ${job_names}    ${require_suspended}
+    RETURN    ${baseline}
 
-    FOR    ${job_name}    IN    @{job_names}
-        ${is_suspended}=    Run Keyword And Return Status
-        ...    Verify kubectl job suspended    ${TEST_PROJECT}[name]    ${job_name}
-        ${is_running}=    Run Keyword And Return Status
-        ...    Verify kubectl job running    ${TEST_PROJECT}[name]    ${job_name}
+At least "${expected_count}" workloads holding a GPU should be preempted
+    [Documentation]    Then keyword: Verifies Kueue preempted ``expected_count`` workloads that were
+    ...    actually holding a GPU, measured against a saturation baseline.
+    ...
+    ...    Takes the namespace and baseline explicitly so a scenario whose incumbents live in a
+    ...    different project than the reclaiming one (quota preemption) uses the same assertion as
+    ...    one where they share it (priority-class preemption).
+    [Arguments]    ${namespace}    ${baseline}    ${description}=workload    ${timeout}=3 min
 
-        IF    ${is_suspended}
-            ${suspended_count}=    Evaluate    ${suspended_count} + 1
-        ELSE IF    ${is_running}
-            ${running_count}=    Evaluate    ${running_count} + 1
-        ELSE
-            ${pending_count}=    Evaluate    ${pending_count} + 1
-        END
-    END
+    ${preempted}=    Wait Until Keyword Succeeds    ${timeout}    5 sec
+    ...    Verify workloads holding a GPU were preempted
+    ...    ${namespace}    ${baseline}    ${description}    ${expected_count}
+    RETURN    ${preempted}
 
-    # Capacity is exhausted when at least one job is suspended (can't get resources)
-    Should Be True    ${suspended_count} >= 1
-    ...    msg=No jobs are suspended yet - capacity not exhausted. Running: ${running_count}, Suspended: ${suspended_count}, Pending: ${pending_count}
+Verify workloads holding a GPU were preempted
+    [Documentation]    Polled helper for "At least N workloads holding a GPU should be preempted".
+    [Arguments]    ${namespace}    ${baseline}    ${description}    ${expected_count}
 
-    Log    GPU capacity exhausted: ${running_count} running, ${suspended_count} suspended, ${pending_count} pending    INFO
+    ${jobs}=    Get job snapshot in namespace    ${namespace}
+    ${pods}=    Get pod snapshot in namespace    ${namespace}
+    ${preempted}=    Assert gpu holding workloads were preempted
+    ...    ${jobs}    ${pods}    ${baseline}    ${description}    ${expected_count}
+    Log    Preempted ${description} workload(s): ${preempted}    INFO
+
+    RETURN    ${preempted}
+
+Project GPU quota is in force
+    [Documentation]    Given keyword: Waits until the project's GPU quota actually governs what the
+    ...    project may schedule, not merely what AIRM reports back.
+    ...
+    ...    Implemented as a wait for the namespace's ClusterQueue to carry the quota AIRM was given.
+    ...
+    ...    "Project quota is set to" polls the AIRM project response only; AIRM reconciles the
+    ...    ClusterQueue afterwards. Anything that depends on the new quota being in force — not just
+    ...    reading it — must wait for that second step, or Kueue judges the workload against the
+    ...    previous quota and suspends it.
+    ...
+    ...    The fill path does not use this: it folds the same check into the read it sizes from, so
+    ...    no window exists between checking and reading. Here the next operation is a workload
+    ...    submission rather than a read, so a separate wait is the whole of what can be done — and
+    ...    it is sound because a quota only moves toward the requested value.
+    [Arguments]    ${namespace}    ${expected_gpu_quota}    ${timeout}=2 min
+
+    Wait Until Keyword Succeeds    ${timeout}    5 sec
+    ...    Verify cluster queue GPU quota    ${namespace}    ${expected_gpu_quota}
+
+    Log    ClusterQueue for ${namespace} carries ${expected_gpu_quota} GPU(s)    INFO
+
+A project with guaranteed GPU quota exists
+    [Documentation]    Given keyword: Creates a project whose GPU quota is guaranteed to it, and
+    ...    returns its namespace once that quota actually governs scheduling.
+    ...
+    ...    Must run before anything saturates the cohort, which is why it is a separate Given rather
+    ...    than setup folded into the scenario. Quota that joins the cohort AFTER a filler has
+    ...    saturated it becomes idle capacity the filler may borrow, so Kueue admits the filler the
+    ...    fill deliberately leaves suspended — onto a cluster with no free GPU, leaving it admitted
+    ...    but unplaceable. The reclaim can then take that workload rather than one holding a GPU,
+    ...    and the guaranteed workload waits for hardware nobody freed.
+    [Arguments]    ${project_suffix}    ${gpu_count}
+
+    ${project}=    Test Name    ${project_suffix}
+    A fresh project "${project}" with ${gpu_count} GPU quota and user access exists
+    VAR    ${namespace}    ${TEST_PROJECT}[name]
+
+    # Track namespace for cleanup
+    @{namespaces}=    Get Variable Value    ${QUOTA_TEST_NAMESPACES}    @{EMPTY}
+    Append To List    ${namespaces}    ${namespace}
+    VAR    @{QUOTA_TEST_NAMESPACES}    @{namespaces}    scope=TEST
+
+    # Kueue judges a submission against the ClusterQueue, and AIRM reconciles that after it answers
+    # the quota request. Returning before the queue carries it lets Kueue see the old quota and
+    # suspend the guaranteed workload, so the reclaim under test never happens.
+    Project GPU quota is in force    ${namespace}    ${gpu_count}
+
+    RETURN    ${namespace}
 
 # Unified BDD-style Keywords for Priority Class Testing
 
 Cluster GPU resources are exhausted with workloads
-    [Documentation]    Given keyword: Exhausts cluster GPU capacity with workloads of specified priority
-    ...    Submits one more single-GPU job than physical cluster GPU count (N+1) so the scheduler cannot
-    ...    admit every workload; at least one job stays suspended. That satisfies Verify GPU capacity is exhausted,
-    ...    which requires a suspended job and was flaky when the loop only submitted N jobs (all could run).
-    ...    Uses cluster GPU capacity to fill the cluster, not just project quota (cohort borrowing).
+    [Documentation]    Given keyword: Saturates the project's Kueue quota with workloads of the
+    ...    given priority, so the next workload cannot be admitted without preempting one of them.
+    ...
+    ...    The fill size is read from the project's ClusterQueue — its own GPU quota plus everything
+    ...    it may borrow from its cohort — and one Job more is submitted so at least one stays
+    ...    suspended. Kueue admits on quota alone, never on node capacity, so a fill sized from the
+    ...    cluster's GPU count cannot guarantee the queue is saturated.
     [Arguments]    ${priority_class}=low
 
-    # Physical GPU slots in the cluster; submit N+1 single-GPU jobs to force quota pressure.
-    ${cluster_gpu_capacity}=    Get cluster GPU capacity
-    ${job_target_count}=    Evaluate    int(${cluster_gpu_capacity}) + 1
+    # Start from a namespace whose earlier workloads have actually released their GPUs. Every test
+    # in the suite fills this same namespace and teardown only deletes, which returns while the pods
+    # are still terminating. Filling on top of them saturates the queue's quota with workloads the
+    # scheduler cannot place, and preempting a workload that holds no GPU frees quota without
+    # freeing hardware — so the workload under test is admitted and still never gets a GPU.
+    Namespace should release its GPUs    ${TEST_PROJECT}[name]
+
+    # The fill size is read from the ClusterQueue, and AIRM reconciles a quota change into Kueue
+    # asynchronously — "Project quota is set to" only confirms AIRM's own view of it. Hand the
+    # requested quota to the sizing read so it polls until the queue carries it and sizes from the
+    # same listing; checking in a separate earlier step leaves a window to re-read a stale queue.
+    ${quota}=    Get Variable Value    ${TEST_QUOTA_DATA}    ${None}
+    IF    $quota is not None
+        VAR    ${expected_gpu_quota}    ${quota}[gpuCount]
+    ELSE
+        VAR    ${expected_gpu_quota}    ${None}
+    END
+
+    ${job_target_count}=    Get GPU exhaustion job count for namespace
+    ...    ${TEST_PROJECT}[name]    ${expected_gpu_quota}
 
     @{job_names}=    Create List
 
     FOR    ${i}    IN RANGE    ${job_target_count}
         ${job_name}=    Submit GPU job with priority class via kubectl
         ...    ${TEST_PROJECT}[name]    ${1}    ${priority_class}
+        ...    sleep_seconds=${PREEMPTION_WORKLOAD_SLEEP_SECONDS}
         Append To List    ${job_names}    ${job_name}
         Log    Submitted ${priority_class} priority job ${i+1}/${job_target_count}: ${job_name}    INFO
     END
 
-    # Wait for Kueue to admit jobs until capacity is exhausted
-    Wait Until Keyword Succeeds    3 min    5 sec
-    ...    Verify GPU capacity is exhausted    @{job_names}
+    # Wait for Kueue to admit jobs until the queue's quota is exhausted, and capture the state of
+    # every filler at that moment. Preemption is only observable as a transition out of the set
+    # holding a GPU: the jobs the fill itself suspended were never running, so asserting on a
+    # suspended count would be satisfied before the preempting workload is even submitted.
+    ${baseline}=    Wait Until Keyword Succeeds    3 min    5 sec
+    ...    Verify GPU capacity is exhausted    ${job_names}
 
-    # Store job names for later verification
+    # Store the saturation baseline for later verification.
     IF    "${priority_class}" == "low"
-        Set test variable    @{TEST_LOW_PRIORITY_JOB_NAMES}    @{job_names}
+        Set test variable    ${TEST_LOW_PRIORITY_BASELINE}    ${baseline}
     ELSE IF    "${priority_class}" == "medium"
-        Set test variable    @{TEST_MEDIUM_PRIORITY_JOB_NAMES}    @{job_names}
+        Set test variable    ${TEST_MEDIUM_PRIORITY_BASELINE}    ${baseline}
     ELSE IF    "${priority_class}" == "high"
-        Set test variable    @{TEST_HIGH_PRIORITY_JOB_NAMES}    @{job_names}
+        Set test variable    ${TEST_HIGH_PRIORITY_BASELINE}    ${baseline}
     END
 
-    Log    Cluster GPU resources exhausted (${job_target_count} ${priority_class} priority jobs, ${cluster_gpu_capacity} GPU slots)    INFO
+    Set test variable    ${TEST_FILLER_JOB_NAMES}    ${job_names}
+    Set test variable    ${TEST_FILLER_NAMESPACE}    ${TEST_PROJECT}[name]
+    Set test variable    ${TEST_FILLER_PRIORITY}    ${priority_class}
+
+    ${running}=    Gpu holding jobs    ${baseline}
+    ${running_count}=    Get Length    ${running}
+    Log    Project quota exhausted (${job_target_count} ${priority_class} priority single-GPU jobs, ${running_count} holding a GPU)    INFO
 
 A "${priority_class}" priority GPU workload is submitted
     [Documentation]    When keyword: Submits a GPU workload with specified priority class.
@@ -449,11 +544,16 @@ A "${priority_class}" priority GPU workload is submitted
     ...    Returns the job name for explicit variable passing.
     [Arguments]    ${gpu_count}=1
 
+    Filler fill still exhausts the queue
+
     ${job_name}=    Submit GPU job with priority class via kubectl
     ...    ${TEST_PROJECT}[name]    ${gpu_count}    ${priority_class}
+    ...    sleep_seconds=${PREEMPTION_WORKLOAD_SLEEP_SECONDS}
 
     # Store job name in both generic and priority-specific variables
     Set test variable    ${TEST_JOB_NAME}    ${job_name}
+    VAR    ${TEST_CHALLENGER_PRIORITY}    ${priority_class}    scope=TEST
+    VAR    ${TEST_CHALLENGER_GPU_COUNT}    ${gpu_count}    scope=TEST
     IF    "${priority_class}" == "low"
         Set test variable    ${TEST_LOW_PRIORITY_JOB_NAME}    ${job_name}
     ELSE IF    "${priority_class}" == "medium"
@@ -465,108 +565,337 @@ A "${priority_class}" priority GPU workload is submitted
     Log    Submitted ${priority_class} priority workload: ${job_name}    INFO
     RETURN    ${job_name}
 
-Workload should be running
-    [Documentation]    Then keyword: Waits for a workload to reach Running state
-    ...    Uses TEST_JOB_NAME by default, or explicit job_name if provided
-    [Arguments]    ${job_name}=${None}
+Filler fill still exhausts the queue
+    [Documentation]    Re-asserts saturation immediately before the challenger is submitted, and
+    ...    tops the fill up if the queue can admit more. "A filler is suspended" proves saturation at
+    ...    one instant only: the cohort can gain capacity afterwards, and a challenger submitted then
+    ...    is admitted by borrowing it instead of preempting anyone — a scenario that stops
+    ...    exercising preemption while looking like it ran. Does nothing when no fill was made.
 
-    ${resolved_name}=    Set Variable If    $job_name != $None    ${job_name}    ${TEST_JOB_NAME}
-    Kubectl job should be running    ${TEST_PROJECT}[name]    ${resolved_name}
+    ${names}=    Get Variable Value    ${TEST_FILLER_JOB_NAMES}    ${None}
+    IF    $names is None    RETURN
+    ${filler_priority}=    Get Variable Value    ${TEST_FILLER_PRIORITY}    low
+    # The fill's own project, which is not the challenger's when the two live in different
+    # projects (quota preemption).
+    ${namespace}=    Get Variable Value    ${TEST_FILLER_NAMESPACE}
+
+    # Each pass tops the fill up and re-settles; the loop is bounded so a queue that keeps gaining
+    # capacity fails visibly. The read after the last pass lets a refill that just saturated the
+    # queue return instead of failing.
+    FOR    ${attempt}    IN RANGE    3
+        ${extra}=    Filler top up count    ${namespace}    ${names}
+        IF    ${extra} == 0
+            ${baseline}=    Wait Until Keyword Succeeds    3 min    5 sec
+            ...    Verify GPU capacity is exhausted    ${names}    ${namespace}    require_suspended=${False}
+            VAR    ${TEST_${filler_priority.upper()}_PRIORITY_BASELINE}    ${baseline}    scope=TEST
+            RETURN
+        END
+        Log    Queue gained capacity after saturation; submitting ${extra} more ${filler_priority} fillers    WARN
+        FOR    ${i}    IN RANGE    ${extra}
+            ${filler}=    Submit GPU job with priority class via kubectl
+            ...    ${namespace}    ${1}    ${filler_priority}
+            ...    sleep_seconds=${PREEMPTION_WORKLOAD_SLEEP_SECONDS}
+            Append To List    ${names}    ${filler}
+        END
+        ${baseline}=    Wait Until Keyword Succeeds    3 min    5 sec
+        ...    Verify GPU capacity is exhausted    ${names}    ${namespace}
+        VAR    ${TEST_${filler_priority.upper()}_PRIORITY_BASELINE}    ${baseline}    scope=TEST
+    END
+    ${extra}=    Filler top up count    ${namespace}    ${names}
+    IF    ${extra} == 0    RETURN
+    Fail    Queue kept gaining capacity; could not hold it saturated before submitting the challenger
+
+Filler top up count
+    [Documentation]    Returns how many more fillers the filler project's queue needs to be
+    ...    saturated, zero when it already is. The decision and the cap on the cumulative fill live
+    ...    in the library so they are unit-tested.
+    [Arguments]    ${namespace}    ${filler_names}
+
+    ${cluster_queue}=    Get cluster queue for namespace    ${namespace}
+    ${listing}=    Get cluster queue listing
+    ${filler_count}=    Get Length    ${filler_names}
+    ${extra}=    Top up job count    ${listing}    ${cluster_queue}    ${filler_count}
+    RETURN    ${extra}
+
+The filler project is still saturated
+    [Documentation]    Re-asserts saturation right before the guaranteed project asks for its GPU,
+    ...    and refreshes the stored baseline if the fill had to be topped up. A cohort peer can
+    ...    release a GPU after the fill settled, and the reclaim is then satisfied by that slot
+    ...    instead of by evicting a filler.
+
+    Filler fill still exhausts the queue
+    ${baseline}=    Priority class saturation baseline    low
+    VAR    ${FILLER_BASELINE}    ${baseline}    scope=TEST
+
+Workload should be running
+    [Documentation]    Then keyword: Verifies that a workload reaches Running state.
+    ...    Polls because admission is asynchronous: after a higher-priority workload is submitted,
+    ...    Kueue must preempt the incumbent, admit this workload, and the pod must schedule and start.
+    ...    That cycle takes tens of seconds, so a single-pass check races Kueue's preemption latency.
+    ...    Uses TEST_JOB_NAME by default, or explicit job_name if provided.
+    ...
+    ...    The 3 min default deliberately exceeds the 2 min default of the polling keyword it
+    ...    calls: that one is sized for an ordinary admission, while this check is reached after
+    ...    a preemption, which adds an eviction and a re-admission to the same wait. Callers
+    ...    passing an explicit timeout are unaffected either way.
+    [Arguments]    ${job_name}=${None}    ${timeout}=3 min
+
+    IF    $job_name != $None
+        VAR    ${resolved_name}    ${job_name}
+    ELSE
+        VAR    ${resolved_name}    ${TEST_JOB_NAME}
+    END
+    Kubectl job should be running    ${TEST_PROJECT}[name]    ${resolved_name}    timeout=${timeout}
     Log    Workload ${resolved_name} is running    INFO
 
 At least one "${priority_class}" priority workload should be suspended
-    [Documentation]    Then keyword: Verifies at least one workload of specified priority was preempted
-    ...    Generic suspension check that works with any priority class
+    [Documentation]    Then keyword: Verifies a workload of the given priority that was HOLDING A GPU
+    ...    got preempted.
+    ...
+    ...    Checked against the set captured when the queue was saturated, not against a suspended
+    ...    count. Saturating the queue is itself what suspends a workload, so a count is already
+    ...    satisfied before the preempting workload is submitted and the assertion proves nothing.
+    ...
+    ...    Polls because Kueue writes the Suspended condition asynchronously after eviction;
+    ...    a single-pass check races that preemption latency.
+    [Arguments]    ${timeout}=3 min
 
-    # Get the job names list for this priority class
-    ${job_names_var}=    Set Variable    TEST_${priority_class.upper()}_PRIORITY_JOB_NAMES
-    ${job_names}=    Get Variable Value    \${${job_names_var}}    ${None}
+    VAR    ${PREEMPTION_PRIORITY_CLASS}    ${priority_class}    scope=TEST
+    VAR    ${PREEMPTION_TIMEOUT}    ${timeout}    scope=TEST
+    Retry when contention premise is lost    ${TEST_PROJECT}[name]
+    ...    Priority challenger baseline    Priority challenger preempted a workload    Recreate the priority challenger
 
-    IF    ${job_names} is ${None}
-        Fail    No ${priority_class} priority workloads found. TEST variable ${job_names_var} not set.
+Priority challenger baseline
+    ${baseline}=    Priority class saturation baseline    ${PREEMPTION_PRIORITY_CLASS}
+    RETURN    ${baseline}
+
+Priority challenger preempted a workload
+    [Arguments]    ${baseline}
+
+    At least "${1}" workloads holding a GPU should be preempted
+    ...    ${TEST_PROJECT}[name]    ${baseline}    ${PREEMPTION_PRIORITY_CLASS} priority    timeout=${PREEMPTION_TIMEOUT}
+
+Recreate the priority challenger
+    [Documentation]    Replaces a challenger admitted without preempting anyone and verifies the
+    ...    replacement runs, so an admission failure is not mistaken for lost contention.
+
+    Challenger job should be deleted and its quota released    ${TEST_PROJECT}[name]    ${TEST_JOB_NAME}
+    Filler fill still exhausts the queue
+    ${challenger}=    Get Variable Value    ${TEST_CHALLENGER_PRIORITY}    ${None}
+    ${gpu_count}=    Get Variable Value    ${TEST_CHALLENGER_GPU_COUNT}    ${1}
+    ${job_name}=    Submit GPU job with priority class via kubectl
+    ...    ${TEST_PROJECT}[name]    ${gpu_count}    ${challenger}
+    ...    sleep_seconds=${PREEMPTION_WORKLOAD_SLEEP_SECONDS}
+    VAR    ${TEST_JOB_NAME}    ${job_name}    scope=TEST
+    Kubectl job should be running    ${TEST_PROJECT}[name]    ${job_name}    timeout=${PREEMPTION_TIMEOUT}
+
+The guaranteed project reclaims a GPU from the filler
+    [Documentation]    Verifies the guaranteed project's workload took a GPU by preempting a filler,
+    ...    re-creating the contention (bounded) when the cohort gained capacity and the workload was
+    ...    admitted by borrowing it. Any other failure, and the last attempt, fail as they are.
+    ...    The priority class and GPU count are those the guaranteed workload was submitted with, so
+    ...    the replacement asks for exactly what the scenario asked for.
+    [Arguments]    ${guaranteed_namespace}    ${guaranteed_job}    ${priority_class}=low    ${gpu_count}=${1}
+
+    VAR    ${GUARANTEED_NAMESPACE}    ${guaranteed_namespace}    scope=TEST
+    VAR    ${GUARANTEED_JOB}    ${guaranteed_job}    scope=TEST
+    VAR    ${GUARANTEED_PRIORITY}    ${priority_class}    scope=TEST
+    VAR    ${GUARANTEED_GPU_COUNT}    ${gpu_count}    scope=TEST
+    Retry when contention premise is lost    ${FILLER_NAMESPACE}
+    ...    Quota filler baseline    Fillers were reclaimed    Recreate the guaranteed workload
+
+Quota filler baseline
+    RETURN    ${FILLER_BASELINE}
+
+Fillers were reclaimed
+    [Arguments]    ${baseline}
+
+    At least "${1}" workloads holding a GPU should be preempted
+    ...    ${FILLER_NAMESPACE}    ${baseline}    filler
+
+Recreate the guaranteed workload
+    Challenger job should be deleted and its quota released    ${GUARANTEED_NAMESPACE}    ${GUARANTEED_JOB}
+    The filler project is still saturated
+    ${job}=    Submit GPU job with priority class via kubectl
+    ...    ${GUARANTEED_NAMESPACE}    ${GUARANTEED_GPU_COUNT}    ${GUARANTEED_PRIORITY}
+    ...    sleep_seconds=${PREEMPTION_WORKLOAD_SLEEP_SECONDS}
+    VAR    ${GUARANTEED_JOB}    ${job}    scope=TEST
+    Kubectl job should be running    ${GUARANTEED_NAMESPACE}    ${job}    timeout=3 min
+
+Priority class saturation baseline
+    [Documentation]    Returns the state every filler Job was in once the queue was saturated.
+    ...    Preemption assertions compare against this, because only a transition out of the set
+    ...    that held a GPU distinguishes preemption from the workloads the fill itself suspended.
+    [Arguments]    ${priority_class}
+
+    VAR    ${baseline_var}    TEST_${priority_class.upper()}_PRIORITY_BASELINE
+    ${baseline}=    Get Variable Value    \${${baseline_var}}    ${None}
+
+    IF    ${baseline} is ${None}
+        Fail    No ${priority_class} priority workloads found. TEST variable ${baseline_var} not set.
     END
 
-    ${suspended_count}=    Set Variable    ${0}
+    RETURN    ${baseline}
 
-    FOR    ${job_name}    IN    @{job_names}
-        ${is_suspended}=    Run Keyword And Return Status
-        ...    Verify kubectl job suspended    ${TEST_PROJECT}[name]    ${job_name}
-        IF    ${is_suspended}
-            ${suspended_count}=    Evaluate    ${suspended_count} + 1
-            Log    Job ${job_name} is suspended (preempted)    INFO
-        END
-    END
+Workload should stay refused while no "${priority_class}" priority workload is preempted
+    [Documentation]    Then keyword: Holds both halves of the negative claim over ONE window — the
+    ...    submitted workload is refused a GPU and stays refused, and every incumbent that held a
+    ...    GPU when the batch settled still holds one.
+    ...    Uses TEST_JOB_NAME by default, or explicit job_name if provided.
+    ...
+    ...    "Refused" specifically, not "does not have one": the workload must be suspended, which is
+    ...    how Kueue declines admission. A workload the scheduler has not ruled on may take a GPU
+    ...    moments later, so accepting that would conclude "not admitted" from "we do not know yet".
+    ...    An admitted workload whose pod cannot be placed is not a refusal either — its quota is
+    ...    already spent, so the queue had room and this scenario's premise did not hold.
+    ...
+    ...    Incumbents are measured against the set occupying a GPU when the batch settled — pods
+    ...    bound to a node, whether or not their containers have started — and only a transition to
+    ...    Suspended counts as preemption. Counting suspended workloads cannot express this: the
+    ...    fill itself suspends one, so a count is satisfied by the setup's own leftovers. An
+    ...    incumbent that ended on its own is not a victim, and one that has vanished is reported
+    ...    separately as unobservable.
+    ...
+    ...    Both are claims about the SAME period, so they share one window and one pair of
+    ...    snapshots per sample. Observed in sequence instead, each would be unwatched while the
+    ...    other ran: a workload admitted after its own window closed would pass. Reading both from
+    ...    one snapshot pair also stops them describing different moments.
+    ...
+    ...    Held over a window rather than sampled once, because a negative assertion read
+    ...    immediately is satisfied by Kueue not having acted YET — it would pass on a cluster where
+    ...    a same-priority workload does preempt, just more slowly than the read. Two minutes is
+    ...    shorter than the positive checks' 3-minute wait on purpose: those wait for something to
+    ...    happen and must not give up early, while this one pays its full duration on every run.
+    [Arguments]    ${job_name}=${None}    ${observe}=2 min    ${interval}=10 sec
 
-    Should Be True    ${suspended_count} >= 1
-    ...    msg=Expected at least one ${priority_class} priority suspended job (indicating preemption), but found ${suspended_count}
-    Log    ${suspended_count} ${priority_class} priority workload(s) suspended - preemption verified    INFO
-
-Workload should be pending or suspended
-    [Documentation]    Then keyword: Verifies that a workload is either Pending or Suspended
-    ...    Uses TEST_JOB_NAME by default, or explicit job_name if provided
-    ...    This is used for negative preemption tests where we verify a workload did NOT get admitted
-    [Arguments]    ${job_name}=${None}
-
-    ${resolved_name}=    Set Variable If    $job_name != $None    ${job_name}    ${TEST_JOB_NAME}
-
-    # The job should be either pending (not admitted) or suspended (admitted but no resources)
-    # Both states indicate the workload is not running
-    ${is_pending}=    Run Keyword And Return Status
-    ...    Verify kubectl job pending    ${TEST_PROJECT}[name]    ${resolved_name}
-    ${is_suspended}=    Run Keyword And Return Status
-    ...    Verify kubectl job suspended    ${TEST_PROJECT}[name]    ${resolved_name}
-
-    Should Be True    ${is_pending} or ${is_suspended}
-    ...    msg=Expected job ${job_name} to be Pending or Suspended, but it's neither (possibly Running)
-
-    IF    ${is_pending}
-        Log    Workload ${job_name} is Pending (not admitted)    INFO
+    Clear latched violation
+    IF    $job_name != $None
+        VAR    ${resolved_name}    ${job_name}
     ELSE
-        Log    Workload ${job_name} is Suspended (admitted but no resources)    INFO
+        VAR    ${resolved_name}    ${TEST_JOB_NAME}
+    END
+    ${baseline}=    Priority class saturation baseline    ${priority_class}
+    ${deadline}=    Observation deadline    ${observe}
+    ${budget}=    Observation retry budget    ${observe}    ${interval}
+
+    Wait Until Keyword Succeeds    ${budget}    ${interval}
+    ...    Verify refusal and incumbents held until
+    ...    ${deadline}    ${resolved_name}    ${baseline}    ${priority_class} priority
+
+    ${running}=    Gpu holding jobs    ${baseline}
+    ${count}=    Get Length    ${running}
+    ${summary}=    Catenate    Workload ${resolved_name} stayed unadmitted across ${observe}, and all
+    ...    ${count} ${priority_class} priority workloads that held a GPU still hold one
+    Log    ${summary}    INFO
+
+Verify refusal and incumbents held until
+    [Documentation]    One observation of both negative invariants, plus the window check that makes
+    ...    the enclosing Wait Until Keyword Succeeds hold them rather than wait for them.
+    ...
+    ...    A violation is LATCHED, not merely raised. Wait Until Keyword Succeeds forgives a failure
+    ...    that a later retry does not repeat, so without the latch a workload that took a GPU and
+    ...    then lost it again inside the window would leave the hold passing. The invariant is
+    ...    "never violated during the window", not "not violated at the end of it".
+    ...
+    ...    Both invariants are read from the same two snapshots, so a sample cannot report a
+    ...    refusal and an eviction that were true at different instants.
+    [Arguments]    ${deadline}    ${job_name}    ${baseline}    ${description}
+
+    Observed violation should not be latched
+
+    ${jobs}=    Get job snapshot in namespace    ${TEST_PROJECT}[name]
+    ${pods}=    Get pod snapshot in namespace    ${TEST_PROJECT}[name]
+
+    ${refusal_verdict}    ${refusal_message}=    Observe workload refusal    ${jobs}    ${pods}    ${job_name}
+    ${incumbent_verdict}    ${incumbent_message}=    Observe incumbents kept their gpus
+    ...    ${jobs}    ${pods}    ${baseline}    ${description}
+
+    # Both verdicts are read from the snapshot pair before either can fail this sample. Failing on
+    # the first one abandons the second: an undecided refusal — a workload with no pod yet — would
+    # discard an eviction the same snapshot already shows, and the latch that makes the hold an
+    # invariant would never record it.
+    Latch a violation    ${refusal_verdict}    ${refusal_message}
+    Latch a violation    ${incumbent_verdict}    ${incumbent_message}
+    Observed violation should not be latched
+
+    Sample should be decided    ${refusal_verdict}    ${refusal_message}
+    Sample should be decided    ${incumbent_verdict}    ${incumbent_message}
+
+    Observation window should have closed    ${deadline}
+
+Clear latched violation
+    [Documentation]    Starts an observation window with no violation carried over from an earlier one.
+    VAR    ${OBSERVED_VIOLATION}    ${None}    scope=TEST
+
+Observed violation should not be latched
+    [Documentation]    Re-raises a violation seen earlier in this observation window.
+    ...    Without this, Wait Until Keyword Succeeds would forgive a breach that a later sample does
+    ...    not repeat, and the hold would pass despite the invariant having been broken.
+    ${latched}=    Get Variable Value    ${OBSERVED_VIOLATION}    ${None}
+    IF    $latched is not None
+        Fail    ${latched}
     END
 
-None of the initial "${priority_class}" priority workloads should be newly suspended
-    [Documentation]    Then keyword: Verifies that none of the initial workloads were preempted by a new workload
-    ...    This is for negative tests - verifying same-priority workloads don't preempt each other
-    ...    NOTE: This checks that jobs are NOT suspended. Some jobs may have been suspended initially
-    ...    when cluster was exhausted, but we verify no NEW suspensions occurred.
+Latch a violation
+    [Documentation]    Records a VIOLATED verdict WITHOUT failing the sample, so a sibling
+    ...    observation taken from the same snapshot is still evaluated. Whatever is latched here is
+    ...    raised by "Observed violation should not be latched".
+    ...
+    ...    Latching rather than raising is what makes the hold an invariant: Wait Until Keyword
+    ...    Succeeds forgives a failure that a later retry does not repeat, so a workload that took a
+    ...    GPU and then lost it again inside the window would otherwise leave the hold passing. The
+    ...    invariant is "never violated during the window", not "not violated at the end of it".
+    ...
+    ...    The FIRST breach wins. A later one does not overwrite it, so the reported failure is the
+    ...    one that broke the hold rather than whichever observation happened to run last.
+    [Arguments]    ${verdict}    ${message}
 
-    # Get the job names list for this priority class (created by "Cluster GPU resources are exhausted")
-    ${job_names_var}=    Set Variable    TEST_${priority_class.upper()}_PRIORITY_JOB_NAMES
-    ${job_names}=    Get Variable Value    \${${job_names_var}}    ${None}
-
-    IF    ${job_names} is ${None}
-        Fail    No ${priority_class} priority workloads found. TEST variable ${job_names_var} not set.
+    ${violated}=    Is violation    ${verdict}
+    ${latched}=    Get Variable Value    ${OBSERVED_VIOLATION}    ${None}
+    IF    ${violated} and $latched is None
+        VAR    ${OBSERVED_VIOLATION}    ${message}    scope=TEST
     END
 
-    # Count how many jobs are currently running vs suspended
-    ${running_count}=    Set Variable    ${0}
-    ${suspended_count}=    Set Variable    ${0}
+Sample should be decided
+    [Documentation]    Fails WITHOUT latching when an observation could not rule either way, so the
+    ...    wrapper keeps polling. Right after submission a workload has no pod yet, and latching that
+    ...    first sample would doom the window before the cluster has answered — the scenario would
+    ...    then fail every run regardless of what the product does.
+    ...
+    ...    Call only after latched violations have been raised: a violated verdict is also "not
+    ...    satisfied", so reaching here with one would report a breach as a mere retry.
+    [Arguments]    ${verdict}    ${message}
 
-    FOR    ${job_name}    IN    @{job_names}
-        ${is_running}=    Run Keyword And Return Status
-        ...    Verify kubectl job running    ${TEST_PROJECT}[name]    ${job_name}
-        ${is_suspended}=    Run Keyword And Return Status
-        ...    Verify kubectl job suspended    ${TEST_PROJECT}[name]    ${job_name}
-
-        IF    ${is_running}
-            ${running_count}=    Evaluate    ${running_count} + 1
-            Log    Job ${job_name} is Running    TRACE
-        ELSE IF    ${is_suspended}
-            ${suspended_count}=    Evaluate    ${suspended_count} + 1
-            Log    Job ${job_name} is Suspended    TRACE
-        ELSE
-            Log    Job ${job_name} is in an unknown state (not Running, not Suspended)    WARN
-        END
+    ${satisfied}=    Is satisfied    ${verdict}
+    IF    not ${satisfied}
+        Fail    ${message}
     END
 
-    # Verify: The distribution of running vs suspended jobs should match what we saw when cluster was exhausted
-    # We can't check exact numbers without tracking initial state, but we can verify SOME jobs are still running
-    # If a same-priority job preempted others, ALL initial jobs would be suspended (or fewer running than before)
-    Should Be True    ${running_count} > 0
-    ...    msg=Expected some ${priority_class} priority jobs to still be running (FIFO order preserved), but found 0 running and ${suspended_count} suspended. This suggests preemption may have occurred.
+Observation deadline
+    [Documentation]    Returns the monotonic instant an observation window closes.
+    [Arguments]    ${observe}
 
-    Log    Verified ${priority_class} priority workloads: ${running_count} running, ${suspended_count} suspended. No new preemption detected.    INFO
+    ${deadline}=    Evaluate
+    ...    time.monotonic() + robot.utils.timestr_to_secs($observe)    modules=time, robot.utils
+    RETURN    ${deadline}
+
+Observation retry budget
+    [Documentation]    Seconds the enclosing Wait Until Keyword Succeeds may spend: the observation
+    ...    window plus two intervals of slack, so the last sample after the deadline still lands.
+    [Arguments]    ${observe}    ${interval}
+
+    ${budget}=    Evaluate
+    ...    robot.utils.timestr_to_secs($observe) + 2 * robot.utils.timestr_to_secs($interval)    modules=robot.utils
+    RETURN    ${budget}
+
+Observation window should have closed
+    [Documentation]    Fails while an observation window is still open, so the enclosing Wait Until
+    ...    Keyword Succeeds keeps re-checking the invariant instead of accepting the first sample.
+    [Arguments]    ${deadline}
+
+    ${remaining}=    Evaluate    max(0, ${deadline} - time.monotonic())    modules=time
+    Should Be True    ${remaining} <= 0
+    ...    msg=Invariant still holds, but the observation window has ${remaining} s left to run
 
 # API-based workload keywords (merged from former catalog_workloads.resource)
 

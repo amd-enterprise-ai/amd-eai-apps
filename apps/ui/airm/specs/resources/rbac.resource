@@ -11,10 +11,12 @@ Resource            common/session.resource
 Resource            common/navigation.resource
 Resource            pages/sidebar_page.resource
 Resource            pages/projects_page.resource
+# Resolved through the suite's --pythonpath entry for apps/api/airm/specs (arguments.txt).
+Resource            resources/airm_rbac.resource
 
 
 *** Keywords ***
-Require the team member account
+Require the team member login account
     [Documentation]    Fails the suite, naming the missing prerequisite, when the
     ...    team-member account does not exist in the target environment's Keycloak.
     ...
@@ -25,16 +27,28 @@ Require the team member account
     ...    A run that cannot carry a second password at all -- user passthrough with no
     ...    explicit override -- is a different thing and still skips: no account is
     ...    missing there, the run simply cannot log in as one.
-    ${applicable}=    Team Member Is Applicable
+    ${applicable}=    UICredentials.Team Member Is Applicable
     IF    not ${applicable}
-        ${reason}=    Team Member Not Applicable Reason
+        ${reason}=    UICredentials.Team Member Not Applicable Reason
         Skip    ${reason}
     END
-    ${provisioned}=    Team Member Is Provisioned
+    ${provisioned}=    UICredentials.Team Member Is Provisioned
     IF    not ${provisioned}
-        ${reason}=    Team Member Unavailable Reason
+        ${reason}=    UICredentials.Team Member Unavailable Reason
         Fail    ${reason}
     END
+
+Require the team member account and a project they belong to
+    [Documentation]    Fails the suite when the team-member account is missing, then makes
+    ...    sure that account is a member of a ready project. The dashboard tests below
+    ...    need a project the team member can open, and a fresh environment has none.
+    Require the team member login account
+    A cluster exists in system
+    # Project names are capped at 41 characters and the CI prefix alone is 27 at the longest run id,
+    # so this suffix has at most 14.
+    ${project_name}=    Test Name    rbac-member
+    A Ready Project "${project_name}" With User Access Exists
+    Add team member to project    ${TEST_PROJECT_ID}
 
 A team member user is logged in
     [Documentation]    Logs in as a team member (non-admin) user.

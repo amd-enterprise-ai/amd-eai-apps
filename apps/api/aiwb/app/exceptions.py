@@ -13,6 +13,8 @@ from loguru import logger
 
 from api_common.schemas import ErrorResponse
 
+from .artifacts.service import EXPORT_RETRY_AFTER_SECONDS, ExportBusyException
+
 
 def api_exception_handler(request: Request, exc: ApiException) -> JSONResponse:
     """
@@ -38,4 +40,19 @@ def api_exception_handler(request: Request, exc: ApiException) -> JSONResponse:
             detail=f"Kubernetes API error: {exc.reason}",
             additional_info=body,
         ).model_dump(by_alias=True, exclude_none=True),
+    )
+
+
+def export_busy_exception_handler(request: Request, exc: ExportBusyException) -> JSONResponse:
+    """
+    Handler for ExportBusyException.
+    Maps to 429 Too Many Requests, with a Retry-After hint for when a slot is likely to be free.
+    """
+    logger.debug(f"Export refused as the server is busy in request {request.url}: {str(exc)}")
+    return JSONResponse(
+        status_code=HTTPStatus.TOO_MANY_REQUESTS,
+        headers={"Retry-After": str(EXPORT_RETRY_AFTER_SECONDS)},
+        content=ErrorResponse(detail=exc.message, additional_info=exc.detail).model_dump(
+            by_alias=True, exclude_none=True
+        ),
     )

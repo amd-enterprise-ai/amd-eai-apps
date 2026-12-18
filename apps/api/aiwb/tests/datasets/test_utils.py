@@ -6,6 +6,7 @@
 
 import io
 from unittest.mock import MagicMock, patch
+from uuid import uuid4
 
 import pytest
 from fastapi import UploadFile
@@ -25,6 +26,8 @@ from app.datasets.utils import (
     verify_s3_sync,
 )
 from app.minio.client import MinioClient
+
+DATASET_ID = uuid4()
 
 
 def test_validate_jsonl_success():
@@ -330,16 +333,14 @@ async def test_delete_from_s3_access_denied():
 
 def test_download_from_s3_stream_success():
     """Test successful streaming download from S3."""
-    dataset = MagicMock(spec=Dataset)
-    dataset.id = "test-id"
-    dataset.path = "test-namespace/datasets/test.jsonl"
+    object_key = "test-namespace/datasets/test.jsonl"
 
     mock_client = MagicMock(spec=MinioClient)
     test_chunks = [b'{"text": "line1"}\n', b'{"text": "line2"}\n', b'{"text": "line3"}\n']
     mock_client.stream_object = MagicMock(return_value=iter(test_chunks))
 
     with patch("app.datasets.utils.MINIO_BUCKET", "test-bucket"):
-        result = list(download_from_s3_stream(dataset, mock_client))
+        result = list(download_from_s3_stream(object_key, DATASET_ID, mock_client))
 
     mock_client.stream_object.assert_called_once_with("test-bucket", "test-namespace/datasets/test.jsonl")
     assert result == test_chunks
@@ -347,9 +348,7 @@ def test_download_from_s3_stream_success():
 
 def test_download_from_s3_stream_not_found():
     """Test streaming download handles missing file."""
-    dataset = MagicMock(spec=Dataset)
-    dataset.id = "test-id"
-    dataset.path = "test-namespace/datasets/missing.jsonl"
+    object_key = "test-namespace/datasets/missing.jsonl"
 
     mock_client = MagicMock(spec=MinioClient)
     # Simulate S3 NoSuchKey error
@@ -365,14 +364,12 @@ def test_download_from_s3_stream_not_found():
 
     with patch("app.datasets.utils.MINIO_BUCKET", "test-bucket"):
         with pytest.raises(NotFoundException, match="File not found"):
-            list(download_from_s3_stream(dataset, mock_client))
+            list(download_from_s3_stream(object_key, DATASET_ID, mock_client))
 
 
 def test_download_from_s3_stream_access_denied():
     """Test streaming download fails when access is denied."""
-    dataset = MagicMock(spec=Dataset)
-    dataset.id = "test-id"
-    dataset.path = "test-namespace/datasets/protected.jsonl"
+    object_key = "test-namespace/datasets/protected.jsonl"
 
     mock_client = MagicMock(spec=MinioClient)
     # Simulate S3 AccessDenied error
@@ -388,20 +385,18 @@ def test_download_from_s3_stream_access_denied():
 
     with patch("app.datasets.utils.MINIO_BUCKET", "test-bucket"):
         with pytest.raises(ForbiddenException, match="Access denied"):
-            list(download_from_s3_stream(dataset, mock_client))
+            list(download_from_s3_stream(object_key, DATASET_ID, mock_client))
 
 
 def test_download_from_s3_stream_empty_file():
     """Test streaming download of empty dataset."""
-    dataset = MagicMock(spec=Dataset)
-    dataset.id = "test-id"
-    dataset.path = "test-namespace/datasets/empty.jsonl"
+    object_key = "test-namespace/datasets/empty.jsonl"
 
     mock_client = MagicMock(spec=MinioClient)
     # Empty file returns no chunks
     mock_client.stream_object = MagicMock(return_value=iter([]))
 
     with patch("app.datasets.utils.MINIO_BUCKET", "test-bucket"):
-        result = list(download_from_s3_stream(dataset, mock_client))
+        result = list(download_from_s3_stream(object_key, DATASET_ID, mock_client))
 
     assert result == []

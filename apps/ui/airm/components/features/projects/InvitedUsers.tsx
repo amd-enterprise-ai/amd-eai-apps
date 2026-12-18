@@ -128,11 +128,9 @@ export const InvitedUsers: React.FC<Props> = ({ project }) => {
             <span>
               <ActionButton
                 secondary
-                aria-label={
-                  t(
-                    'settings.membersAndInvitedUsers.invitedUsers.actions.add.title',
-                  ) || ''
-                }
+                aria-label={t(
+                  'settings.membersAndInvitedUsers.invitedUsers.actions.add.title',
+                )}
                 onPress={onInviteUserOpen}
                 isDisabled={!!organizationData?.idpLinked || isLoadingOrgData}
               >

@@ -6,14 +6,17 @@ from datetime import UTC, datetime
 from uuid import uuid4
 
 import pytest
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from api_common.exceptions import ConflictException
 from api_common.secrets import SecretUseCase
 from app.secrets.enums import ProjectSecretStatus, SecretKind, SecretScope, SecretStatus
 from app.secrets.models import OrganizationScopedSecret, ProjectScopedSecret
 from app.secrets.repository import (
     assign_organization_secret_to_projects,
     create_organization_scoped_secret,
+    create_organization_secret_assignment,
     create_project_scoped_secret,
     delete_secret,
     delete_secret_assignment,
@@ -60,6 +63,32 @@ async def test_get_secrets_returns_secrets_with_projects(db_session: AsyncSessio
     assert org_secret.organization_secret_assignments[0].project.name == "test-project"
 
     assert len(project_secrets) == 2
+
+
+@pytest.mark.asyncio
+async def test_get_secrets_filters_by_type_and_use_case(db_session: AsyncSession) -> None:
+    env = await factory.create_basic_test_environment(db_session)
+    target = await factory.create_project_scoped_secret(
+        db_session,
+        env.project,
+        name="hf-secret",
+        secret_type=SecretKind.KUBERNETES_SECRET,
+        use_case=SecretUseCase.HUGGING_FACE,
+    )
+    await factory.create_project_scoped_secret(
+        db_session,
+        env.project,
+        name="generic-secret",
+        secret_type=SecretKind.KUBERNETES_SECRET,
+        use_case=SecretUseCase.GENERIC,
+    )
+
+    result = await get_secrets(
+        db_session, secret_type=SecretKind.KUBERNETES_SECRET, use_case=SecretUseCase.HUGGING_FACE
+    )
+
+    assert len(result) == 1
+    assert result[0].id == target.id
 
 
 @pytest.mark.asyncio
@@ -226,11 +255,10 @@ async def test_create_organization_scoped_secret_duplicate_name_conflict(db_sess
         session=db_session, secret_in=secret_in, secret_status=secret_status, creator=creator
     )
 
-    with pytest.raises(Exception) as exc_info:
+    with pytest.raises(ConflictException, match="already exists"):
         await create_organization_scoped_secret(
             session=db_session, secret_in=secret_in, secret_status=secret_status, creator=creator
         )
-    assert "already exists" in str(exc_info.value)
 
 
 @pytest.mark.asyncio
@@ -639,6 +667,95 @@ async def test_get_secret_by_id_and_use_case_not_found(db_session: AsyncSession)
     )
 
     assert result is None
+
+
+@pytest.mark.asyncio
+async def test_get_project_scoped_secret_filters_by_use_case(db_session: AsyncSession) -> None:
+    env = await factory.create_basic_test_environment(db_session)
+    secret = await create_project_scoped_secret(
+        session=db_session,
+        project_id=env.project.id,
+        name="test-hf-secret-2",
+        secret_type=SecretKind.KUBERNETES_SECRET,
+        status=SecretStatus.SYNCED,
+        creator="creator@example.com",
+        use_case=SecretUseCase.HUGGING_FACE,
+    )
+
+    found = await get_project_scoped_secret(db_session, secret.id, use_case=SecretUseCase.HUGGING_FACE)
+    missing = await get_project_scoped_secret(db_session, secret.id, use_case=SecretUseCase.S3)
+
+    assert found is not None
+    assert found.id == secret.id
+    assert missing is None
+
+
+@pytest.mark.asyncio
+async def test_get_secrets_for_project_filters_by_scope_and_use_case(db_session: AsyncSession) -> None:
+    env = await factory.create_basic_test_environment(db_session)
+    org_secret = await factory.create_secret_with_project_assignment(
+        db_session,
+        env.project,
+        name="org-hf",
+        secret_status=SecretStatus.SYNCED.value,
+    )
+    org_secret.use_case = SecretUseCase.HUGGING_FACE
+    await db_session.flush()
+
+    project_secret = await create_project_scoped_secret(
+        session=db_session,
+        project_id=env.project.id,
+        name="project-generic",
+        secret_type=SecretKind.KUBERNETES_SECRET,
+        status=SecretStatus.SYNCED,
+        creator="creator@example.com",
+        use_case=SecretUseCase.GENERIC,
+    )
+
+    org_result = await get_secrets_for_project(
+        db_session, env.project.id, scope=SecretScope.ORGANIZATION, use_case=SecretUseCase.HUGGING_FACE
+    )
+    project_result = await get_secrets_for_project(
+        db_session, env.project.id, scope=SecretScope.PROJECT, use_case=SecretUseCase.GENERIC
+    )
+
+    assert [secret.id for secret in org_result] == [org_secret.id]
+    assert [secret.id for secret in project_result] == [project_secret.id]
+
+
+@pytest.mark.asyncio
+async def test_create_organization_scoped_secret_reraises_unexpected_integrity_error(db_session: AsyncSession) -> None:
+    secret_in = OrganizationSecretIn.model_construct(
+        name="org-secret-rethrow",
+        type=None,
+        scope=SecretScope.ORGANIZATION,
+        manifest="apiVersion: external-secrets.io/v1beta1\nkind: ExternalSecret\nmetadata:\n  name: org-secret-rethrow",
+        project_ids=[],
+    )
+
+    with pytest.raises(IntegrityError):
+        await create_organization_scoped_secret(db_session, secret_in, SecretStatus.UNASSIGNED, "creator")
+
+
+@pytest.mark.asyncio
+async def test_create_organization_secret_assignment_creates_pending_assignment(db_session: AsyncSession) -> None:
+    env = await factory.create_basic_test_environment(db_session)
+    secret = await factory.create_secret(
+        db_session,
+        secret_scope=SecretScope.ORGANIZATION.value,
+        status=SecretStatus.UNASSIGNED.value,
+    )
+
+    assignment = await create_organization_secret_assignment(
+        db_session,
+        secret.id,
+        env.project.id,
+        "creator@example.com",
+    )
+
+    assert assignment.organization_secret_id == secret.id
+    assert assignment.project_id == env.project.id
+    assert assignment.status == ProjectSecretStatus.PENDING
 
 
 @pytest.mark.asyncio

@@ -49,8 +49,10 @@ on a Kubernetes cluster using the Helm charts in this repository.
 - [Step 4: Install Application Charts](#step-4-install-application-charts)
   - [AIRM (AI Resource Manager)](#airm-ai-resource-manager)
   - [AIWB (AI Workbench)](#aiwb-ai-workbench)
+  - [Third-party access control](#third-party-access-control)
   - [AI Gateway Discovery](#ai-gateway-discovery)
   - [Chart defaults that assume cluster-forge service names](#chart-defaults-that-assume-cluster-forge-service-names)
+  - [Browser uploads to object storage](#browser-uploads-to-object-storage)
   - [Upgrading](#upgrading)
 - [Step 5: Onboard a Cluster](#step-5-onboard-a-cluster)
 - [Verification](#verification)
@@ -89,7 +91,10 @@ helm/
 
 ## Prerequisites
 
-- **Kubernetes** 1.28+ cluster with AMD GPUs
+- **Kubernetes** 1.30+ cluster with AMD GPUs. The AIRM agent's admission policy requires 1.30.
+  To install the agent on an older cluster, set
+  `airm-agent.airm.agent.admissionPolicy.enabled=false`. With the policy off, the agent can bind
+  its project role, which reads secrets and writes workloads, into any namespace.
 - **Helm** 3.x or 4.x
 - **kubectl** configured for your cluster
 - A **domain name** for ingress routing (referred to as `<YOUR-DOMAIN>` throughout this guide)
@@ -100,8 +105,9 @@ helm/
   [Example Gateway for app routing](#example-gateway-for-app-routing).
 - **OpenBao** (AIWB modes only — not required for standalone AIRM): a
   Vault-compatible backend with a Ready `ClusterSecretStore`, unless you
-  disable the API-key store (`openBao.enabled: false` on the AIWB chart and
-  `openbaoToken.enabled: false` on `aiwb-external-secrets`). Bootstrap
+  turn off API-key management (`apiKeysManagement.enabled: false` on the AIWB
+  chart and `openbaoToken.enabled: false` on `aiwb-external-secrets`; see
+  [Third-party access control](#third-party-access-control)). Bootstrap
   secrets can still be created as Kubernetes Secrets by hand (see
   [Option B](#option-b-manual-secret-creation)). With OpenBao enabled, AIWB
   API-key creation requires External Secrets Operator plus this store at
@@ -137,30 +143,30 @@ application charts. They are organized into tiers based on install order.
 
 These operators and CRD providers must be installed first, as other components depend on them.
 
-| Component                                   | Purpose                                                                                                                                                                                                                                                                                                                                                                                                           | Substitutable?                                                                                        | Installation                                                                                                                                                                                                                                                                                                                 |
-| ------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **cert-manager**                            | TLS certificate management. Used by RabbitMQ for TLS and by the AIRM agent for webhook certificates.                                                                                                                                                                                                                                                                                                              | No                                                                                                    | [cert-manager docs](https://cert-manager.io/docs/installation/helm/)                                                                                                                                                                                                                                                         |
-| **CloudNative-PG (CNPG) Operator**          | Manages PostgreSQL database clusters. AIRM and AIWB each require a PostgreSQL instance.                                                                                                                                                                                                                                                                                                                           | Yes — see [Bringing Your Own Infrastructure](#bringing-your-own-infrastructure)                       | [CNPG docs](https://cloudnative-pg.io/documentation/current/installation_upgrade/)                                                                                                                                                                                                                                           |
-| **RabbitMQ Cluster Operator**               | Manages RabbitMQ clusters. Used for messaging between the AIRM API and the cluster Agent. Not required for standalone AIWB.                                                                                                                                                                                                                                                                                       | No                                                                                                    | [RabbitMQ Operator docs](https://www.rabbitmq.com/kubernetes/operator/install-operator). Recommended: install via `kubectl apply -f https://github.com/rabbitmq/cluster-operator/releases/latest/download/cluster-operator.yml`                                                                                              |
-| **External Secrets Operator**               | Synchronizes secrets from an external backend (Vault, OpenBao, etc.) into Kubernetes Secrets. [Option B](#option-b-manual-secret-creation) replaces ESO only for _bootstrap_ secrets. With OpenBao enabled (the default), ESO and a Ready `ClusterSecretStore` remain required at runtime because AIWB creates per-key `ExternalSecret` objects. With `openBao.enabled: false` and Option B, ESO is not required. | Bootstrap: Yes — manual secrets. Runtime: No, unless OpenBao is disabled.                             | [ESO docs](https://external-secrets.io/latest/introduction/getting-started/)                                                                                                                                                                                                                                                 |
-| **Gateway API CRDs + a Gateway controller** | Kubernetes-native HTTP routing. AIRM and AIWB create `HTTPRoute`s that attach to a Gateway you provide (chart defaults: name `https` in namespace `envoy-gateway-system`). Any Gateway API implementation is fine; those default names are cluster-forge conventions, not a requirement to use Envoy Gateway. Deprecated `kgateway.*` Helm keys still override if set.                                            | Yes — any Gateway API implementation                                                                  | `kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.1/standard-install.yaml`. Then a controller ([Gateway API docs](https://gateway-api.sigs.k8s.io/guides/#installing-gateway-api)). Worked example: [Example Gateway for app routing](#example-gateway-for-app-routing). |
-| **Gateway API Inference Extension**         | `InferencePool` CRDs used by `ai-gateway-discovery` to route to KServe predictor pods. Skip unless you install that chart.                                                                                                                                                                                                                                                                                        | No for the `ai-gateway-discovery` path                                                                | `kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api-inference-extension/releases/download/v1.6.1/manifests.yaml`. [Inference Extension docs](https://gateway-api-inference-extension.sigs.k8s.io/)                                                                                                |
-| **OpenTelemetry Operator**                  | Manages OpenTelemetry collectors. AIWB deploys a DaemonSet collector on AIM accelerator nodes (GPU or supported EPYC) for vLLM inference metrics. **The Operator CRDs are required even when you will not scrape metrics**: the AIWB chart always creates an `OpenTelemetryCollector`, so `helm install aiwb` fails without `opentelemetry.io/v1beta1`.                                                           | No for the AIWB chart install; the collector itself is unused on clusters that are not serving models | [OTel Operator docs](https://opentelemetry.io/docs/platforms/kubernetes/operator/)                                                                                                                                                                                                                                           |
-| **KEDA**                                    | Event-driven autoscaler. Required by KServe for autoscaling `InferenceService` pods based on metrics.                                                                                                                                                                                                                                                                                                             | No                                                                                                    | [KEDA docs](https://keda.sh/docs/latest/deploy/). Optionally add the [Kedify OTEL Scaler](https://kedify.io/scalers/otel) for OpenTelemetry-based scaling triggers.                                                                                                                                                          |
-| **Prometheus Operator CRDs**                | `ServiceMonitor`, `PodMonitor`, and related CRDs required by the LGTM observability stack. Install the CRDs even if you bring your own Prometheus.                                                                                                                                                                                                                                                                | No                                                                                                    | Included in the [kube-prometheus-stack](https://github.com/prometheus-community/helm-charts/tree/main/charts/kube-prometheus-stack) chart, or install CRDs standalone from [prometheus-operator releases](https://github.com/prometheus-operator/prometheus-operator/releases).                                              |
+| Component                                   | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                     | Substitutable?                                                                                        | Installation                                                                                                                                                                                                                                                                                                                 |
+| ------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **cert-manager**                            | TLS certificate management. Used by RabbitMQ for TLS and by the AIRM agent for webhook certificates.                                                                                                                                                                                                                                                                                                                        | No                                                                                                    | [cert-manager docs](https://cert-manager.io/docs/installation/helm/)                                                                                                                                                                                                                                                         |
+| **CloudNative-PG (CNPG) Operator**          | Manages PostgreSQL database clusters. AIRM and AIWB each require a PostgreSQL instance.                                                                                                                                                                                                                                                                                                                                     | Yes — see [Bringing Your Own Infrastructure](#bringing-your-own-infrastructure)                       | [CNPG docs](https://cloudnative-pg.io/documentation/current/installation_upgrade/)                                                                                                                                                                                                                                           |
+| **RabbitMQ Cluster Operator**               | Manages RabbitMQ clusters. Used for messaging between the AIRM API and the cluster Agent. Not required for standalone AIWB.                                                                                                                                                                                                                                                                                                 | No                                                                                                    | [RabbitMQ Operator docs](https://www.rabbitmq.com/kubernetes/operator/install-operator). Recommended: install via `kubectl apply -f https://github.com/rabbitmq/cluster-operator/releases/latest/download/cluster-operator.yml`                                                                                              |
+| **External Secrets Operator**               | Synchronizes secrets from an external backend (Vault, OpenBao, etc.) into Kubernetes Secrets. [Option B](#option-b-manual-secret-creation) replaces ESO only for _bootstrap_ secrets. With OpenBao enabled (the default), ESO and a Ready `ClusterSecretStore` remain required at runtime because AIWB creates per-key `ExternalSecret` objects. With `apiKeysManagement.enabled: false` and Option B, ESO is not required. | Bootstrap: Yes — manual secrets. Runtime: No, unless OpenBao is disabled.                             | [ESO docs](https://external-secrets.io/latest/introduction/getting-started/)                                                                                                                                                                                                                                                 |
+| **Gateway API CRDs + a Gateway controller** | Kubernetes-native HTTP routing. AIRM and AIWB create `HTTPRoute`s that attach to a Gateway you provide (chart defaults: name `https` in namespace `envoy-gateway-system`). Any Gateway API implementation is fine; those default names are cluster-forge conventions, not a requirement to use Envoy Gateway. Deprecated `kgateway.*` Helm keys still override if set.                                                      | Yes — any Gateway API implementation                                                                  | `kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.1/standard-install.yaml`. Then a controller ([Gateway API docs](https://gateway-api.sigs.k8s.io/guides/#installing-gateway-api)). Worked example: [Example Gateway for app routing](#example-gateway-for-app-routing). |
+| **Gateway API Inference Extension**         | `InferencePool` CRDs used by `ai-gateway-discovery` to route to KServe predictor pods. Skip unless you install that chart.                                                                                                                                                                                                                                                                                                  | No for the `ai-gateway-discovery` path                                                                | `kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api-inference-extension/releases/download/v1.6.1/manifests.yaml`. [Inference Extension docs](https://gateway-api-inference-extension.sigs.k8s.io/)                                                                                                |
+| **OpenTelemetry Operator**                  | Manages OpenTelemetry collectors. AIWB deploys a DaemonSet collector on AIM accelerator nodes (GPU or supported EPYC) for vLLM inference metrics. **The Operator CRDs are required even when you will not scrape metrics**: the AIWB chart always creates an `OpenTelemetryCollector`, so `helm install aiwb` fails without `opentelemetry.io/v1beta1`.                                                                     | No for the AIWB chart install; the collector itself is unused on clusters that are not serving models | [OTel Operator docs](https://opentelemetry.io/docs/platforms/kubernetes/operator/)                                                                                                                                                                                                                                           |
+| **KEDA**                                    | Event-driven autoscaler. Required by KServe for autoscaling `InferenceService` pods based on metrics.                                                                                                                                                                                                                                                                                                                       | No                                                                                                    | [KEDA docs](https://keda.sh/docs/latest/deploy/). Optionally add the [Kedify OTEL Scaler](https://kedify.io/scalers/otel) for OpenTelemetry-based scaling triggers.                                                                                                                                                          |
+| **Prometheus Operator CRDs**                | `ServiceMonitor`, `PodMonitor`, and related CRDs required by the LGTM observability stack. Install the CRDs even if you bring your own Prometheus.                                                                                                                                                                                                                                                                          | No                                                                                                    | Included in the [kube-prometheus-stack](https://github.com/prometheus-community/helm-charts/tree/main/charts/kube-prometheus-stack) chart, or install CRDs standalone from [prometheus-operator releases](https://github.com/prometheus-operator/prometheus-operator/releases).                                              |
 
 ### Tier 2 - Platform Services
 
 These services should be deployed after the operators are running.
 
-| Component                      | Purpose                                                                                                                                                                                                                                                                                                                                                                                                             | Substitutable?                                                                               | Installation                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Keycloak**                   | Identity and access management. AIRM uses the Keycloak Admin API (`python-keycloak`) for user, group, and role management at runtime — a generic OIDC provider is not sufficient. The AIRM API **exits on startup** if it cannot reach Keycloak. See [Example Keycloak install](#example-keycloak-install) and [Keycloak Realm Setup](#keycloak-realm-setup).                                                       | No                                                                                           | Example Deployment below, or the [Keycloak Operator](https://www.keycloak.org/operator/installation)                                                                                                                                                                                                                                                                                                                                          |
-| **MinIO Operator + Tenant**    | S3-compatible object storage. Used by AIWB for dataset and model storage. Not required for standalone AIRM deployments.                                                                                                                                                                                                                                                                                             | Yes — see [Bringing Your Own Infrastructure](#bringing-your-own-infrastructure)              | [MinIO Operator docs](https://min.io/docs/minio/kubernetes/upstream/operations/install-deploy-manage/deploy-operator-helm.html)                                                                                                                                                                                                                                                                                                               |
-| **Observability Stack (LGTM)** | Prometheus, Loki, Grafana, Tempo, Mimir. Provides metrics, logs, and traces. Both AIRM and AIWB query Prometheus for GPU and workload metrics.                                                                                                                                                                                                                                                                      | Yes — any Prometheus-compatible stack                                                        | [Grafana LGTM docs](https://grafana.com/docs/grafana/latest/)                                                                                                                                                                                                                                                                                                                                                                                 |
-| **OpenBao**                    | API-key KV store. AIWB writes keys here and ESO materializes them as Kubernetes Secrets. Default `ClusterSecretStore` name: `openbao-secret-store` (`openBao.secretStoreRef` on the AIWB chart, `externalSecretStore` on the ESO charts). Disable with `openBao.enabled: false` (AIWB) and `openbaoToken.enabled: false` (`aiwb-external-secrets`) when API keys are not needed.                                    | Yes — HashiCorp Vault if the ClusterSecretStore can talk to it; or disable the API-key store | [OpenBao Helm docs](https://openbao.org/docs/platform/k8s/helm/)                                                                                                                                                                                                                                                                                                                                                                              |
-| **Envoy AI Gateway**           | Needed for the bundled `ai.<domain>` front door **and** for fail-closed auth on AIM serving routes (`workloads.<domain>`). `ai-gateway-discovery` writes Envoy AI Gateway `AIGatewayRoute` objects and Envoy Gateway `SecurityPolicy` objects (including `workloads-extauth`). Skip this chart, and this dependency, only for API/UI-only installs; model serving needs that chart or an equivalent Gateway policy. | No for the `ai-gateway-discovery` path                                                       | CRDs then controller (v1.1.0): `helm upgrade -i aieg-crd oci://docker.io/envoyproxy/ai-gateway-crds-helm --version v1.1.0 -n envoy-ai-gateway-system --create-namespace` and `helm upgrade -i aieg oci://docker.io/envoyproxy/ai-gateway-helm --version v1.1.0 -n envoy-ai-gateway-system --create-namespace`. Commands also in [AI Gateway Discovery](#ai-gateway-discovery). [Envoy AI Gateway docs](https://aigateway.envoyproxy.io/docs/) |
-| **cluster-auth (legacy)**      | Not an AIWB prerequisite. The current AIWB app chart does not consume cluster-auth; gateway authentication uses ai-gateway-discovery and OpenBao/ESO instead.                                                                                                                                                                                                                                                       | N/A                                                                                          | Do not install cluster-auth for current AIWB. The external-secrets chart still renders one legacy `cluster-auth-admin-token` ExternalSecret; see [Option A](#option-a-external-secrets-operator).                                                                                                                                                                                                                                             |
+| Component                      | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | Substitutable?                                                                               | Installation                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Keycloak**                   | Identity and access management. AIRM uses the Keycloak Admin API (`python-keycloak`) for user, group, and role management at runtime — a generic OIDC provider is not sufficient. The AIRM API retries for a bounded window on startup if it cannot reach Keycloak (90s by default, `airm-api.airm.backend.startupRetryMaxSeconds`) and **exits** if it is still unreachable when that budget is spent. The chart sizes the pod's `startupProbe` from that same value, so raising it does not need a matching probe change. See [Example Keycloak install](#example-keycloak-install) and [Keycloak Realm Setup](#keycloak-realm-setup). | No                                                                                           | Example Deployment below, or the [Keycloak Operator](https://www.keycloak.org/operator/installation)                                                                                                                                                                                                                                                                                                                                          |
+| **MinIO Operator + Tenant**    | S3-compatible object storage. Used by AIWB for dataset and model storage. Not required for standalone AIRM deployments.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | Yes — see [Bringing Your Own Infrastructure](#bringing-your-own-infrastructure)              | [MinIO Operator docs](https://min.io/docs/minio/kubernetes/upstream/operations/install-deploy-manage/deploy-operator-helm.html)                                                                                                                                                                                                                                                                                                               |
+| **Observability Stack (LGTM)** | Prometheus, Loki, Grafana, Tempo, Mimir. Provides metrics, logs, and traces. Both AIRM and AIWB query Prometheus for GPU and workload metrics.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | Yes — any Prometheus-compatible stack                                                        | [Grafana LGTM docs](https://grafana.com/docs/grafana/latest/)                                                                                                                                                                                                                                                                                                                                                                                 |
+| **OpenBao**                    | API-key KV store. AIWB writes keys here and ESO materializes them as Kubernetes Secrets. Default `ClusterSecretStore` name: `openbao-secret-store` (`openBao.secretStoreRef` on the AIWB chart, `externalSecretStore` on the ESO charts). Disable with `apiKeysManagement.enabled: false` (AIWB) and `openbaoToken.enabled: false` (`aiwb-external-secrets`) when API keys are not needed.                                                                                                                                                                                                                                               | Yes — HashiCorp Vault if the ClusterSecretStore can talk to it; or disable the API-key store | [OpenBao Helm docs](https://openbao.org/docs/platform/k8s/helm/)                                                                                                                                                                                                                                                                                                                                                                              |
+| **Envoy AI Gateway**           | Needed for the bundled `ai.<domain>` front door **and** for fail-closed auth on AIM serving routes (`workloads.<domain>`). `ai-gateway-discovery` writes Envoy AI Gateway `AIGatewayRoute` objects and Envoy Gateway `SecurityPolicy` objects (including `workloads-extauth`). Skip this chart, and this dependency, only for API/UI-only installs; model serving needs that chart or an equivalent Gateway policy.                                                                                                                                                                                                                      | No for the `ai-gateway-discovery` path                                                       | CRDs then controller (v1.1.0): `helm upgrade -i aieg-crd oci://docker.io/envoyproxy/ai-gateway-crds-helm --version v1.1.0 -n envoy-ai-gateway-system --create-namespace` and `helm upgrade -i aieg oci://docker.io/envoyproxy/ai-gateway-helm --version v1.1.0 -n envoy-ai-gateway-system --create-namespace`. Commands also in [AI Gateway Discovery](#ai-gateway-discovery). [Envoy AI Gateway docs](https://aigateway.envoyproxy.io/docs/) |
+| **cluster-auth (legacy)**      | Not an AIWB prerequisite. The current AIWB app chart does not consume cluster-auth; gateway authentication uses ai-gateway-discovery and OpenBao/ESO instead.                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | N/A                                                                                          | Do not install cluster-auth for current AIWB. The external-secrets chart still renders one legacy `cluster-auth-admin-token` ExternalSecret; see [Option A](#option-a-external-secrets-operator).                                                                                                                                                                                                                                             |
 
 ### Tier 3 - AI/ML Stack (Compute Plane)
 
@@ -920,20 +926,21 @@ use the infrastructure ExternalSecret charts to sync secrets from your backend.
 The charts expect a `ClusterSecretStore` named `openbao-secret-store` by default
 (configurable via the `externalSecretStore` value in each chart).
 
-An installation without OpenBao sets `openBao.enabled: false` in the AIWB
-chart, and sets `openbaoToken.enabled: false` in the `aiwb-external-secrets`
+An installation without OpenBao sets `apiKeysManagement.enabled: false` in the
+AIWB chart, and sets `openbaoToken.enabled: false` in the `aiwb-external-secrets`
 chart. The charts then render no OpenBao configuration and need no
-`aiwb-openbao-token` Secret. The API refuses to create, rebind or delete API
-keys with an error, and the UI hides the API-key page. Set the two values
-together: they live in two separate releases and nothing checks that they
-agree. The other bootstrap Secrets still need the `ClusterSecretStore` when
+`aiwb-openbao-token` Secret. The API serves no API-key endpoints and the UI
+hides the API-key page. The older `openBao.enabled: false` has the same effect
+and keeps working. Set the two values together: they live in two separate
+releases and nothing checks that they agree. The other bootstrap Secrets still need the `ClusterSecretStore` when
 this chart syncs them.
 
 This is an install-time choice. Do not disable OpenBao on an installation that
 already has API keys: the API refuses to start, because a key without its
-store cannot be revoked. To resolve it, restore `openBao.enabled: true` and
+store cannot be revoked. To resolve it, restore `apiKeysManagement.enabled: true`
+(and `openBao.enabled: true` if you had turned it off) and
 `openbaoToken.enabled: true`, delete every API key, and only then disable
-OpenBao again.
+API-key management again.
 
 Your secret backend must contain the following keys. Each key must be stored as an
 object with a `value` field (e.g., `{"value": "postgres"}`), not as a raw string,
@@ -972,7 +979,7 @@ directly in the appropriate namespaces.
 With OpenBao enabled (the default), External Secrets Operator and a Ready
 `ClusterSecretStore` are still required at runtime: AIWB creates per-key
 `ExternalSecret` objects, and ESO materializes the gateway credential Secrets.
-With `openBao.enabled: false` (AIWB) and `openbaoToken.enabled: false`
+With `apiKeysManagement.enabled: false` (AIWB) and `openbaoToken.enabled: false`
 (`aiwb-external-secrets`), there is no API-key store and Option B needs no
 `ClusterSecretStore` for AIWB. A combined AIRM install still defaults
 `airm-api.airm.includeDemoSetup` to `true`, and `airm-configure` creates an
@@ -1007,14 +1014,14 @@ kubectl label namespace airm aiwb airm.silogen.ai/gateway-routes=true --overwrit
 
 **AIWB Secrets** (namespace: `aiwb`):
 
-| Secret Name               | Required Data Keys                           |
-| ------------------------- | -------------------------------------------- |
-| `aiwb-cnpg-superuser`     | `username`, `password`                       |
-| `aiwb-cnpg-user`          | `username`, `password`                       |
-| `aiwb-ui-keycloak-secret` | `value`                                      |
-| `aiwb-nextauth-secret`    | `NEXTAUTH_SECRET`                            |
-| `minio-credentials`       | `minio-access-key`, `minio-secret-key`       |
-| `aiwb-openbao-token`      | `value` (omit when `openBao.enabled: false`) |
+| Secret Name               | Required Data Keys                                     |
+| ------------------------- | ------------------------------------------------------ |
+| `aiwb-cnpg-superuser`     | `username`, `password`                                 |
+| `aiwb-cnpg-user`          | `username`, `password`                                 |
+| `aiwb-ui-keycloak-secret` | `value`                                                |
+| `aiwb-nextauth-secret`    | `NEXTAUTH_SECRET`                                      |
+| `minio-credentials`       | `minio-access-key`, `minio-secret-key`                 |
+| `aiwb-openbao-token`      | `value` (omit when `apiKeysManagement.enabled: false`) |
 
 **Standalone AIWB extras** (only when `standAloneMode: true`):
 
@@ -1098,7 +1105,7 @@ kubectl create secret generic minio-credentials -n aiwb \
   --from-literal=minio-access-key='<minio-access-key>' \
   --from-literal=minio-secret-key='<minio-secret-key>'
 
-# OpenBao write token (omit when openBao.enabled=false)
+# OpenBao write token (omit when apiKeysManagement.enabled=false)
 kubectl create secret generic aiwb-openbao-token -n aiwb \
   --from-literal=value='<openbao-apikeys-write-token>'
 
@@ -1276,8 +1283,30 @@ add `--set openBao.secretStoreRef=<NAME>` (must match `externalSecretStore`
 on the ESO charts). Combined AIRM's demo Job still hard-codes
 `openbao-secret-store`; keep that store name for `includeDemoSetup` or
 disable it (see [Step 3](#step-3-install-infrastructure-charts)). To disable
-the API-key store, pass `--set openBao.enabled=false` here and
+API-key management, pass `--set apiKeysManagement.enabled=false` here and
 `--set openbaoToken.enabled=false` on `aiwb-external-secrets`.
+
+**Optional: experimental blueprints.** The AIWB API serves a blueprint catalog and
+endpoints that deploy blueprints into a project only when you pass
+`--set blueprintsExperimental.enabled=true` here. It is off by default. A project can hold
+several deployments of the same blueprint.
+
+- **Host and DNS.** Each deployment is published through the AIM gateway on its own host,
+  `bp-<id>.<YOUR-DOMAIN>`, where the domain is `appDomain` unless you set
+  `blueprintsExperimental.domain` (a bare lowercase DNS name, without scheme, port or path),
+  and `<id>` is the full deployment UUID.
+  You provide a `*.<YOUR-DOMAIN>` DNS record that reaches the gateway and a certificate that
+  covers one label under it; the app charts create neither. A project namespace whose gateway
+  listener uses a `Selector` needs the `airm.silogen.ai/gateway-routes=true` label, or the
+  blueprint routes stay unbound.
+- **Access.** The API adds no authentication to these hosts. Limit who can reach them the way
+  you limit the rest of the install, for example by keeping the gateway behind a VPN.
+- **Routing flag.** Blueprints publish their route whether or not `aim.routing.enabled` is set.
+  That flag governs models and workspaces only.
+- **Permissions.** Enabling the switch also lets the AIWB API create PersistentVolumeClaims,
+  which blueprint charts render.
+- **Recovery.** A failed deployment removes what it created. If the API stops partway through
+  one, the deployment stays pending; delete it with the delete endpoint.
 
 **Standalone deployment** (single namespace, without AIRM -- requires Kyverno):
 
@@ -1297,6 +1326,32 @@ If you override `defaultNamespace` (default `workbench`), pass the same
 `aiGateway.enabled` / `openBao.secretStoreRef` flags as the combined install
 apply here.
 
+### Third-party access control
+
+If access control for models and workspaces is provided by something else, for
+example your own gateway or key management, turn off the built-in pieces at
+install time with three AIWB chart values. They are independent and can be
+set separately.
+
+| Value                       | Effect when `false`                                                                                                                                                                                                                                                                                                                                                                               |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `apiKeysManagement.enabled` | The API Keys section, including binding keys to deployments, disappears from the UI. The AIWB API serves no API-key endpoints. OpenBao is not needed (also set `openbaoToken.enabled: false` on `aiwb-external-secrets`).                                                                                                                                                                         |
+| `aim.routing.enabled`       | Models and workspaces are not published outside the cluster. They are reachable only inside it, and the UI shows their in-cluster address. Routing and route protection are left to your own solution. The built-in chat keeps working. Workspace pages need your own exposure. `ai-gateway-discovery` publishes models through AI Gateway regardless of this value, so do not install it either. |
+| `aiGateway.enabled`         | The UI no longer shows AI Gateway addresses or per-key metrics. Do not install `ai-gateway-discovery` in this setup.                                                                                                                                                                                                                                                                              |
+
+These are install-time choices, and the two changes need different cleanup.
+
+- **API keys.** With `apiKeysManagement.enabled: false` the API refuses to
+  start while API keys exist. Delete every key first, while API key
+  management is still enabled. Reinstalling the application release does not
+  remove them, because the keys live in the database, which is a separate
+  release (or an external database). Changing the value back requires both
+  `apiKeysManagement.enabled` and `openBao.enabled` to be `true`.
+- **Published deployments.** Routes that were already published stay in place
+  after `aim.routing.enabled` becomes `false`, for models and for workspaces.
+  Delete the existing model and workspace deployments, then deploy them again
+  after the change. Until then they remain reachable outside the cluster.
+
 ### AI Gateway Discovery
 
 Optional. Needed for the bundled OpenAI-compatible inference front door
@@ -1313,6 +1368,15 @@ Gateway `SecurityPolicy` objects, plus Gateway API Inference Extension
 `SecurityPolicy` comes with the Envoy Gateway CRDs in
 [Example Gateway for app routing](#example-gateway-for-app-routing). The
 controller refuses to start if `controller.gateway.routeHostname` is empty.
+
+The controller only reads cluster-wide. It writes the objects it creates for
+an `InferenceService` only in namespaces where its `<release>-project`
+ClusterRole is bound. With AIRM, the agent binds it in every project namespace
+through its default `airm.agent.projectGrants` entry, which assumes the release
+name and namespace below; change that entry if you install it under others,
+and upgrade AIRM before this chart. Without AIRM, list the namespaces to
+publish in `controller.projectNamespaces`, for example
+`--set 'controller.projectNamespaces={workbench}'` for standalone AIWB.
 
 ```bash
 kubectl apply --server-side \
@@ -1356,11 +1420,27 @@ helm upgrade --install ai-gateway-discovery ./ai-gateway-discovery \
 #### Audio (speech-to-text) request policy on the workloads route
 
 Speech-to-text deployments serve multipart uploads at
-`/v1/audio/transcriptions`. The AIWB UI points those at the per-service
-workloads route
-(`workloads.<YOUR-DOMAIN>/<namespace>/<workload-id>/...`), not the unified
-`ai.<YOUR-DOMAIN>` front door. Two properties of that route make large audio
-requests work:
+`/v1/audio/transcriptions`. When the unified `ai.<YOUR-DOMAIN>` gateway is
+enabled, the AIWB UI points those at it, because only gateway traffic is
+attributed to the caller's API key on the API-key usage page. Both gateway paths
+attribute it; the UI adds the `x-ai-eg-backend` and `x-ai-eg-model` routing
+headers so that access control reads no body; the gateway still buffers the upload up to the listener's
+`ClientTrafficPolicy` `bufferLimit`. Without the headers, the unified gateway
+buffers the body for authorization up to the `ai-gateway-discovery` chart's
+`controller.bodyAuthMaxRequestBytes` (4 MiB by default).
+
+For HTTP/2 clients the buffered upload is also capped by the listener's HTTP/2
+flow-control window, which Envoy defaults to 64 KiB. Set
+`http2.initialStreamWindowSize` and `http2.initialConnectionWindowSize` on that
+`ClientTrafficPolicy` to its `bufferLimit`, or HTTP/2 uploads above 64 KiB get
+`413 Payload Too Large`. Behind the gateway, vLLM rejects audio files above
+`VLLM_MAX_AUDIO_CLIP_FILESIZE_MB` (default 25 MB); raise it through the AIM
+`env` field.
+
+For larger uploads, or when the gateway is disabled, use the per-service
+workloads route (`workloads.<YOUR-DOMAIN>/<namespace>/<workload-id>/...`).
+Requests on it are not attributed to an API key. Two properties of that route
+make large audio requests work:
 
 - **Access control does not touch the body.** The `workloads-extauth`
   `SecurityPolicy` forwards each request to the workloads ext_authz handler,
@@ -1368,11 +1448,7 @@ requests work:
   id) plus the `Authorization` header. Because the policy sets no
   `bodyToExtAuth`, the request body is never sent to the handler — so a
   `multipart/form-data` upload is authorized without being decoded as JSON and
-  without being buffered to a size ceiling. (The unified `ai.<YOUR-DOMAIN>`
-  header-less path is different: it buffers the body up to the
-  `ai-gateway-discovery` chart's `controller.bodyAuthMaxRequestBytes` (4 MiB by
-  default) to read the model name — which is why the UI uses the per-service
-  workloads URL for audio.)
+  without being buffered to a size ceiling.
 - **The request timeout is sized for batch transcription.** Every generated
   AIM serving route inherits `aim.routing.requestTimeout` (default `30m`),
   which is the ceiling that matters for long transcription jobs.
@@ -1382,7 +1458,7 @@ Because the workloads route **streams** the upload rather than buffering it,
 these charts do not impose a hard per-route maximum body size; the effective
 limit comes from your Gateway's connection buffering and the request timeout
 above. A hard per-route upload-size cap would have to be set on the
-AIM-engine-generated route itself and is planned as a follow-up.
+AIM-engine-generated route itself.
 
 ### Chart defaults that assume cluster-forge service names
 
@@ -1396,6 +1472,24 @@ exist:
 | `minio.url`         | `http://filer-s3.seaweedfs-instance.svc.cluster.local:80`  |
 | `minio.externalUrl` | empty, which falls back to `https://seaweed.<appDomain>`   |
 | `prometheus.url`    | `http://lgtm-stack.otel-lgtm-stack.svc.cluster.local:9090` |
+
+### Browser uploads to object storage
+
+LoRA folder onboarding uploads adapter files from the browser straight to
+object storage through presigned multipart URLs, so the endpoint behind
+`minio.externalUrl` must be reachable from users' browsers and must:
+
+- Allow cross-origin `PUT` requests from the AIWB UI origin (bucket or gateway
+  CORS). Without it the browser blocks every part upload.
+- Expose the `ETag` response header (`Access-Control-Expose-Headers: ETag`).
+  The UI reads the `ETag` of each 64 MiB part to complete the upload, and
+  without it every upload fails after the first part.
+- Accept request bodies of at least 64 MiB. Raise any proxy or gateway body
+  limit on that route (for ingress-nginx, `proxy-body-size`).
+
+The AIWB storage credentials also need `s3:ListBucketMultipartUploads` and
+`s3:AbortMultipartUpload`, which the API uses to clean up unfinished uploads
+when an adapter is deleted.
 
 ### Upgrading
 
@@ -1435,6 +1529,38 @@ helm upgrade ai-gateway-discovery ./ai-gateway-discovery \
 > are unchanged. See [AIWB with another OIDC issuer](#aiwb-with-another-oidc-issuer) for how
 > the API recognises the role.
 
+> **Note**: Upgrade AIRM before AIWB, and wait for it to finish before starting the AIWB upgrade.
+> The AIWB API has no cluster-wide write or Secret access; the AIRM agent grants it access inside
+> each project namespace (`airm-agent.airm.agent.projectGrants`). Confirm the grant exists before
+> upgrading AIWB:
+>
+> ```bash
+> kubectl rollout status deployment/airm-agent -n airm
+> kubectl get rolebinding -A -o jsonpath='{range .items[?(@.roleRef.name=="aiwb-project")]}{.metadata.namespace}{"\n"}{end}'
+> ```
+>
+> The second command lists every project namespace where AIWB can write. If AIWB is installed
+> under a release name, namespace or ServiceAccount other than `aiwb`, set `projectGrants` to
+> match. The agent's admission policy requires Kubernetes 1.30 or later; on an older cluster set
+> `airm-agent.airm.agent.admissionPolicy.enabled=false`. With the policy off, the agent can bind
+> its project role, which reads secrets and writes workloads, into any namespace.
+>
+> A standalone AIWB install is unaffected by the agent: the chart binds `aiwb-project` in
+> `defaultNamespace` itself, and writes outside that namespace are rejected.
+
+> **Note**: The AIWB API probe defaults (readiness: 10 s timeout, 6 tolerated failures) are built
+> into the chart template, so this upgrade applies them without extra flags. Set
+> `backend.probes.liveness.*` or `backend.probes.readiness.*` only to choose other timings. The
+> earlier `backend.livenessProbe` and `backend.readinessProbe` keys in an existing release's values
+> are ignored.
+
+> **Note**: The AIWB API keeps idle connections for 75 s (`backend.keepAliveTimeoutSeconds`). On
+> Envoy Gateway the chart also adds a `BackendTrafficPolicy` that closes idle gateway-to-API
+> connections after 60 s (`gateway.api.upstreamIdleTimeoutSeconds`), so the gateway never sends a
+> request on a connection the API is closing. Both defaults are built into the chart template, so
+> this upgrade applies them without extra flags. Override them only with whole, positive seconds,
+> keeping the gateway value below the API value; the render fails otherwise.
+
 > **Note**: The `airm-configure` Job (see [Step 5](#step-5-onboard-a-cluster)) has a
 > fixed name and no Helm hook, so `helm upgrade` does not re-run it even when
 > `configure.sh` changes. To pick up a fix to the onboarding script on an existing
@@ -1464,6 +1590,9 @@ automatically. Monitor it with:
 kubectl get jobs -n airm
 kubectl logs job/airm-configure -n airm -f
 ```
+
+If the MinIO credentials never sync from the secret store, the Job fails with an error naming
+the secret instead of creating project storage that cannot authenticate.
 
 Once the Job completes successfully, proceed to [Verification](#verification).
 
@@ -1537,15 +1666,15 @@ Desktop), there are several differences from a production environment:
   controller is not required for Helm; it only names a parent and leaves
   HTTPRoutes unaccepted until a controller programs the Gateway.
 - **Email needs a TLD**: APIs and UIs come up with `appDomain=localhost`, but
-  onboarding and E2E beyond health checks use the user `devuser@<appDomain>`.
+  onboarding uses the user `devuser@<appDomain>`.
   AIRM rejects `devuser@localhost` because it is not an email with a TLD. For
-  Step 5 and Robot suites other than health, use a domain with a TLD
+  Step 5, use a domain with a TLD
   (`local.test`, `example.com`) and point `*.local.test` (or equivalent) at
   the Gateway.
 - **Project Ready needs Kaiwo**: Skipping Kaiwo (typical on a GPU-less laptop)
   leaves new projects in `Failed` because the AIRM agent updates a
-  `KaiwoQueueConfig` named `kaiwo`. Health checks still pass; project-provisioning
-  E2E will not.
+  `KaiwoQueueConfig` named `kaiwo`. Health checks still pass; project provisioning
+  does not.
 - **kind has no LoadBalancer**: Envoy Gateway's default data-plane Service is
   `type: LoadBalancer`, so the Gateway stays `Programmed=False`
   (`AddressNotAssigned`) even when HTTPRoutes are `Accepted`. Point the Gateway

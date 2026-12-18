@@ -94,11 +94,18 @@ const REVISION_ANNOTATION = 'airm.silogen.ai/revision';
 // prunes spec.profiles.overrides.precision, so the backend records it here.
 const MODEL_PRECISION_ANNOTATION = 'aiwb.apps.eai.amd.com/precision';
 
+/**
+ * Decodes the JSON-encoded source-tags annotation. The annotation lives on a CR
+ * and can be hand-edited, so anything that is not a list of strings is dropped,
+ * matching the backend's `parse_source_tags`.
+ */
 function parseTags(raw: string | undefined): string[] {
   if (!raw) return [];
   try {
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((tag): tag is string => typeof tag === 'string')
+      : [];
   } catch {
     return [];
   }
@@ -203,6 +210,7 @@ export function customModelToAggregatedAIM(
       tags,
       description: { short: description, full: description },
       onboardPhase: model.phase?.state,
+      capability: model.capability,
       preferredPrecision,
       profileCount: profiles.length,
       defaultProfile,

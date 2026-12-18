@@ -93,7 +93,7 @@ describe('selectiveZodResolver', () => {
       });
       expect(errors.email).toEqual({
         message: 'Invalid email format',
-        type: 'invalid_string',
+        type: 'invalid_format',
       });
       expect(errors.age).toEqual({
         message: 'Must be at least 18',
@@ -144,7 +144,7 @@ describe('selectiveZodResolver', () => {
       });
       expect(errors.email).toEqual({
         message: 'Invalid email format',
-        type: 'invalid_string',
+        type: 'invalid_format',
       });
       // Should not validate unspecified fields
       expect(errors.age).toBeUndefined();
@@ -270,7 +270,7 @@ describe('selectiveZodResolver', () => {
       });
       expect(errors.email).toEqual({
         message: 'Invalid email format',
-        type: 'invalid_string',
+        type: 'invalid_format',
       });
       expect(result.values).toEqual({});
     });
@@ -432,6 +432,126 @@ describe('selectiveZodResolver', () => {
       // Should still work despite non-existent field
       expect(result.errors).toEqual({});
       expect(result.values).toEqual(expect.objectContaining(validFormData));
+    });
+  });
+
+  describe('Field names outside the schema shape', () => {
+    it('should ignore unknown and nested field names on an unrefined object', async () => {
+      const resolver = selectiveZodResolver(basicSchema, {
+        username: ['nonExistentField'],
+      });
+      const options = createMockResolverOptions(['username', 'profile.bio']);
+      const context = createMockContext();
+
+      const result = await resolver(invalidFormData, context, options);
+      const errors = getErrors(result.errors);
+
+      expect(errors.username).toEqual({
+        message: 'Username must be at least 3 characters',
+        type: 'too_small',
+      });
+      expect(errors.email).toBeUndefined();
+      expect(errors.age).toBeUndefined();
+    });
+
+    it('should succeed when only unknown field names are validated', async () => {
+      const resolver = selectiveZodResolver(basicSchema);
+      const options = createMockResolverOptions(['nonExistentField']);
+      const context = createMockContext();
+
+      const result = await resolver(invalidFormData, context, options);
+
+      expect(result.errors).toEqual({});
+    });
+  });
+
+  describe('Pipe schemas (transform/preprocess)', () => {
+    const transformSchema = basicSchema.transform((data) => ({
+      ...data,
+      username: data.username.toUpperCase(),
+    }));
+
+    // Number inputs submit strings, so forms preprocess before validating
+    const preprocessSchema = z.preprocess(
+      (data) => ({ ...(data as object), age: Number((data as any).age) }),
+      basicSchema,
+    );
+
+    it('should report only issues for the requested fields', async () => {
+      const resolver = selectiveZodResolver(transformSchema);
+      const options = createMockResolverOptions(['username']);
+      const context = createMockContext();
+
+      const result = await resolver(invalidFormData, context, options);
+      const errors = getErrors(result.errors);
+
+      expect(errors.username).toEqual({
+        message: 'Username must be at least 3 characters',
+        type: 'too_small',
+      });
+      expect(errors.email).toBeUndefined();
+      expect(errors.age).toBeUndefined();
+      expect(errors.password).toBeUndefined();
+      expect(result.values).toEqual({});
+    });
+
+    it('should succeed when only unrequested fields are invalid', async () => {
+      const resolver = selectiveZodResolver(transformSchema);
+      const options = createMockResolverOptions(['username']);
+      const context = createMockContext();
+
+      const result = await resolver(
+        { ...invalidFormData, username: 'testuser' },
+        context,
+        options,
+      );
+
+      expect(result.errors).toEqual({});
+    });
+
+    it('should return transformed values when the whole schema passes', async () => {
+      const resolver = selectiveZodResolver(transformSchema);
+      const options = createMockResolverOptions();
+      const context = createMockContext();
+
+      const result = await resolver(validFormData, context, options);
+
+      expect(result.errors).toEqual({});
+      expect(result.values).toEqual({ ...validFormData, username: 'TESTUSER' });
+    });
+
+    it('should return preprocessed values when the whole schema passes', async () => {
+      const resolver = selectiveZodResolver(preprocessSchema);
+      const options = createMockResolverOptions();
+      const context = createMockContext();
+
+      const result = await resolver(
+        { ...validFormData, age: '25' },
+        context,
+        options,
+      );
+
+      expect(result.errors).toEqual({});
+      expect(result.values).toEqual(validFormData);
+    });
+
+    it('should report preprocess validation issues for the requested field', async () => {
+      const resolver = selectiveZodResolver(preprocessSchema);
+      const options = createMockResolverOptions(['age']);
+      const context = createMockContext();
+
+      const result = await resolver(
+        { ...invalidFormData, age: '16' },
+        context,
+        options,
+      );
+      const errors = getErrors(result.errors);
+
+      expect(errors.age).toEqual({
+        message: 'Must be at least 18',
+        type: 'too_small',
+      });
+      expect(errors.username).toBeUndefined();
     });
   });
 

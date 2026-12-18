@@ -108,7 +108,8 @@ def test_all_direct_bind_then_use_resource_paths_wait_for_propagation():
     """Every direct resource-level bind consumer must wait before gateway traffic."""
     cases = {
         AIMS_API_KEYS: (
-            "An AIM model is running with api key",
+            # Binds for "An AIM model is running with api key" and the custom STT flow.
+            "The running AIM has an API key",
             "An api key authorized only for model A is created",
         ),
         RESOURCES_DIR / "aiwb_ai_gateway.resource": (
@@ -132,3 +133,23 @@ def test_all_direct_bind_then_use_resource_paths_wait_for_propagation():
             assert "Api key binding should take effect" in block, (
                 f"{path.name}: {keyword} must wait for gateway propagation"
             )
+
+
+def test_ai_gateway_positive_inference_retries_401_for_xds_propagation():
+    """Positive AI Gateway inference steps must retry 401 via GatewayAuthRetry."""
+    text = (RESOURCES_DIR / "aiwb_ai_gateway.resource").read_text()
+    callers = (
+        ("A chat completion request is sent to the AI Gateway for that model", "Send Chat Completion To AI Gateway"),
+        (
+            "An Anthropic Messages request is sent to the AI Gateway for that model",
+            "Send Anthropic Message To AI Gateway",
+        ),
+    )
+    for caller, target in callers:
+        caller_block = _keyword_block(text, caller)
+        assert "Wait Until Keyword Succeeds" in caller_block, (
+            f"{caller} must retry transient 401s while ai-gateway SecurityPolicy xDS propagates"
+        )
+        assert "Attempt Authorized AI Gateway Request" in caller_block
+        assert target in caller_block
+        assert "Unwrap Authorized AI Gateway Response" in caller_block

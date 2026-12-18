@@ -6,9 +6,11 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api_common.collections import FilterCondition, PaginationConditions, SortCondition, SortDirection
+from api_common.exceptions import ConflictException
 from app.workloads.enums import CommonComponentStatus, WorkloadComponentKind, WorkloadStatus, WorkloadType
 from app.workloads.repository import (
     create_workload,
@@ -26,6 +28,7 @@ from app.workloads.repository import (
     get_workloads_accessible_to_user,
     get_workloads_by_ids_in_cluster,
     get_workloads_by_project,
+    get_workloads_in_cluster,
     get_workloads_in_clusters_with_status_count,
     get_workloads_with_running_time_in_project,
     get_workloads_with_status_count,
@@ -975,6 +978,91 @@ async def test_get_workloads_by_ids_in_cluster_empty_input(db_session: AsyncSess
     result = await get_workloads_by_ids_in_cluster(db_session, [], env.cluster.id)
 
     assert result == []
+
+
+@pytest.mark.asyncio
+async def test_insert_workload_time_summary_reraises_unexpected_integrity_error(
+    db_session: AsyncSession,
+) -> None:
+    _ = await factory.create_basic_test_environment(db_session)
+
+    with pytest.raises(IntegrityError):
+        await insert_workload_time_summary(db_session, uuid4(), WorkloadStatus.PENDING, 30)
+
+
+@pytest.mark.asyncio
+async def test_insert_workload_time_summary_duplicate_status_raises_conflict(
+    db_session: AsyncSession,
+) -> None:
+    env = await factory.create_basic_test_environment(db_session)
+    workload = await factory.create_workload(db_session, env.cluster, env.project, status=WorkloadStatus.PENDING.value)
+    await insert_workload_time_summary(db_session, workload.id, WorkloadStatus.PENDING, 30)
+
+    with pytest.raises(ConflictException, match="already exists"):
+        await insert_workload_time_summary(db_session, workload.id, WorkloadStatus.PENDING, 40)
+
+
+@pytest.mark.asyncio
+async def test_get_workloads_in_cluster_returns_paginated_sorted_results(db_session: AsyncSession) -> None:
+    env = await factory.create_basic_test_environment(db_session)
+    first = await factory.create_workload(
+        db_session,
+        env.cluster,
+        env.project,
+        display_name="aaa",
+        status=WorkloadStatus.RUNNING.value,
+    )
+    second = await factory.create_workload(
+        db_session,
+        env.cluster,
+        env.project,
+        display_name="zzz",
+        status=WorkloadStatus.PENDING.value,
+    )
+
+    workloads, total_count = await get_workloads_in_cluster(
+        db_session,
+        env.cluster.id,
+        PaginationConditions(page=1, page_size=1),
+        [SortCondition(field="display_name", direction=SortDirection.desc)],
+        [],
+    )
+
+    assert total_count == 2
+    assert len(workloads) == 1
+    assert workloads[0].id == second.id
+    assert workloads[0].display_name == "zzz"
+
+
+@pytest.mark.asyncio
+async def test_get_workloads_in_cluster_applies_filters(db_session: AsyncSession) -> None:
+    env = await factory.create_basic_test_environment(db_session)
+    running = await factory.create_workload(
+        db_session,
+        env.cluster,
+        env.project,
+        display_name="running-workload",
+        status=WorkloadStatus.RUNNING.value,
+    )
+    await factory.create_workload(
+        db_session,
+        env.cluster,
+        env.project,
+        display_name="pending-workload",
+        status=WorkloadStatus.PENDING.value,
+    )
+
+    workloads, total_count = await get_workloads_in_cluster(
+        db_session,
+        env.cluster.id,
+        PaginationConditions(page=1, page_size=10),
+        [],
+        [FilterCondition(fields=["status"], operator="eq", values=[WorkloadStatus.RUNNING.value])],
+    )
+
+    assert total_count == 1
+    assert len(workloads) == 1
+    assert workloads[0].id == running.id
 
 
 @pytest.mark.asyncio

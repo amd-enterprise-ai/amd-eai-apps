@@ -5,12 +5,14 @@
 """Tests for AIMs Pydantic schemas."""
 
 from decimal import Decimal
+from unittest.mock import patch
 
 import pytest
 from pydantic import ValidationError
 
 from app.aims.constants import AIM_COND_HTTP_ROUTE_READY, AIM_COND_INFERENCE_SERVICE_READY
 from app.aims.enums import AdapterMode, AIMServiceStatus, OptimizationMetric
+from app.aims.profile_yaml import MAX_PROFILE_YAML_BYTES
 from app.aims.schemas import (
     AIMDeployRequest,
     AIMServicePatchRequest,
@@ -365,3 +367,50 @@ def test_aim_service_patch_request_rejects_more_adapters_than_the_crd_allows() -
 def test_aim_service_patch_request_rejects_names_no_artifact_could_have(name: str) -> None:
     with pytest.raises(ValidationError):
         AIMServicePatchRequest(adapters=[name])
+
+
+def _endpoints_with_only_the_inference_service_ready() -> dict[str, str]:
+    svc = make_aim_service_k8s(
+        name="test-aim",
+        namespace="default",
+        status=AIMServiceStatus.RUNNING,
+        as_response=True,
+        conditions=[{"type": AIM_COND_INFERENCE_SERVICE_READY, "status": "True"}],
+    )
+    svc.inference_service_name = "test-aim-isvc"
+    return svc.endpoints
+
+
+def test_aim_service_response_endpoints_wait_for_the_route_when_routing_is_on() -> None:
+    with patch("app.aims.constants.AIM_ROUTING_ENABLED", True):
+        assert _endpoints_with_only_the_inference_service_ready() == {}
+
+
+def test_aim_service_response_endpoints_are_in_cluster_only_when_routing_is_off() -> None:
+    """With routing off no route will ever exist, so the in-cluster address is all there is."""
+    with patch("app.aims.constants.AIM_ROUTING_ENABLED", False):
+        endpoints = _endpoints_with_only_the_inference_service_ready()
+
+    assert endpoints == {"internal": "http://test-aim-isvc-predictor.default.svc.cluster.local"}
+
+
+@pytest.mark.parametrize(
+    "conflicting",
+    [
+        {"engineArgs": {"max-model-len": 8192}},
+        {"engineEnv": [{"name": "A", "value": "1"}]},
+        {"gpuCount": 2},
+        {"containerEnv": [{"name": "A", "value": "1"}]},
+    ],
+)
+def test_aim_deploy_request_refuses_profile_yaml_with_separate_overrides(conflicting: dict) -> None:
+    """The profile file carries the whole profile, so no second source of overrides is accepted."""
+    with pytest.raises(ValidationError) as exc_info:
+        AIMDeployRequest(model="m", profileYaml="engine_args: {}", **conflicting)
+
+    assert "containerEnv" in str(exc_info.value)
+
+
+def test_aim_deploy_request_refuses_an_oversized_profile_yaml_at_the_schema() -> None:
+    with pytest.raises(ValidationError, match="at most"):
+        AIMDeployRequest(model="m", profileYaml="a" * (MAX_PROFILE_YAML_BYTES + 1))

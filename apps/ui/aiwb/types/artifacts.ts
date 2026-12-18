@@ -7,6 +7,10 @@ import type { components } from '@/types/api';
 export const ARTIFACT_DESCRIPTION_ANNOTATION =
   'aiwb.apps.eai.amd.com/description';
 export const SUBMITTER_ANNOTATION = 'airm.silogen.ai/submitter';
+export const TRAINING_HYPERPARAMETERS_ANNOTATION =
+  'aiwb.apps.eai.amd.com/training-hyperparameters';
+export const TRAINING_DATASETS_ANNOTATION =
+  'aiwb.apps.eai.amd.com/training-datasets';
 export const MAX_LORA_ADAPTERS = 64;
 
 export type LoraAdapter = {

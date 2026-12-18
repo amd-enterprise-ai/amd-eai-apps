@@ -1,0 +1,22 @@
+{
+  "get deploy airm-ui -n airm -o json": [
+    0,
+    "{\"status\": {\"conditions\": [{\"type\": \"Available\", \"status\": \"True\"}], \"readyReplicas\": 1}, \"spec\": {\"selector\": {\"matchLabels\": {\"app\": \"airm-ui\"}}, \"template\": {\"spec\": {\"containers\": [{\"env\": [{\"name\": \"KEYCLOAK_ISSUER\", \"value\": \"https://kc.example.com/realms/airm\"}, {\"name\": \"KEYCLOAK_ISSUER_INTERNAL_URL\", \"value\": \"http://keycloak.keycloak.svc.cluster.local:8080/realms/airm/\"}], \"name\": \"airm-ui\"}]}}}}",
+    ""
+  ],
+  "get --raw /api/v1/namespaces/airm/services/airm-ui/proxy/api/auth/providers": [
+    1,
+    "",
+    "Error from server (InternalError): an error on the server (\"Internal Server Error\") has prevented the request from succeeding"
+  ],
+  "get --raw /api/v1/namespaces/airm/services/airm-ui/proxy/api/auth/session": [
+    1,
+    "",
+    "Error from server (InternalError): an error on the server (\"Internal Server Error\") has prevented the request from succeeding"
+  ],
+  "logs -n airm -l app=airm-ui --all-containers --prefix --since=30m --tail=10000 --max-log-requests=20": [
+    0,
+    "[pod/airm-ui-example/airm-ui] 2026-01-01 09:14:03 \u001b[33mwarn\u001b[39m: OIDC discovery attempt failed, retrying: Error: OIDC discovery document from http://keycloak.keycloak.svc.cluster.local:8080/realms/airm/.well-known/openid-configuration names the issuer https://kc.example.com/realms/airm, but OIDC_ISSUER is http://localhost:8080/realms/airm",
+    ""
+  ]
+}

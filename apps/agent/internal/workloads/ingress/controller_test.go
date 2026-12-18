@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	agent "github.com/silogen/agent/internal/common"
 	"github.com/stretchr/testify/assert"
+	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -26,6 +27,7 @@ import (
 
 func TestReconcile_AddsFinalizer(t *testing.T) {
 	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
 	_ = networkingv1.AddToScheme(scheme)
 
 	ing := &networkingv1.Ingress{
@@ -57,6 +59,7 @@ func TestReconcile_AddsFinalizer(t *testing.T) {
 
 func TestReconcile_HandlesDeletion(t *testing.T) {
 	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
 	_ = networkingv1.AddToScheme(scheme)
 
 	workloadID := uuid.New()
@@ -98,6 +101,7 @@ func TestReconcile_HandlesDeletion(t *testing.T) {
 
 func TestReconcile_IgnoresIngressWithoutWorkloadLabel(t *testing.T) {
 	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
 	_ = networkingv1.AddToScheme(scheme)
 
 	ing := &networkingv1.Ingress{

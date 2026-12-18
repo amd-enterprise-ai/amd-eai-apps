@@ -14,6 +14,7 @@ Resource            resources/custom_model_list.resource
 Resource            resources/airm_projects.resource
 
 Suite Teardown      Run Keywords    Clean Up All Created Custom Models    AND    Clean Up All Created Projects
+Test Tags           needs-aim-images    requires-base-image-family
 Test Setup          Open test browser
 Test Teardown       Close test browser
 
@@ -24,9 +25,9 @@ Custom models tab shows an empty state for a project with no imports
     ...                imported should display the empty-state placeholder rather
     ...                than an empty card grid — this distinguishes "nothing imported
     ...                yet" from a filtered result set that happens to be empty.
-    [Tags]    ui    models    custom-models    list    smoke
+    [Tags]    ui    models    custom-models    list    smoke    -needs-aim-images    -requires-base-image-family
 
-    Given a ready project with user access exists
+    Given a fresh project with user access exists
     And user is logged in
     And project "${TEST_PROJECT}[name]" is selected
     When user is on the custom models tab

@@ -1,0 +1,17 @@
+{
+  "exec -n seaweedfs-instance seaweed-volume-0 -- df -P /data0/": [
+    0,
+    "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x 100 90 10 90% /data0",
+    ""
+  ],
+  "exec -n seaweedfs-instance seaweed-volume-1 -- df -P /data0/": [
+    0,
+    "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x 100 90 10 90% /data0",
+    ""
+  ],
+  "exec -n seaweedfs-instance seaweed-volume-2 -- df -P /data0/": [
+    0,
+    "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x 100 90 10 90% /data0",
+    ""
+  ]
+}

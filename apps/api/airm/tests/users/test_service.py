@@ -17,6 +17,7 @@ from api_common.exceptions import ConflictException, ExternalServiceError, NotFo
 from app.users.repository import get_user, get_user_by_email
 from app.users.schemas import InviteUser, UserDetailsUpdate, UserResponse, UserRoleEnum, UserRolesUpdate
 from app.users.service import (
+    _register_federated_user,
     assign_roles_to_user,
     create_user,
     delete_user,
@@ -144,6 +145,55 @@ async def test_assign_roles_to_user_success(db_session: AsyncSession) -> None:
 
 
 @pytest.mark.asyncio
+async def test_assign_roles_to_user_unassigns_platform_admin_when_roles_empty(db_session: AsyncSession) -> None:
+    env = await factory.create_basic_test_environment(db_session)
+    target_user = await factory.create_user(
+        db_session, email="admin@test.com", keycloak_user_id="03890db1-9627-4663-ae0b-6a74ef1ff639"
+    )
+    user_role_request = UserRolesUpdate(roles=[])
+    existing_admin_role = {"id": "role-id-1", "name": "Platform Administrator"}
+
+    with (
+        patch("app.users.service.assign_roles_to_user_keycloak", return_value=None) as mock_assign_roles,
+        patch("app.users.service.unassign_roles_to_user", return_value=None) as mock_unassign_roles,
+        patch(
+            "app.users.service.get_assigned_roles_to_user",
+            return_value={"realmMappings": [existing_admin_role]},
+        ),
+        patch("app.users.service.get_all_available_realm_roles", return_value=[existing_admin_role]),
+    ):
+        kc_admin = AsyncMock(spec=KeycloakAdmin)
+        await assign_roles_to_user(kc_admin, target_user, user_role_request, "admin")
+
+    mock_assign_roles.assert_not_called()
+    mock_unassign_roles.assert_awaited_once_with(
+        kc_admin=kc_admin, user_id="03890db1-9627-4663-ae0b-6a74ef1ff639", roles=[existing_admin_role]
+    )
+
+
+@pytest.mark.asyncio
+async def test_assign_roles_to_user_noop_when_platform_admin_already_assigned(db_session: AsyncSession) -> None:
+    await factory.create_basic_test_environment(db_session)
+    target_user = await factory.create_user(
+        db_session, email="admin-noop@test.com", keycloak_user_id="03890db1-9627-4663-ae0b-6a74ef1ff640"
+    )
+    user_role_request = UserRolesUpdate(roles=[UserRoleEnum.PLATFORM_ADMIN])
+    existing_admin_role = {"id": "role-id-1", "name": "Platform Administrator"}
+
+    with (
+        patch("app.users.service.assign_roles_to_user_keycloak", return_value=None) as mock_assign_roles,
+        patch("app.users.service.unassign_roles_to_user", return_value=None) as mock_unassign_roles,
+        patch("app.users.service.get_assigned_roles_to_user", return_value={"realmMappings": [existing_admin_role]}),
+        patch("app.users.service.get_all_available_realm_roles", return_value=[existing_admin_role]),
+    ):
+        kc_admin = AsyncMock(spec=KeycloakAdmin)
+        await assign_roles_to_user(kc_admin, target_user, user_role_request, "admin")
+
+    mock_assign_roles.assert_not_called()
+    mock_unassign_roles.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_create_user_success(db_session: AsyncSession) -> None:
     """Test successful user creation with real database operations."""
     env = await factory.create_basic_test_environment(db_session)
@@ -260,6 +310,34 @@ async def test_get_users_with_real_data(db_session: AsyncSession) -> None:
     assert users[0].email in emails
     assert users[1].email in emails
     assert users[2].email in emails
+
+
+@pytest.mark.asyncio
+async def test_get_users_skips_federated_user_when_registration_returns_none(db_session: AsyncSession) -> None:
+    env = await factory.create_basic_test_environment(db_session)
+    existing_user = await factory.create_user(db_session, email="existing@test.com", keycloak_user_id="kc-existing")
+
+    keycloak_users = [
+        {
+            "id": "kc-existing",
+            "email": "existing@test.com",
+            "firstName": "Existing",
+            "lastName": "User",
+            "enabled": True,
+        },
+        {"id": "kc-missing-email", "firstName": "No", "lastName": "Email", "enabled": True},
+    ]
+
+    with (
+        patch("app.users.service.get_users_in_role", return_value=[]),
+        patch("app.users.service.get_users_from_keycloak", return_value=keycloak_users),
+        patch("app.users.service.get_users_from_db", return_value=[existing_user]),
+        patch("app.users.service._register_federated_user", return_value=None),
+    ):
+        result = await get_users(AsyncMock(spec=KeycloakAdmin), db_session)
+
+    assert len(result) == 1
+    assert result[0].email == "existing@test.com"
 
 
 @pytest.mark.asyncio
@@ -808,3 +886,42 @@ async def test_assign_roles_when_platform_admin_role_not_found(db_session: Async
 
     # Should not call assign_roles since the role doesn't exist
     mock_assign_roles.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_register_federated_user_returns_none_without_email(db_session: AsyncSession) -> None:
+    result = await _register_federated_user(db_session, {"id": "kc-no-email"})
+    assert result is None
+
+
+@pytest.mark.asyncio
+@patch("app.users.service.get_user_by_email")
+@patch("app.users.service.get_users_by_keycloak_ids")
+@patch("app.users.service.create_user_in_db")
+async def test_register_federated_user_reuses_existing_user_on_conflict(
+    mock_create_user_in_db: AsyncMock,
+    mock_get_users_by_keycloak_ids: AsyncMock,
+    mock_get_user_by_email: AsyncMock,
+    db_session: AsyncSession,
+) -> None:
+    existing_user = await factory.create_user(
+        db_session,
+        email="existing@example.com",
+        keycloak_user_id="kc-existing",
+    )
+    mock_create_user_in_db.side_effect = ConflictException("already exists")
+    mock_get_users_by_keycloak_ids.return_value = [existing_user]
+    mock_get_user_by_email.return_value = await factory.create_user(
+        db_session,
+        email="other@example.com",
+        keycloak_user_id="kc-other",
+    )
+
+    result = await _register_federated_user(
+        db_session,
+        {"id": "kc-existing", "email": "existing@example.com", "firstName": "Existing", "lastName": "User"},
+    )
+
+    assert result is existing_user
+    mock_get_users_by_keycloak_ids.assert_awaited_once_with(db_session, ["kc-existing"])
+    mock_get_user_by_email.assert_not_called()

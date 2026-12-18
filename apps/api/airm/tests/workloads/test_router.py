@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID, uuid4
 
 import pytest
+import yaml
 from fastapi import HTTPException, status
 from fastapi.testclient import TestClient
 
@@ -492,6 +493,43 @@ async def test_create_workload_file_too_large() -> None:
 
     assert response.status_code == status.HTTP_400_BAD_REQUEST
     assert response.json()["detail"] == "File size too large. Max size is 2 MB."
+
+
+@pytest.mark.asyncio
+@override_dependencies(WORKLOAD_SUBMIT_OVERRIDES)
+async def test_submit_workload_unhealthy_cluster() -> None:
+    project_id = "99a3f8c2-a23d-4ac6-b2a9-502305925ff3"
+    cluster_id = "99a3f8c2-a23d-4ac6-b2a9-502305925ff3"
+    project = _make_test_project(project_id, cluster_id)
+    project.cluster.last_heartbeat_at = None
+
+    with runtime_dependency_overrides({validate_and_get_project_from_query: lambda: project}):
+        with TestClient(app) as client:
+            response = client.post(
+                f"/v1/workloads?projectId={project_id}&displayName=SampleWorkload",
+                files={"manifest": ("sample.yaml", yml_content, "application/x-yaml")},
+            )
+
+    assert response.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+
+
+@pytest.mark.asyncio
+@patch("app.workloads.router.validate_and_parse_workload_manifest", side_effect=yaml.YAMLError("invalid yaml"))
+@override_dependencies(WORKLOAD_SUBMIT_OVERRIDES)
+async def test_submit_workload_invalid_yaml(_mock_validate_manifest: MagicMock) -> None:
+    project_id = "99a3f8c2-a23d-4ac6-b2a9-502305925ff3"
+    cluster_id = "99a3f8c2-a23d-4ac6-b2a9-502305925ff3"
+    project = _make_test_project(project_id, cluster_id)
+
+    with runtime_dependency_overrides({validate_and_get_project_from_query: lambda: project}):
+        with TestClient(app) as client:
+            response = client.post(
+                f"/v1/workloads?projectId={project_id}&displayName=SampleWorkload",
+                files={"manifest": ("sample.yaml", yml_content, "application/x-yaml")},
+            )
+
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    assert "Invalid YAML content" in response.json()["detail"]
 
 
 @pytest.mark.asyncio

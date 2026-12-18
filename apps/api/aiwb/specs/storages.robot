@@ -15,7 +15,7 @@ Test Teardown       Run Keywords    Clean Up All Created AIWB Storages    AND   
 *** Test Cases ***
 Create storage without explicit credential key names
     [Documentation]    A user can create storage from an S3 secret without naming key fields.
-    [Tags]    storage    create    smoke
+    [Tags]    storage    create    smoke    pr-smoke
     Given a ready project with user access exists
     And a secret "storage-creds" with use case "S3" is created via AIWB
     When a storage "auto-key-resolution" is created from prepared secret without credential key names
@@ -50,7 +50,7 @@ Create storage fails when omitted key names are not discoverable
 
 List storages returns created storages in the project
     [Documentation]    A user can list storage configurations created in the project.
-    [Tags]    storage    list    smoke
+    [Tags]    storage    list    smoke    pr-smoke
     Given a ready project with user access exists
     And a secret "storage-list-creds" with use case "S3" is created via AIWB
     And a storage "list-storage-a" is created from prepared secret without credential key names

@@ -32,6 +32,7 @@
 // of letting the request through to Envoy AI Gateway's built-in unfiltered list. This is done here
 // rather than with a dedicated /v1/models route because attaching a foreign route to the
 // AI-gateway-managed Gateway destabilises its extProc filter placement and breaks inference.
+// A request carrying anthropic-version gets the same list in the Anthropic shape.
 package authz
 
 import (
@@ -169,7 +170,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			h.reply(w, http.StatusInternalServerError, "internal error", "", "")
 			return
 		}
-		h.replyModels(w, list)
+		if r.Header.Get(aigateway.AnthropicVersionHeader) != "" {
+			h.replyModels(w, list.Anthropic())
+		} else {
+			h.replyModels(w, list)
+		}
 		return
 	}
 	// For a bodyless request (model and backend empty) authorize resolves to every managed
@@ -596,7 +601,7 @@ func workloadIDFromPath(path string) (string, bool) {
 // and stop. So we cannot emit a literal 200; 203 (Non-Authoritative Information — the response was
 // transformed by a proxy, which is literally the case) is a success the OpenAI SDKs accept while
 // signalling Envoy to short-circuit. The JSON body is the filtered list.
-func (h *Handler) replyModels(w http.ResponseWriter, list models.List) {
+func (h *Handler) replyModels(w http.ResponseWriter, list any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusNonAuthoritativeInfo) // 203
 	if err := json.NewEncoder(w).Encode(list); err != nil {

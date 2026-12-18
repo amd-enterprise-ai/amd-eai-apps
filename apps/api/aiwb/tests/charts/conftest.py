@@ -7,6 +7,7 @@ from uuid import uuid4
 import pytest_asyncio
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.charts.config import MLFLOW_CHART_NAME, VSCODE_CHART_NAME
 from app.charts.models import Chart
 from app.workloads.enums import WorkloadType
 from tests import factory
@@ -36,15 +37,15 @@ async def workspace_charts(db_session: AsyncSession) -> tuple[Chart, Chart]:
     """Creates workspace charts with specific names for testing usage_scope.
 
     Uses real chart names from config to test the usage_scope mapping:
-    - dev-workspace-vscode -> user scope
-    - dev-tracking-mlflow -> namespace scope
+    - VS Code -> user scope
+    - MLflow -> namespace scope
     """
     vscode_chart = await factory.create_chart(
-        db_session, name="dev-workspace-vscode", chart_type=WorkloadType.WORKSPACE, signature={"param": "value"}
+        db_session, name=VSCODE_CHART_NAME, chart_type=WorkloadType.WORKSPACE, signature={"param": "value"}
     )
 
     mlflow_chart = await factory.create_chart(
-        db_session, name="dev-tracking-mlflow", chart_type=WorkloadType.WORKSPACE, signature={"param": "value"}
+        db_session, name=MLFLOW_CHART_NAME, chart_type=WorkloadType.WORKSPACE, signature={"param": "value"}
     )
 
     return vscode_chart, mlflow_chart

@@ -14,6 +14,7 @@ from app.workloads.enums import WorkloadStatus, WorkloadType
 from app.workspaces.enums import WorkspaceType, workspace_type_chart_name_mapping
 from app.workspaces.utils import (
     check_workspace_availability_per_namespace,
+    drop_http_routes,
     get_workspaces_hostname,
     pin_workspace_route_hostname,
 )
@@ -381,3 +382,17 @@ async def test_check_workspace_availability_different_chart_allows(db_session: A
         db_session, "test-namespace", WorkspaceType.VSCODE, "user1@example.com"
     )
     assert result is True
+
+
+_SERVICE = "apiVersion: v1\nkind: Service\nmetadata:\n  name: svc\n"
+
+
+def test_drop_http_routes_keeps_everything_else() -> None:
+    out = drop_http_routes(f"{_SERVICE}---\n{_HTTPROUTE}")
+
+    kinds = [doc["kind"] for doc in yaml.safe_load_all(out) if doc]
+    assert kinds == ["Service"]
+
+
+def test_drop_http_routes_returns_a_manifest_without_routes_verbatim() -> None:
+    assert drop_http_routes(_SERVICE) == _SERVICE

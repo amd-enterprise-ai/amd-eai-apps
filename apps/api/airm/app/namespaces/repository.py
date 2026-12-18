@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from api_common.models import set_updated_fields
 
+from ..projects.models import Project
 from .enums import NamespaceStatus
 from .models import Namespace
 
@@ -20,6 +21,16 @@ async def create_namespace(session: AsyncSession, namespace: Namespace) -> Names
     return namespace
 
 
+async def lock_namespace_project(session: AsyncSession, namespace: Namespace) -> None:
+    """Take the owning project's row lock before the namespace row is written.
+
+    A delete holds the project lock and then writes the namespace; a status writer that flushed the namespace
+    first and then locked the project would wait in the opposite order and deadlock.
+    """
+    if namespace.project_id is not None:
+        await session.execute(select(Project.id).where(Project.id == namespace.project_id).with_for_update(of=Project))
+
+
 async def update_namespace_status(
     session: AsyncSession,
     namespace: Namespace,
@@ -28,6 +39,7 @@ async def update_namespace_status(
     updater: str,
     updated_at: datetime | None = None,
 ) -> Namespace:
+    await lock_namespace_project(session, namespace)
     namespace.status = status
     namespace.status_reason = status_reason
     set_updated_fields(namespace, updater, updated_at)

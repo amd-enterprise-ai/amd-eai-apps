@@ -38,8 +38,7 @@ func NewServer(
 	logger.Info("initializing component", "component", "http-handler")
 	httpRouter := heartbeat.NewHTTPRouter(heartbeatPub, logger)
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("/heartbeats", httpRouter.HandleHeartbeat)
+	mux := newMux(httpRouter.HandleHeartbeat)
 
 	server := &http.Server{
 		Addr:         fmt.Sprintf(":%d", cfg.HTTPPort),
@@ -53,6 +52,19 @@ func NewServer(
 		server: server,
 		logger: logger,
 	}
+}
+
+// newMux serves the heartbeat endpoint and a liveness check. The liveness check lives here, and
+// not on the controller manager, because the manager's listener stops while the manager rebuilds
+// over a changed set of project namespaces. That gap is where the kubelet would otherwise
+// restart the pod.
+func newMux(heartbeats http.HandlerFunc) *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/heartbeats", heartbeats)
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	return mux
 }
 
 func (s *Server) Start(ctx context.Context) error {

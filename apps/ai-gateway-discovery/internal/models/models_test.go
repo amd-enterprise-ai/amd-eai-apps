@@ -7,6 +7,7 @@ package models
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -213,5 +214,50 @@ func TestBuild_UnknownKeyEmpty(t *testing.T) {
 	}
 	if len(list.Data) != 0 {
 		t.Fatalf("ids = %v, want empty", ids(list))
+	}
+}
+
+func TestAnthropic_Shape(t *testing.T) {
+	l := List{Object: "list", Data: []Model{
+		{ID: "a", Object: "model", Created: 1700000000, Backend: "wl-a", Status: "Ready"},
+		{ID: "b", Object: "model", Created: 1700000060, Backend: "wl-b", Status: "NotReady"},
+	}}
+	got := l.Anthropic()
+	if got.HasMore || got.FirstID == nil || *got.FirstID != "a" || got.LastID == nil || *got.LastID != "b" {
+		t.Fatalf("envelope = has_more %v first %v last %v, want false a b", got.HasMore, got.FirstID, got.LastID)
+	}
+	want := AnthropicModel{Type: "model", ID: "b", DisplayName: "b", CreatedAt: "2023-11-14T22:14:20Z", Backend: "wl-b", Status: "NotReady"}
+	if len(got.Data) != 2 || got.Data[1] != want {
+		t.Fatalf("data = %+v, want second entry %+v", got.Data, want)
+	}
+}
+
+// A model served by several backends must appear once, on a Ready backend if it has one.
+func TestAnthropic_OneEntryPerModel(t *testing.T) {
+	l := List{Object: "list", Data: []Model{
+		{ID: "a", Backend: "wl-1", Status: "NotReady"},
+		{ID: "a", Backend: "wl-2", Status: "Ready"},
+		{ID: "a", Backend: "wl-3", Status: "Ready"},
+		{ID: "b", Backend: "wl-4", Status: "NotReady"},
+		{ID: "b", Backend: "wl-5", Status: "Unknown"},
+	}}
+	got := l.Anthropic()
+	if len(got.Data) != 2 || got.Data[0].Backend != "wl-2" || got.Data[1].Backend != "wl-4" {
+		t.Fatalf("data = %+v, want a on wl-2 and b on wl-4", got.Data)
+	}
+	if *got.LastID != "b" {
+		t.Fatalf("last_id = %q, want b", *got.LastID)
+	}
+}
+
+// An empty list must still encode data as [] and the ids as null, as Anthropic does; a nil slice
+// would encode as null and break SDK pagination.
+func TestAnthropic_Empty(t *testing.T) {
+	b, err := json.Marshal(List{Object: "list", Data: []Model{}}.Anthropic())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"data":[],"has_more":false,"first_id":null,"last_id":null}`; string(b) != want {
+		t.Fatalf("got %s, want %s", b, want)
 	}
 }

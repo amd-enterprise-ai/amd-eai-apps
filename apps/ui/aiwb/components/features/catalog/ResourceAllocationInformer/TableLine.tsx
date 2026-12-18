@@ -114,7 +114,10 @@ export const TableLine = memo(
     }
 
     return (
-      <div className="flex gap-2 h-6 items-center">
+      <div
+        className="flex gap-2 h-6 items-center"
+        data-testid={`resource-allocation-${type}`}
+      >
         <span className="w-full flex gap-2 items-center">
           {hasWarning && (
             <Tooltip
@@ -144,7 +147,11 @@ export const TableLine = memo(
             })}
           </span>
         )}
-        <span className={cn('text-nowrap', statusTextClass)}>
+        <span
+          className={cn('text-nowrap', statusTextClass)}
+          data-testid={`resource-allocation-${type}-total`}
+          data-value={total}
+        >
           {valueFormatted}
         </span>
       </div>

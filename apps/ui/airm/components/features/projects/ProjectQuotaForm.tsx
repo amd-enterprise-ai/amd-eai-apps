@@ -74,7 +74,7 @@ export const ProjectQuotaForm: React.FC<Props> = ({ project, cluster }) => {
         [QuotaAllocationEditFields.DISK]: z.preprocess((val) => {
           return convertStringToNumber(val as string);
         }, z.number()),
-      }) as z.ZodType<ProjectQuotaFormData, z.ZodTypeDef, ProjectQuotaFormData>,
+      }) as z.ZodType<ProjectQuotaFormData, ProjectQuotaFormData>,
     [],
   );
 

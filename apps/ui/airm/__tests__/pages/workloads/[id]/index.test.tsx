@@ -4,6 +4,8 @@
 
 import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { getServerSession } from 'next-auth';
+import { serverSideTranslations } from 'next-i18next/serverSideTranslations';
 
 import {
   getWorkloadMetrics,
@@ -16,10 +18,12 @@ import {
 import { WorkloadType } from '@amdenterpriseai/types';
 import { WorkloadStatus } from '@/types/enums/workloads';
 import { WorkloadResponse, WorkloadMetricsDetails } from '@/types/workloads';
+import { getWorkload } from '@/services/server/workloads';
+import { getClusterNodes } from '@/services/server/clusters';
 
 import { generateClusterNodesMock } from '@/__mocks__/utils/cluster-mock';
 
-import WorkloadDetailPage from '@/pages/workloads/[id]';
+import WorkloadDetailPage, { getServerSideProps } from '@/pages/workloads/[id]';
 
 import wrapper from '@/__tests__/ProviderWrapper';
 import { Mock } from 'vitest';
@@ -55,6 +59,9 @@ const mockClusterNodes = generateClusterNodesMock(2);
 const mockBack = vi.fn();
 const mockReplace = vi.fn();
 const mockPush = vi.fn();
+const mockToastSuccess = vi.fn();
+const mockToastError = vi.fn();
+const mockUseIsLoading = vi.fn();
 
 vi.mock('next-i18next', async (importOriginal) => {
   const actual = await importOriginal<typeof import('next-i18next')>();
@@ -76,10 +83,27 @@ vi.mock('@/services/app', async (importOriginal) => ({
   getWorkloadPowerUsage: vi.fn(),
 }));
 
+vi.mock('next-auth', () => ({
+  getServerSession: vi.fn(),
+}));
+
+vi.mock('next-i18next/serverSideTranslations', () => ({
+  serverSideTranslations: vi.fn(),
+}));
+
+vi.mock('@/services/server/workloads', () => ({
+  getWorkload: vi.fn(),
+}));
+
+vi.mock('@/services/server/clusters', () => ({
+  getClusterNodes: vi.fn(),
+}));
+
 vi.mock('@amdenterpriseai/hooks', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@amdenterpriseai/hooks')>()),
+  useIsLoading: (...args: unknown[]) => mockUseIsLoading(...args),
   useSystemToast: () => ({
-    toast: { success: vi.fn(), error: vi.fn() },
+    toast: { success: mockToastSuccess, error: mockToastError },
   }),
 }));
 
@@ -120,6 +144,17 @@ describe('Workload detail page', () => {
     mockBack.mockClear();
     mockReplace.mockClear();
     mockPush.mockClear();
+    mockToastSuccess.mockClear();
+    mockToastError.mockClear();
+    mockUseIsLoading.mockReturnValue(false);
+    vi.mocked(getServerSession).mockResolvedValue({
+      accessToken: 'token-workload',
+    } as any);
+    vi.mocked(serverSideTranslations).mockResolvedValue({ i18n: true } as any);
+    vi.mocked(getWorkload).mockResolvedValue(mockWorkload as any);
+    vi.mocked(getClusterNodes).mockResolvedValue({
+      data: mockClusterNodes,
+    } as any);
   });
 
   it('should not crash the page', async () => {
@@ -235,6 +270,18 @@ describe('Workload detail page', () => {
     });
   });
 
+  it('should navigate back when back button is clicked', async () => {
+    const user = userEvent.setup();
+    await act(async () => {
+      renderPage();
+    });
+
+    await user.click(
+      screen.getByRole('button', { name: 'workloads:details.actions.back' }),
+    );
+    expect(mockBack).toHaveBeenCalled();
+  });
+
   it('should render Delete button', async () => {
     await act(async () => {
       renderPage();
@@ -313,6 +360,48 @@ describe('Workload detail page', () => {
         expect.any(Object),
       );
     });
+    await waitFor(() => {
+      expect(mockToastSuccess).toHaveBeenCalledWith(
+        'workloads:list.actions.delete.notification.success',
+      );
+      expect(mockBack).toHaveBeenCalled();
+    });
+  });
+
+  it('shows error toast when delete workload fails', async () => {
+    const user = userEvent.setup();
+    vi.mocked(deleteWorkload).mockRejectedValue(new Error('delete failed'));
+
+    await act(async () => {
+      renderPage();
+    });
+    await user.click(
+      screen.getByRole('button', {
+        name: 'workloads:details.actions.delete',
+      }),
+    );
+    await user.click(screen.getByTestId('confirm-button'));
+
+    await waitFor(() => {
+      expect(mockToastError).toHaveBeenCalledWith(
+        'workloads:list.actions.delete.notification.error',
+        expect.any(Error),
+      );
+    });
+  });
+
+  it('shows loading skeleton when metrics are loading and no gpu devices are ready', async () => {
+    mockUseIsLoading.mockReturnValue(true);
+    await act(async () => {
+      renderPage();
+    });
+
+    expect(
+      screen.getAllByText('details.fields.memoryUtilization').length,
+    ).toBeGreaterThan(0);
+    expect(
+      screen.queryByText('workloads:details.fields.noGpuMetrics'),
+    ).not.toBeInTheDocument();
   });
 
   it('should render GPU device metrics with View all metrics button', async () => {
@@ -452,5 +541,73 @@ describe('Workload detail page', () => {
     expect(mockPush).toHaveBeenCalledWith(
       `/clusters/cluster-1/nodes/${gpuNode.id}`,
     );
+  });
+
+  describe('getServerSideProps', () => {
+    it('returns workload and cluster nodes when server requests succeed', async () => {
+      const result = await getServerSideProps({
+        req: {},
+        res: {},
+        locale: 'en',
+        params: { id: 'workload-123' },
+      } as any);
+
+      expect(getWorkload).toHaveBeenCalledWith({
+        accessToken: 'token-workload',
+        workloadId: 'workload-123',
+      });
+      expect(getClusterNodes).toHaveBeenCalledWith(
+        'cluster-1',
+        'token-workload',
+      );
+      expect(serverSideTranslations).toHaveBeenCalledWith('en', [
+        'common',
+        'sharedComponents',
+        'workloads',
+      ]);
+      expect(result).toEqual({
+        props: {
+          i18n: true,
+          pageBreadcrumb: [{ title: 'Workload details' }],
+          workload: mockWorkload,
+          clusterNodes: mockClusterNodes,
+        },
+      });
+    });
+
+    it('uses empty cluster nodes when cluster nodes lookup fails', async () => {
+      vi.mocked(getClusterNodes).mockRejectedValue(new Error('nodes failed'));
+
+      const result = await getServerSideProps({
+        req: {},
+        res: {},
+        locale: 'en',
+        params: { id: 'workload-123' },
+      } as any);
+
+      expect(result).toEqual({
+        props: {
+          i18n: true,
+          pageBreadcrumb: [{ title: 'Workload details' }],
+          workload: mockWorkload,
+          clusterNodes: [],
+        },
+      });
+    });
+
+    it('returns redirect when workload lookup fails', async () => {
+      vi.mocked(getWorkload).mockRejectedValue(new Error('workload failed'));
+
+      const result = await getServerSideProps({
+        req: {},
+        res: {},
+        locale: 'en',
+        params: { id: 'workload-123' },
+      } as any);
+
+      expect(result).toEqual({
+        redirect: { destination: '/', permanent: false },
+      });
+    });
   });
 });

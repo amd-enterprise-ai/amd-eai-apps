@@ -40,7 +40,7 @@ AIM model is retrievable by resource name
 
 Requesting a non-existent AIM model returns not-found error
     [Documentation]    Verify that requesting a non-existent model by resource name returns 404.
-    [Tags]    models    error    cpu
+    [Tags]    models    error    cpu    pr-smoke
 
     Given Project exists in system
 
@@ -49,7 +49,7 @@ Requesting a non-existent AIM model returns not-found error
 Finetunable models include GPU hardware compatibility information
     [Documentation]    Verify finetunable models are returned with GPU hardware details
     ...    so users can identify which models are compatible with their cluster's accelerators.
-    [Tags]    models    finetunable    smoke
+    [Tags]    models    finetunable    smoke    requires-gpu    needs-aim-images    needs-finetunable-models    requires-finetunable-model
 
     Given Project exists in system
     When finetunable models list is requested
@@ -61,7 +61,7 @@ Every recipe that supports the cluster's GPUs is offered for fine-tuning
     ...    ``0x75a8`` against a ``75a8`` node label. Recipes come from an external repository that
     ...    uses both notations, and a mismatch silently hides the model from every user on that
     ...    hardware.
-    [Tags]    models    finetunable    requires-gpu    needs-aim-images
+    [Tags]    models    finetunable    requires-gpu    needs-aim-images    needs-finetunable-models
 
     Given Project exists in system
     And the cluster has fine-tuning recipes for models it can serve on its GPUs
@@ -72,7 +72,7 @@ Finetunable models report Hugging Face token gating
     [Documentation]    Verify every model offered for fine-tuning reports whether pulling its base
     ...    weights needs a Hugging Face token, so a user is asked for one before starting a gated job.
     ...    A model whose gating cannot be determined is reported as gated, never as open.
-    [Tags]    models    finetunable    smoke
+    [Tags]    models    finetunable    smoke    requires-gpu    needs-aim-images    needs-finetunable-models    requires-finetunable-model
 
     Given Project exists in system
     When finetunable models list is requested
@@ -83,30 +83,24 @@ Finetunable models report the training settings their recipe defines
     ...    learning-rate multiplier that model's own recipe trains with, rather than blank fields
     ...    they have to fill in blind. A setting the recipe never defines is reported as null, not
     ...    invented, so nobody unknowingly trains on a made-up value for hours.
-    [Tags]    models    finetunable    smoke
+    [Tags]    models    finetunable    smoke    requires-gpu    needs-aim-images    needs-finetunable-models    requires-finetunable-model
 
     Given Project exists in system
     When finetunable models list is requested
     Then each finetunable model should report the training settings its recipe defines
 
-Base models that train with LoRA report their LoRA settings
+Base models report LoRA settings only when they train with LoRA
     [Documentation]    Verify a base model whose run tunes LoRA tells the user the rank, alpha and
-    ...    dropout it will use, so those controls start from the recipe instead of a guess.
-    [Tags]    models    finetunable    smoke
+    ...    dropout it will use, and one that trains every weight offers none. A run with no LoRA has
+    ...    nothing to tune and a job asking it to is refused, so showing the controls would hand the
+    ...    user a knob the platform will not accept. Both claims are about the same listing, so they
+    ...    hold on a catalog offering either kind of recipe. With the scenario selected (run_finetuning_tests), an
+    ...    empty catalog is a failure here, so it is not gated on a catalog capability at run time.
+    [Tags]    models    finetunable    smoke    requires-gpu    needs-aim-images    needs-finetunable-models
 
     Given Project exists in system
     When finetunable models list is requested
-    Then each model that trains with LoRA should report its LoRA settings
-
-Base models that train full-parameter offer no LoRA settings
-    [Documentation]    Verify a base model that trains every weight offers no LoRA settings at all.
-    ...    Such a run has no LoRA to tune and a job asking it to is refused, so showing the controls
-    ...    would hand the user a knob the platform will not accept.
-    [Tags]    models    finetunable    smoke
-
-    Given Project exists in system
-    When finetunable models list is requested
-    Then each model that trains full-parameter should report no LoRA settings
+    Then each model should report LoRA settings only when it trains with LoRA
 
 Deleting a non-existent model returns not-found error
     [Documentation]    Verify the API returns a not-found error when attempting to delete

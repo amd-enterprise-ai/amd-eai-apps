@@ -11,6 +11,7 @@ import { listAllAdapterArtifacts } from '@/lib/app/artifacts';
 import { getProjectFineTunedModel } from '@/lib/app/aims';
 import { getCustomModel } from '@/lib/app/custom-models';
 import {
+  DeploymentChangedError,
   getInferenceModel,
   invalidateAdapterQueries,
   updateInferenceAdapters,
@@ -41,7 +42,8 @@ vi.mock('@/lib/app/artifacts', () => ({
   listAllAdapterArtifacts: vi.fn(),
 }));
 
-vi.mock('@/lib/app/inference', () => ({
+vi.mock('@/lib/app/inference', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/app/inference')>()),
   getInferenceModel: vi.fn(),
   invalidateAdapterQueries: vi.fn(),
   updateInferenceAdapters: vi.fn(),
@@ -103,9 +105,16 @@ vi.mock('@amdenterpriseai/components', () => ({
   ),
 }));
 
+const DEPLOYMENT_GENERATION = 4;
+
 const deployment = {
   id: 'deployment-id',
-  metadata: { name: 'deployment', labels: {}, annotations: {} },
+  metadata: {
+    name: 'deployment',
+    labels: {},
+    annotations: {},
+    generation: DEPLOYMENT_GENERATION,
+  },
   spec: {
     model: { name: 'base-model' },
     adapterMode: 'dynamic',
@@ -647,6 +656,7 @@ it('drops a no-longer-eligible adapter from the submitted set on Apply, even if 
       'project',
       'deployment-id',
       ['eligible'],
+      DEPLOYMENT_GENERATION,
     ),
   );
 });
@@ -972,6 +982,7 @@ it('detaches an unready attachment once the user clears it', async () => {
       'project',
       'deployment-id',
       [],
+      DEPLOYMENT_GENERATION,
     ),
   );
 });
@@ -1000,6 +1011,7 @@ it('applies an empty selection and reports success', async () => {
       'project',
       'deployment-id',
       [],
+      DEPLOYMENT_GENERATION,
     ),
   );
   expect(invalidateAdapterQueries).toHaveBeenCalledWith(
@@ -1069,4 +1081,232 @@ it('keeps the modal open and reports an update failure', async () => {
     expect(toast.error).toHaveBeenCalledWith('details.loraAdapters.edit.error'),
   );
   expect(onOpenChange).not.toHaveBeenCalled();
+});
+
+it('sends the deployment version the selection started from, not a later one', async () => {
+  const { rerender } = render(
+    <EditLoraAdaptersModal
+      deployment={deployment}
+      namespace="project"
+      resolvedProfileSpec={resolvedProfileSpec}
+      isOpen
+      onOpenChange={vi.fn()}
+    />,
+    { wrapper },
+  );
+
+  await screen.findByText('Clear selection');
+  fireEvent.click(screen.getByText('Clear selection'));
+  // The deployment is refreshed while the modal is open, as the page's polling
+  // does; the selection still corresponds to the list the user opened with.
+  rerender(
+    <EditLoraAdaptersModal
+      deployment={
+        {
+          ...deployment,
+          metadata: {
+            ...deployment.metadata,
+            generation: DEPLOYMENT_GENERATION + 1,
+          },
+        } as AIMService
+      }
+      namespace="project"
+      resolvedProfileSpec={resolvedProfileSpec}
+      isOpen
+      onOpenChange={vi.fn()}
+    />,
+  );
+  await waitFor(() =>
+    expect(
+      screen.getByText('details.loraAdapters.edit.apply'),
+    ).not.toBeDisabled(),
+  );
+  fireEvent.click(screen.getByText('details.loraAdapters.edit.apply'));
+
+  await waitFor(() =>
+    expect(mockUpdateInferenceAdapters).toHaveBeenCalledWith(
+      'project',
+      'deployment-id',
+      [],
+      DEPLOYMENT_GENERATION,
+    ),
+  );
+});
+
+it('takes a fresh version each time the modal is reopened', async () => {
+  const renderModal = (service: AIMService, isOpen: boolean) => (
+    <EditLoraAdaptersModal
+      deployment={service}
+      namespace="project"
+      resolvedProfileSpec={resolvedProfileSpec}
+      isOpen={isOpen}
+      onOpenChange={vi.fn()}
+    />
+  );
+  const newerDeployment = {
+    ...deployment,
+    metadata: {
+      ...deployment.metadata,
+      generation: DEPLOYMENT_GENERATION + 1,
+    },
+  } as AIMService;
+  const { rerender } = render(renderModal(deployment, true), { wrapper });
+
+  await screen.findByText('Clear selection');
+  rerender(renderModal(newerDeployment, false));
+  rerender(renderModal(newerDeployment, true));
+  await screen.findByText('Clear selection');
+  fireEvent.click(screen.getByText('Clear selection'));
+  await waitFor(() =>
+    expect(
+      screen.getByText('details.loraAdapters.edit.apply'),
+    ).not.toBeDisabled(),
+  );
+  fireEvent.click(screen.getByText('details.loraAdapters.edit.apply'));
+
+  await waitFor(() =>
+    expect(mockUpdateInferenceAdapters).toHaveBeenCalledWith(
+      'project',
+      'deployment-id',
+      [],
+      DEPLOYMENT_GENERATION + 1,
+    ),
+  );
+});
+
+it('reports a concurrent change, refreshes the deployment and closes the modal', async () => {
+  const onOpenChange = vi.fn();
+  const onSuccess = vi.fn();
+  mockUpdateInferenceAdapters.mockRejectedValue(
+    new DeploymentChangedError(
+      'The deployment was changed by someone else.',
+      DEPLOYMENT_GENERATION + 1,
+    ),
+  );
+  render(
+    <EditLoraAdaptersModal
+      deployment={deployment}
+      namespace="project"
+      resolvedProfileSpec={resolvedProfileSpec}
+      isOpen
+      onOpenChange={onOpenChange}
+      onSuccess={onSuccess}
+    />,
+    { wrapper },
+  );
+
+  await screen.findByText('Clear selection');
+  fireEvent.click(screen.getByText('Clear selection'));
+  await waitFor(() =>
+    expect(
+      screen.getByText('details.loraAdapters.edit.apply'),
+    ).not.toBeDisabled(),
+  );
+  fireEvent.click(screen.getByText('details.loraAdapters.edit.apply'));
+
+  await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+  expect(toast.error).toHaveBeenCalledWith(
+    'details.loraAdapters.edit.conflict',
+  );
+  expect(toast.error).not.toHaveBeenCalledWith(
+    'details.loraAdapters.edit.error',
+  );
+  expect(toast.error).not.toHaveBeenCalledWith(
+    'details.loraAdapters.edit.conflictRetry',
+  );
+  expect(invalidateAdapterQueries).toHaveBeenCalledWith(
+    expect.anything(),
+    'project',
+  );
+  expect(onSuccess).not.toHaveBeenCalled();
+  expect(toast.success).not.toHaveBeenCalled();
+});
+
+it('keeps the modal open and the selection when the deployment was too busy to update', async () => {
+  const onOpenChange = vi.fn();
+  mockUpdateInferenceAdapters.mockRejectedValue(
+    new DeploymentChangedError(
+      'The deployment kept changing while the update was being applied.',
+      DEPLOYMENT_GENERATION,
+    ),
+  );
+  render(
+    <EditLoraAdaptersModal
+      deployment={deployment}
+      namespace="project"
+      resolvedProfileSpec={resolvedProfileSpec}
+      isOpen
+      onOpenChange={onOpenChange}
+    />,
+    { wrapper },
+  );
+
+  await screen.findByText('Clear selection');
+  fireEvent.click(screen.getByText('Clear selection'));
+  await waitFor(() =>
+    expect(
+      screen.getByText('details.loraAdapters.edit.apply'),
+    ).not.toBeDisabled(),
+  );
+  fireEvent.click(screen.getByText('details.loraAdapters.edit.apply'));
+
+  await waitFor(() =>
+    expect(toast.error).toHaveBeenCalledWith(
+      'details.loraAdapters.edit.conflictRetry',
+    ),
+  );
+  expect(toast.error).not.toHaveBeenCalledWith(
+    'details.loraAdapters.edit.conflict',
+  );
+  expect(onOpenChange).not.toHaveBeenCalled();
+  expect(invalidateAdapterQueries).not.toHaveBeenCalled();
+  expect(screen.getByTestId('selected-adapters')).toHaveTextContent(/^$/);
+  expect(
+    screen.getByText('details.loraAdapters.edit.apply'),
+  ).not.toBeDisabled();
+});
+
+it('treats a conflict that names no version as a change by someone else', async () => {
+  const onOpenChange = vi.fn();
+  const deploymentWithoutGeneration = {
+    ...deployment,
+    metadata: { name: 'deployment', labels: {}, annotations: {} },
+  } as unknown as AIMService;
+  mockUpdateInferenceAdapters.mockRejectedValue(
+    new DeploymentChangedError(
+      'The deployment was changed in flight.',
+      undefined,
+    ),
+  );
+  render(
+    <EditLoraAdaptersModal
+      deployment={deploymentWithoutGeneration}
+      namespace="project"
+      resolvedProfileSpec={resolvedProfileSpec}
+      isOpen
+      onOpenChange={onOpenChange}
+    />,
+    { wrapper },
+  );
+
+  await screen.findByText('Clear selection');
+  fireEvent.click(screen.getByText('Clear selection'));
+  await waitFor(() =>
+    expect(
+      screen.getByText('details.loraAdapters.edit.apply'),
+    ).not.toBeDisabled(),
+  );
+  fireEvent.click(screen.getByText('details.loraAdapters.edit.apply'));
+
+  await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+  expect(toast.error).toHaveBeenCalledWith(
+    'details.loraAdapters.edit.conflict',
+  );
+  expect(toast.error).not.toHaveBeenCalledWith(
+    'details.loraAdapters.edit.conflictRetry',
+  );
+  expect(invalidateAdapterQueries).toHaveBeenCalledWith(
+    expect.anything(),
+    'project',
+  );
 });

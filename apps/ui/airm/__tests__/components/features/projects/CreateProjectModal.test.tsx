@@ -29,6 +29,12 @@ import userEvent from '@testing-library/user-event';
 import { Mock, vi } from 'vitest';
 import { generateClustersMock } from '@/__mocks__/utils/cluster-mock';
 
+const mockT = vi.hoisted(() => vi.fn((k: string) => k));
+
+vi.mock('next-i18next', () => ({
+  useTranslation: () => ({ t: mockT }),
+}));
+
 const toastSuccessMock = vi.fn();
 const toastErrorMock = vi.fn();
 vi.mock('@amdenterpriseai/hooks', () => ({
@@ -57,6 +63,7 @@ describe('CreateProjectModal', () => {
   beforeEach(() => {
     toastSuccessMock.mockClear();
     toastErrorMock.mockClear();
+    mockT.mockImplementation((k: string) => k);
   });
 
   it('renders the modal form', () => {

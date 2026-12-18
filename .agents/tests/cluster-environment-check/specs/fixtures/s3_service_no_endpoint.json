@@ -1,0 +1,7 @@
+{
+  "get endpoints filer-s3 -n seaweedfs-instance -o json": [
+    0,
+    "{\"subsets\": []}",
+    ""
+  ]
+}

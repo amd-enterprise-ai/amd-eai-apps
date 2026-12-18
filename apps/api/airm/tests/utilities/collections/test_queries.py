@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: MIT
 
 import uuid
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import Column, Integer, String, select
@@ -70,6 +71,18 @@ class Test_Sorting_Queries:
     def test_apply_sorting_to_query_invalid_field(self):
         query = select(User)
         sort = [SortCondition(field="nonexistent", direction="asc")]
+        sorted_query = apply_sorting_to_query(query, sort, [User])
+        assert "ORDER BY" not in str(sorted_query)
+
+    def test_apply_sorting_to_query_skips_non_string_field(self):
+        query = select(User)
+        sort = [SimpleNamespace(field=123, direction="asc")]
+        sorted_query = apply_sorting_to_query(query, sort, [User])
+        assert "ORDER BY" not in str(sorted_query)
+
+    def test_apply_sorting_to_query_skips_invalid_direction(self):
+        query = select(User)
+        sort = [SimpleNamespace(field="name", direction="invalid")]
         sorted_query = apply_sorting_to_query(query, sort, [User])
         assert "ORDER BY" not in str(sorted_query)
 
@@ -153,17 +166,38 @@ class Test_Filter_Queries:
         # Both fields should be present as separate filters joined by OR
         assert sql.count("WHERE") == 0
 
+    def test_filter_accepts_string_field_name(self, base_query):
+        filters = [
+            SimpleNamespace(fields="name", operator=FilterOperator.EQ, values=["Alice"], show_all_if_values_empty=False)
+        ]
+        query = apply_filter_to_query(base_query, filters, [DummyModel])
+        assert "dummy.name =" in str(query)
+
+    def test_filter_ignores_non_list_non_string_fields(self, base_query):
+        filters = [
+            SimpleNamespace(fields=123, operator=FilterOperator.EQ, values=["Alice"], show_all_if_values_empty=False)
+        ]
+        query = apply_filter_to_query(base_query, filters, [DummyModel])
+        assert "WHERE" not in str(query)
+
+    def test_filter_unsupported_operator_raises_value_error(self, base_query):
+        filters = [
+            SimpleNamespace(fields=["name"], operator="BAD_OPERATOR", values=["Alice"], show_all_if_values_empty=False)
+        ]
+        with pytest.raises(ValueError, match="Unsupported filter operator"):
+            apply_filter_to_query(base_query, filters, [DummyModel])
+
 
 class Test_Pagination_Conditions_Queries:
     """Test pagination conditions are applied correctly to queries."""
 
     def test_apply_pagination_to_query_applies_limit_and_offset(self):
         query = select(User)
-        pagination = DummyPagination(page=2, page_size=10)
+        pagination = DummyPagination(page=3, page_size=7)
         paginated_query = apply_pagination_to_query(query, pagination)
-        sql = str(paginated_query)
-        assert "LIMIT " in sql
-        assert "OFFSET " in sql
+        sql = str(paginated_query.compile(compile_kwargs={"literal_binds": True}))
+        assert "LIMIT 7" in sql
+        assert "OFFSET 14" in sql
 
     def test_apply_pagination_to_query_no_pagination_returns_original(self):
         query = select(User)

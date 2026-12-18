@@ -11,16 +11,19 @@ import pytest
 from fastapi import HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from api_common.exceptions import ForbiddenException
+from api_common.exceptions import ForbiddenException, NotFoundException
 from app.clusters.models import Cluster
 from app.projects.models import Project
 from app.users.models import User
 from app.utilities.security import (
+    DISABLE_JWT_VALIDATION,
     Roles,
     auth_token_claimset,
     create_logged_in_user_in_system,
     ensure_platform_administrator,
     ensure_user_can_view_cluster,
+    ensure_user_can_view_project,
+    ensure_user_can_view_workload,
     get_projects_accessible_to_user,
     get_user,
     get_user_email,
@@ -36,6 +39,7 @@ def test_auth_token_claimset_valid_token(mock_decode_token):
     authorization = "Bearer valid_token"
     result = auth_token_claimset(authorization)
     assert result == {"realm_access": {"roles": [Roles.PLATFORM_ADMINISTRATOR.value]}}
+    mock_decode_token.assert_called_once_with("valid_token", validate=not DISABLE_JWT_VALIDATION)
 
 
 def test_auth_token_claimset_invalid_scheme():
@@ -57,6 +61,13 @@ def test_auth_token_claimset_invalid_token(mock_decode_token):
         auth_token_claimset(authorization)
     assert exc_info.value.status_code == status.HTTP_401_UNAUTHORIZED
     assert exc_info.value.detail == "Validation of token failed: Invalid token"
+
+
+def test_auth_token_claimset_missing_authorization_header():
+    with pytest.raises(HTTPException) as exc_info:
+        auth_token_claimset(None)  # type: ignore[arg-type]
+    assert exc_info.value.status_code == status.HTTP_401_UNAUTHORIZED
+    assert "No Authorization header" in exc_info.value.detail
 
 
 def test_ensure_platform_administrator_valid_role():
@@ -187,6 +198,17 @@ async def test_does_not_update_newer_last_active_timestamp() -> None:
 
 
 @pytest.mark.asyncio
+async def test_track_user_activity_returns_when_auth_time_missing() -> None:
+    claimset = {"email": "test@example.com", "sub": "user-id"}
+    session = MagicMock()
+
+    with patch("app.utilities.security.update_last_active_at") as mock_update_last_active_at:
+        await track_user_activity_from_token(claimset, session)
+
+    mock_update_last_active_at.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_does_nothing_if_no_email() -> None:
     claimset = {"sub": "user-id", "iat": 1234567890}
     session = MagicMock()
@@ -292,6 +314,20 @@ async def test_get_projects_accessible_to_user_no_groups() -> None:
 
 
 @pytest.mark.asyncio
+async def test_track_user_activity_does_nothing_when_user_missing() -> None:
+    claimset = {"email": "test@example.com", "iat": 1234567890}
+    session = MagicMock()
+
+    with (
+        patch("app.utilities.security.get_user_by_email", return_value=None),
+        patch("app.utilities.security.update_last_active_at") as mock_update_last_active_at,
+    ):
+        await track_user_activity_from_token(claimset, session)
+
+    mock_update_last_active_at.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_validate_and_get_project_from_query_success() -> None:
     """Test that validate_and_get_project_from_query returns project when user has access."""
     project_id = uuid.uuid4()
@@ -381,3 +417,115 @@ async def test_ensure_user_can_view_cluster_no_access() -> None:
             await ensure_user_can_view_cluster(cluster_id, claimset, session)
 
         assert "not accessible" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_ensure_user_can_view_project_not_found() -> None:
+    project_id = uuid.uuid4()
+    claimset = {"realm_access": {"roles": [Roles.PLATFORM_ADMINISTRATOR.value]}}
+    session = MagicMock()
+
+    with (
+        patch("app.utilities.security.get_project_by_id", return_value=None),
+        pytest.raises(NotFoundException) as exc_info,
+    ):
+        await ensure_user_can_view_project(project_id, claimset, session)
+
+    assert "not found" in str(exc_info.value).lower()
+
+
+@pytest.mark.asyncio
+async def test_ensure_user_can_view_project_forbidden_for_non_member() -> None:
+    project_id = uuid.uuid4()
+    claimset: dict[str, Any] = {"realm_access": {"roles": []}}
+    session = MagicMock()
+    project = Project(id=project_id, name="project-x", cluster_id=uuid.uuid4())
+
+    with (
+        patch("app.utilities.security.get_project_by_id", return_value=project),
+        patch("app.utilities.security.get_projects_accessible_to_user", return_value=[]),
+        pytest.raises(NotFoundException) as exc_info,
+    ):
+        await ensure_user_can_view_project(project_id, claimset, session)
+
+    assert "not found" in str(exc_info.value).lower()
+
+
+@pytest.mark.asyncio
+async def test_ensure_user_can_view_project_non_admin_member_succeeds() -> None:
+    project_id = uuid.uuid4()
+    claimset: dict[str, Any] = {"realm_access": {"roles": []}}
+    session = MagicMock()
+    project = Project(id=project_id, name="project-x", cluster_id=uuid.uuid4())
+
+    with (
+        patch("app.utilities.security.get_project_by_id", return_value=project),
+        patch("app.utilities.security.get_projects_accessible_to_user", return_value=[project]),
+    ):
+        await ensure_user_can_view_project(project_id, claimset, session)
+
+
+@pytest.mark.asyncio
+async def test_ensure_user_can_view_project_admin_succeeds_without_membership_check() -> None:
+    project_id = uuid.uuid4()
+    claimset = {"realm_access": {"roles": [Roles.PLATFORM_ADMINISTRATOR.value]}}
+    session = MagicMock()
+    project = Project(id=project_id, name="project-admin", cluster_id=uuid.uuid4())
+
+    with (
+        patch("app.utilities.security.get_project_by_id", return_value=project),
+        patch("app.utilities.security.get_projects_accessible_to_user") as mock_get_accessible,
+    ):
+        await ensure_user_can_view_project(project_id, claimset, session)
+
+    mock_get_accessible.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_ensure_user_can_view_workload_admin_not_found() -> None:
+    workload_id = uuid.uuid4()
+    claimset = {"realm_access": {"roles": [Roles.PLATFORM_ADMINISTRATOR.value]}}
+    session = MagicMock()
+
+    with (
+        patch("app.utilities.security.get_workload_by_id", return_value=None),
+        pytest.raises(NotFoundException) as exc_info,
+    ):
+        await ensure_user_can_view_workload(workload_id, claimset, session, [])
+
+    assert "not found" in str(exc_info.value).lower()
+
+
+@pytest.mark.asyncio
+async def test_ensure_user_can_view_workload_non_admin_not_accessible() -> None:
+    workload_id = uuid.uuid4()
+    claimset: dict[str, Any] = {"realm_access": {"roles": []}}
+    session = MagicMock()
+
+    with (
+        patch("app.utilities.security.get_workload_by_id_and_user_membership", return_value=None),
+        pytest.raises(NotFoundException) as exc_info,
+    ):
+        await ensure_user_can_view_workload(workload_id, claimset, session, [])
+
+    assert "not accessible" in str(exc_info.value).lower()
+
+
+@pytest.mark.asyncio
+async def test_ensure_user_can_view_workload_admin_found() -> None:
+    workload_id = uuid.uuid4()
+    claimset = {"realm_access": {"roles": [Roles.PLATFORM_ADMINISTRATOR.value]}}
+    session = MagicMock()
+
+    with patch("app.utilities.security.get_workload_by_id", return_value=MagicMock()):
+        await ensure_user_can_view_workload(workload_id, claimset, session, [])
+
+
+@pytest.mark.asyncio
+async def test_ensure_user_can_view_workload_non_admin_member_found() -> None:
+    workload_id = uuid.uuid4()
+    claimset: dict[str, Any] = {"realm_access": {"roles": []}}
+    session = MagicMock()
+
+    with patch("app.utilities.security.get_workload_by_id_and_user_membership", return_value=MagicMock()):
+        await ensure_user_can_view_workload(workload_id, claimset, session, [])

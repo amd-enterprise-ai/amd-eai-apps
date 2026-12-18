@@ -159,7 +159,7 @@ Namespace annotations update when GPU pre-emption config changes
 Idle GPU workload pre-empted with Always policy
     [Documentation]    With the "Always" pre-emption policy, Kaiwo pre-empts idle GPU workloads
     ...    after the configured grace period elapses, regardless of resource pressure.
-    [Tags]    projects    gpu-preemption    gpu    kubectl    long-running
+    [Tags]    projects    gpu-preemption    requires-gpu    kubectl    long-running
 
     Given a fresh project with 1 GPU quota and user access exists
     And GPU pre-emption is enabled on the project    threshold=5    gracePeriod=900    policy=Always

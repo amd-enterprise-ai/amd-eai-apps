@@ -267,6 +267,76 @@ describe('FormSlider', () => {
     expect(screen.getByRole('slider')).toHaveValue('30');
   });
 
+  it('shows the form default when the slider mounts after the form', async () => {
+    // ManagedForm unregisters unmounted fields, so a slider revealed later
+    // starts out unwatched; it must still show the value the form holds.
+    render(
+      <ManagedForm<{ show: boolean; value: number }>
+        defaultValues={{ show: false, value: 30 }}
+        onFormSuccess={vi.fn()}
+        validationSchema={z.object({ show: z.boolean(), value: z.number() })}
+        renderFields={(form) => (
+          <>
+            <button type="button" onClick={() => form.setValue('show', true)}>
+              Show
+            </button>
+            {form.watch('show') ? (
+              <FormSlider<{ show: boolean; value: number }>
+                form={form}
+                name="value"
+                label="Value"
+                minValue={0}
+                maxValue={100}
+              />
+            ) : null}
+          </>
+        )}
+      />,
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Show' }));
+    });
+
+    expect(screen.getByRole('slider')).toHaveValue('30');
+  });
+
+  it('shows a nested form default when the slider mounts after the form', async () => {
+    type NestedFormData = { show: boolean; resources: { gpus: number } };
+    render(
+      <ManagedForm<NestedFormData>
+        defaultValues={{ show: false, resources: { gpus: 2 } }}
+        onFormSuccess={vi.fn()}
+        validationSchema={z.object({
+          show: z.boolean(),
+          resources: z.object({ gpus: z.number() }),
+        })}
+        renderFields={(form) => (
+          <>
+            <button type="button" onClick={() => form.setValue('show', true)}>
+              Show
+            </button>
+            {form.watch('show') ? (
+              <FormSlider<NestedFormData>
+                form={form}
+                name="resources.gpus"
+                label="GPUs"
+                minValue={0}
+                maxValue={8}
+              />
+            ) : null}
+          </>
+        )}
+      />,
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Show' }));
+    });
+
+    expect(screen.getByRole('slider')).toHaveValue('2');
+  });
+
   it('maintains number type consistency with multiple sliders', async () => {
     const twoSliderSchema = z.object({
       value1: z.number(),

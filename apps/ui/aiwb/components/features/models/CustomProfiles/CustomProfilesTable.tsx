@@ -4,7 +4,7 @@
 
 import { IconEdit, IconRocket, IconTrash } from '@tabler/icons-react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import type { TFunction } from 'i18next';
 import { useTranslation } from 'next-i18next';
@@ -33,6 +33,7 @@ import {
   CustomProfileConflictError,
   deleteCustomProfile,
   isProfileDeployable,
+  isProfileSettling,
   listCustomProfiles,
   type CustomProfileResponse,
 } from '@/lib/app/custom-profiles';
@@ -80,6 +81,35 @@ type CustomProfileRow = {
   blockingDeployments: string[];
   isReady: boolean;
 };
+
+const PROFILE_SETTLING_REFETCH_MS = 3000;
+// A profile that has not settled by then is stuck, and the user's own Refresh still works.
+const PROFILE_SETTLING_LIMIT_MS = 10 * 60 * 1000;
+
+/**
+ * Whether any profile is still settling within its own budget. Records when each settling
+ * profile was first seen and forgets the ones that stopped settling, so a profile that
+ * settles again later starts a fresh budget.
+ */
+function hasProfileWithinSettlingBudget(
+  profiles: CustomProfileResponse[],
+  firstSeen: Map<string, number>,
+  now: number,
+): boolean {
+  const settling = new Set(
+    profiles.filter(isProfileSettling).map((profile) => profile.name),
+  );
+  firstSeen.forEach((_, name) => {
+    if (!settling.has(name)) firstSeen.delete(name);
+  });
+  let withinBudget = false;
+  settling.forEach((name) => {
+    const since = firstSeen.get(name) ?? now;
+    firstSeen.set(name, since);
+    withinBudget ||= now - since < PROFILE_SETTLING_LIMIT_MS;
+  });
+  return withinBudget;
+}
 
 function formatAccelerator(spec: AIMProfileSpec | undefined): string {
   const model = spec?.acceleratorModel?.trim();
@@ -194,6 +224,14 @@ export const CustomProfilesTable = ({
     [project, modelId],
   );
 
+  // When each profile was first seen settling, by name: each gets its own budget, so one
+  // profile stuck short of Ready does not stop a newly saved one from being followed.
+  // Scoped to the model being listed, and restarted when the user refreshes by hand, which
+  // is how a user asks to follow a profile that had run out of time again.
+  const settlingSince = useRef(new Map<string, number>());
+  useEffect(() => {
+    settlingSince.current = new Map();
+  }, [profilesQueryKey]);
   const {
     data: profiles,
     isLoading,
@@ -205,14 +243,33 @@ export const CustomProfilesTable = ({
     queryKey: profilesQueryKey,
     queryFn: () => listCustomProfiles(project, modelId),
     enabled: Boolean(project) && Boolean(modelId),
+    // A just-saved profile is listed before its runtime settings are resolved, so keep
+    // refreshing while any profile is still settling; otherwise its row stays blank until
+    // the user refreshes by hand. Bounded per profile, so one stuck short of Ready is not
+    // polled for as long as the page stays open.
+    refetchInterval: (query) =>
+      hasProfileWithinSettlingBudget(
+        query.state.data ?? [],
+        settlingSince.current,
+        Date.now(),
+      )
+        ? PROFILE_SETTLING_REFETCH_MS
+        : false,
   });
 
+  // While a profile settles the table keeps polling, and every failed poll replaces the
+  // error; toasting each one would repeat the same message every few seconds through an
+  // outage, so show one per outage. The outage ends only when a load succeeds: a refetch
+  // also clears the error while it runs when nothing has loaded yet, and re-arming on that
+  // would toast again for the same outage.
+  const loadErrorShown = useRef(false);
   useEffect(() => {
-    if (error) {
-      toast.error(
-        t('notifications.loadError', { error: String(error.message) }),
-      );
-    }
+    loadErrorShown.current = false;
+  }, [dataUpdatedAt]);
+  useEffect(() => {
+    if (!error || loadErrorShown.current) return;
+    loadErrorShown.current = true;
+    toast.error(t('notifications.loadError', { error: String(error.message) }));
   }, [error, toast, t]);
 
   const rows = useMemo(
@@ -398,7 +455,10 @@ export const CustomProfilesTable = ({
       <ActionsToolbar
         filterConfig={filterConfig}
         onFilterChange={handleFilterChange}
-        onRefresh={refetch}
+        onRefresh={() => {
+          settlingSince.current = new Map();
+          refetch();
+        }}
         updatedTimestamp={dataUpdatedAt}
         isRefreshing={isFetching}
       />

@@ -15,6 +15,8 @@ Library             KubernetesSecretHelper
 # HuggingFace token, masked so it never lands in logs. Provide via the HF_TOKEN env var
 # (export locally) or --variable "HF_TOKEN: Secret:...".
 ${HF_TOKEN: Secret}         %{HF_TOKEN=}
+# Optional JSON {"<model>": "<token>"} for gated models that no single token can read.
+${HF_TOKEN_BY_MODEL: Secret}    %{HF_TOKEN_BY_MODEL=}
 # Name of the HuggingFace token secret created in the project namespace.
 ${HF_TOKEN_SECRET_NAME}     huggingface-token
 ${TEST_HF_TOKEN_SECRET}     ${EMPTY}
@@ -45,18 +47,18 @@ HuggingFace token secret exists in namespace
     ...                created from the masked ${HF_TOKEN} secret variable. The value is fed to
     ...                kubectl via stdin so it never appears in process args or logs. Retries to
     ...                ride through intermittent OIDC token-exchange (401 "Unauthorized") failures.
-    [Arguments]    ${secret_name}=${HF_TOKEN_SECRET_NAME}    ${namespace}=${None}
+    [Arguments]    ${secret_name}=${HF_TOKEN_SECRET_NAME}    ${namespace}=${None}    ${token}=${HF_TOKEN}
     IF    $namespace == $None
         ${namespace}=    Get Project Namespace
     END
 
     # Read the value via the Secret object so it is never substituted into a log line.
-    ${has_token}=    Evaluate    bool($HF_TOKEN.value)
+    ${has_token}=    Evaluate    bool(getattr($token, "value", $token))
     Should Be True    ${has_token}
     ...    msg=HF_TOKEN is not set. Provide it via the HF_TOKEN env var or --variable "HF_TOKEN: Secret:...".
 
     Wait Until Keyword Succeeds    1 min    5 sec
-    ...    Create secret from value    ${secret_name}    ${namespace}    ${HF_TOKEN}    --from-file\=token\=/dev/stdin
+    ...    Create secret from value    ${secret_name}    ${namespace}    ${token}    --from-file\=token\=/dev/stdin
 
 Create secret from value
     [Documentation]    Thin wrapper around the Python secret helper: idempotently creates a secret

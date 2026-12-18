@@ -115,6 +115,9 @@ describe('InvitedUsers', () => {
     expect(
       screen.getByText('settings.membersAndInvitedUsers.invitedUsers.title'),
     ).toBeInTheDocument();
+    expect(
+      screen.getByText('settings.membersAndInvitedUsers.invitedUsers.empty'),
+    ).toBeInTheDocument();
   });
 
   it('Able to open the invite user modal with the project pre-selected', async () => {
@@ -135,6 +138,37 @@ describe('InvitedUsers', () => {
     const projectSelect = within(screen.getByTestId('project-select'));
     expect(projectSelect.getAllByText(mockProject.name).length).toBeGreaterThan(
       0,
+    );
+  });
+
+  it('hides invited users actions and add button for non-administrators', async () => {
+    vi.mocked(useAccessControl).mockReturnValue({
+      isRoleManagementEnabled: true,
+      isInviteEnabled: false,
+      isAdministrator: false,
+      smtpEnabled: false,
+      isTempPasswordRequired: false,
+    });
+
+    await act(async () => {
+      render(<InvitedUsers project={mockProject} />, { wrapper });
+    });
+
+    expect(
+      screen.queryByLabelText(
+        'settings.membersAndInvitedUsers.invitedUsers.actions.add.title',
+      ),
+    ).not.toBeInTheDocument();
+    expect(screen.queryAllByLabelText('list.actions.label')).toHaveLength(0);
+  });
+
+  it('shows a row actions menu for each invited user to administrators', async () => {
+    await act(async () => {
+      render(<InvitedUsers project={mockProject} />, { wrapper });
+    });
+
+    expect(screen.getAllByLabelText('list.actions.label')).toHaveLength(
+      mockProject.invitedUsers.length,
     );
   });
 });

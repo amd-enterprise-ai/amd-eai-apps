@@ -292,14 +292,14 @@ async def test_get_aim_image_families_surfaces_audio_capable_instinct_base():
         make_kube_client(
             [make_node("74a1", allocatable={"amd.com/gpu": "1"}, product_name="AMD_Instinct_MI300X")],
             cluster_model_items=[
-                make_base_cluster_model_item(image_ref="amdenterpriseai/aim-instinct-audio-base:2026.10"),
+                make_base_cluster_model_item(image_ref="amdenterpriseai/aim-instinct-vllm-audio-base:2026.12.0-rc1"),
             ],
         )
     )
 
     by_id = {family.family_id: family for family in families}
-    assert "aim-instinct-audio-base" in by_id
-    assert by_id["aim-instinct-audio-base"].tags == ["2026.10"]
+    assert "aim-instinct-vllm-audio-base" in by_id
+    assert by_id["aim-instinct-vllm-audio-base"].tags == ["2026.12.0-rc1"]
 
 
 @pytest.mark.asyncio
@@ -367,6 +367,31 @@ async def test_get_aim_image_families_falls_back_when_cluster_model_lookup_fails
                 )
             ],
             cluster_model_side_effect=RuntimeError("kube unavailable"),
+        )
+    )
+    by_id = {family.family_id: family for family in families}
+    assert set(by_id) == {"automatic", "aim-radeon-base"}
+
+
+@pytest.mark.asyncio
+async def test_get_aim_image_families_falls_back_when_the_catalog_lookup_returns_404():
+    """A 404 must reach the fallback like any other failed lookup, not collapse the family list.
+
+    This pins the interaction with `list_aim_cluster_models(raise_on_error=True)`: the fallback
+    only runs because that listing raises. Swallowing a 404 there as an empty list skips
+    accelerator discovery entirely, and a GPU node silently offers only "Automatic".
+    """
+    families = await get_aim_image_families(
+        make_kube_client(
+            [
+                make_node(
+                    "73bf",
+                    allocatable={"amd.com/gpu": "1"},
+                    product_name="AMD rAdEoN RX 7900 XTX",
+                    aim_accelerator_labels={"R9700": "1"},
+                )
+            ],
+            cluster_model_side_effect=ApiException(status=404, reason="Not Found"),
         )
     )
     by_id = {family.family_id: family for family in families}

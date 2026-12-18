@@ -31,6 +31,7 @@ from app.metrics.schemas import (
 )
 from app.metrics.service import (
     __get_utilized_gpu_count_by_project,
+    _get_gpu_device_single_metric_for_workload,
     get_average_wait_time_for_project,
     get_avg_gpu_idle_time_for_project,
     get_current_utilization,
@@ -47,6 +48,7 @@ from app.metrics.service import (
     get_gpu_memory_utilization_for_project_by_workload_id,
     get_gpu_memory_utilization_timeseries,
     get_gpu_memory_utilization_timeseries_for_project,
+    get_node_gpu_clock_speed,
     get_node_gpu_devices_with_metrics,
     get_node_gpu_junction_temperature,
     get_node_gpu_memory_temperature,
@@ -56,10 +58,12 @@ from app.metrics.service import (
     get_node_power_usage,
     get_pcie_bandwidth_timeseries_for_node,
     get_pcie_efficiency_timeseries_for_node,
+    get_prometheus_client,
     get_workloads_metrics_by_cluster,
     get_workloads_metrics_by_node,
     get_workloads_metrics_by_project,
     get_workloads_on_node_with_gpu_devices,
+    init_prometheus_client,
 )
 from app.projects.enums import ProjectStatus
 from app.projects.models import Project
@@ -1029,6 +1033,22 @@ async def test_get_node_names_for_workload_empty(mock_query: AsyncMock) -> None:
 
 
 @pytest.mark.asyncio
+@patch("app.metrics.service.a_custom_query", autospec=True)
+async def test_get_node_names_for_workload_deduplicates_and_skips_missing_hostname(mock_query: AsyncMock) -> None:
+    workload_id = uuid4()
+    prometheus_client_mock = AsyncMock(spec=PrometheusConnect)
+    mock_query.return_value = [
+        {"metric": {"hostname": "node-1"}, "value": [1672531199, "1"]},
+        {"metric": {"hostname": "node-1"}, "value": [1672531200, "1"]},
+        {"metric": {}, "value": [1672531201, "1"]},
+    ]
+
+    names = await get_node_names_for_workload(workload_id, prometheus_client_mock)
+
+    assert names == ["node-1"]
+
+
+@pytest.mark.asyncio
 @patch("app.metrics.service.a_custom_query_range", autospec=True)
 @patch("app.metrics.service.parse_device_range_timeseries", autospec=True)
 @patch("app.metrics.service.get_step_for_range_query", return_value=300)
@@ -1742,6 +1762,120 @@ async def test_get_workloads_metrics_by_node_no_workloads(
     )
 
     assert result.data == []
+
+
+@patch("app.metrics.service.logger")
+@patch("app.metrics.service.PrometheusConnect")
+def test_init_prometheus_client_success(
+    mock_prometheus_connect: MagicMock,
+    mock_logger: MagicMock,
+) -> None:
+    client = MagicMock(spec=PrometheusConnect)
+    mock_prometheus_connect.return_value = client
+
+    with patch("app.metrics.service.PROMETHEUS_URL", "http://prometheus.example"):
+        result = init_prometheus_client()
+
+    assert result is client
+    mock_prometheus_connect.assert_called_once_with(url="http://prometheus.example", disable_ssl=True)
+    mock_logger.info.assert_called_once()
+
+
+def test_init_prometheus_client_missing_url_raises() -> None:
+    with patch("app.metrics.service.PROMETHEUS_URL", ""):
+        with pytest.raises(ValueError, match="PROMETHEUS_URL environment variable must be set"):
+            init_prometheus_client()
+
+
+@patch("app.metrics.service.logger")
+def test_get_prometheus_client_missing_from_state_raises(mock_logger: MagicMock) -> None:
+    request = MagicMock()
+    request.app.state = MagicMock()
+    request.app.state.prometheus_client = None
+
+    with pytest.raises(RuntimeError, match="Prometheus client not available"):
+        get_prometheus_client(request)
+
+    mock_logger.error.assert_called_once()
+
+
+def test_get_prometheus_client_returns_state_client() -> None:
+    client = MagicMock(spec=PrometheusConnect)
+    request = MagicMock()
+    request.app.state = MagicMock()
+    request.app.state.prometheus_client = client
+
+    assert get_prometheus_client(request) is client
+
+
+@pytest.mark.asyncio
+@patch("app.metrics.service.a_custom_query_range", autospec=True)
+@patch("app.metrics.service.parse_device_range_timeseries", autospec=True)
+@patch("app.metrics.service.get_step_for_range_query", return_value=300)
+@patch("app.metrics.service.get_aggregation_lookback_for_metrics", return_value="5m")
+async def test_get_node_gpu_clock_speed(
+    mock_lookback: MagicMock,
+    mock_step: MagicMock,
+    mock_parse: MagicMock,
+    mock_query_range: AsyncMock,
+) -> None:
+    prometheus_client_mock = AsyncMock(spec=PrometheusConnect)
+    now = datetime.now(UTC)
+    start = (now - timedelta(hours=1)).replace(microsecond=0)
+    end = now.replace(microsecond=0)
+
+    mock_query_range.return_value = [{"metric": {"gpu_uuid": "gpu-1"}, "values": []}]
+    device_key = ("gpu-1", "node-1", "0")
+    mock_parse.return_value = {device_key: [Datapoint(timestamp=start, value=1800.0)]}
+
+    result = await get_node_gpu_clock_speed(
+        node_name="worker-1",
+        cluster_name="my-cluster",
+        prometheus_client=prometheus_client_mock,
+        start=start,
+        end=end,
+    )
+
+    assert isinstance(result, GpuDeviceSingleMetricResponse)
+    assert len(result.gpu_devices) == 1
+    assert result.gpu_devices[0].metric.series_label == "clockSpeedMhz"
+    assert result.gpu_devices[0].metric.values[0].value == 1800.0
+
+    query = mock_query_range.call_args[1]["query"]
+    assert "gpu_clock" in query
+    assert "system" in query.lower()
+
+
+@pytest.mark.asyncio
+async def test_get_gpu_device_single_metric_for_workload_unknown_metric_kind_raises() -> None:
+    start = datetime.now(UTC) - timedelta(minutes=5)
+    end = datetime.now(UTC)
+
+    with pytest.raises(ValueError, match="Unknown metric_kind"):
+        await _get_gpu_device_single_metric_for_workload(
+            workload_id=uuid4(),
+            prometheus_client=AsyncMock(spec=PrometheusConnect),
+            start=start,
+            end=end,
+            metric_kind="bad-kind",  # type: ignore[arg-type]
+            step=60,
+        )
+
+
+@patch("app.metrics.service.a_custom_query")
+async def test_get_workloads_on_node_with_gpu_devices_skips_entries_without_workload_id(
+    mock_query: AsyncMock,
+) -> None:
+    mock_query.return_value = [
+        {"metric": {"hostname": "worker-1", "gpu_id": "0"}, "value": [1234, "50"]},
+        {"metric": {"workload_id": "wid-aaa", "hostname": "worker-1", "gpu_id": "1"}, "value": [1234, "55"]},
+    ]
+    prometheus_client_mock = AsyncMock(spec=PrometheusConnect)
+
+    devices = await get_workloads_on_node_with_gpu_devices("worker-1", "my-cluster", prometheus_client_mock)
+
+    assert set(devices.keys()) == {"wid-aaa"}
+    assert len(devices["wid-aaa"]) == 1
 
 
 @pytest.mark.asyncio

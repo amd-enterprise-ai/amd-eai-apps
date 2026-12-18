@@ -274,6 +274,31 @@ async def test_record_unmanaged_namespace_update_existing(db_session: AsyncSessi
 
 
 @pytest.mark.asyncio
+async def test_record_unmanaged_namespace_ignores_managed_namespace(db_session: AsyncSession) -> None:
+    env = await factory.create_basic_test_environment(db_session)
+    managed_ns = await factory.create_namespace(
+        db_session,
+        cluster=env.cluster,
+        project=env.project,
+        name="managed-namespace",
+        status=NamespaceStatus.ACTIVE.value,
+        status_reason="Managed namespace",
+    )
+
+    message = UnmanagedNamespaceMessage(
+        message_type="unmanaged_namespace",
+        namespace_name="managed-namespace",
+        namespace_status=NamespaceStatus.TERMINATING,
+    )
+    await record_unmanaged_namespace(db_session, env.cluster, message)
+
+    unchanged = await get_namespace_by_name_and_cluster(db_session, env.cluster.id, managed_ns.name)
+    assert unchanged is not None
+    assert unchanged.project_id == env.project.id
+    assert unchanged.status == NamespaceStatus.ACTIVE
+
+
+@pytest.mark.asyncio
 async def test_handle_namespace_deleted_managed_namespace(db_session: AsyncSession) -> None:
     """Test handling namespace deleted message for a managed namespace, where project is not DELETING."""
     env = await factory.create_basic_test_environment(db_session)
@@ -372,6 +397,28 @@ async def test_handle_namespace_deleted_namespace_not_found(db_session: AsyncSes
     )
 
     with pytest.raises(NotFoundException):
+        await handle_namespace_deleted(AsyncMock(spec=KeycloakAdmin), db_session, env.cluster, message)
+
+
+@pytest.mark.asyncio
+async def test_handle_namespace_deleted_managed_namespace_project_not_found(db_session: AsyncSession) -> None:
+    env = await factory.create_basic_test_environment(db_session)
+    namespace = await factory.create_namespace(
+        db_session,
+        cluster=env.cluster,
+        project=env.project,
+        status=NamespaceStatus.TERMINATING.value,
+        status_reason="Namespace is being deleted",
+    )
+    message = NamespaceDeletedMessage(
+        message_type="namespace_deleted",
+        namespace_name=namespace.name,
+    )
+
+    with (
+        patch("app.namespaces.service.get_project_by_id", return_value=None),
+        pytest.raises(NotFoundException, match=f"Project {env.project.id} not found."),
+    ):
         await handle_namespace_deleted(AsyncMock(spec=KeycloakAdmin), db_session, env.cluster, message)
 
 

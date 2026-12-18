@@ -54,7 +54,7 @@ Click cluster row
 
 Active clusters heading should be visible
     [Documentation]    Waits for the "Active clusters" accordion heading to be visible.
-    Wait For Elements State    css=h2:has-text("${ACTIVE_CLUSTERS_HEADING}")    visible    timeout=15s
+    Wait For Elements State    css=:is(h1,h2,h3,h4):has-text("${ACTIVE_CLUSTERS_HEADING}")    visible    timeout=15s
 
 Enter cluster search text
     [Documentation]    Types text into the search input field on the clusters page.

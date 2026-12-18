@@ -47,6 +47,7 @@ async def reclaim(
     openbao_client: OpenBaoClient | None,
     live_namespaces: list[Namespace],
     dry_run: bool = False,
+    reclaim_keys: bool = True,
 ) -> ReclaimOutcome:
     """Find and delete orphaned data using the current namespace view.
 
@@ -58,15 +59,19 @@ async def reclaim(
     `dry_run` reaches every verdict and reports it without acting on any of it. The same traversal
     decides both ways, so what it names is what a real run would remove — a separate preview could
     drift from the thing it claims to preview.
+
+    `reclaim_keys` is false when API-key management is switched off at install time. Startup
+    refuses to run with keys present then, so there is nothing to revoke and no store to need.
     """
-    if openbao_client is None and not dry_run:
+    if reclaim_keys and openbao_client is None and not dry_run:
         # delete_api_key_from_store refuses each key without a client. Checked once here so a
         # run with the store disabled fails before it touches anything, instead of logging one
         # refusal per orphaned key and reporting a partial sweep.
         raise ValueError("Object storage credentials cannot be revoked without OpenBao")
 
     outcome = ReclaimOutcome()
-    await _reclaim_keys(session, kube_client, openbao_client, live_namespaces, outcome, dry_run)
+    if reclaim_keys:
+        await _reclaim_keys(session, kube_client, openbao_client, live_namespaces, outcome, dry_run)
     await _reclaim_datasets(session, live_namespaces, outcome, dry_run)
     await _reclaim_storage(minio_client, live_namespaces, outcome, dry_run)
     if dry_run:
@@ -101,7 +106,16 @@ async def _reclaim_keys(
             continue
         try:
             if not dry_run:
-                await delete_api_key_from_store(session, key.namespace, key.id, kube_client, openbao_client)
+                # The namespace is absent, so its ExternalSecret is already gone and the project
+                # role that could delete one is gone with it. A 403 here would keep the token.
+                await delete_api_key_from_store(
+                    session,
+                    key.namespace,
+                    key.id,
+                    kube_client,
+                    openbao_client,
+                    skip_cluster_secret=by_name.get(key.namespace) is None,
+                )
             outcome.credentials_revoked += 1
             verb = "Would revoke" if dry_run else "Revoked"
             logger.info(f"{verb} API key '{key.display_name}' from deleted project '{key.namespace}'")

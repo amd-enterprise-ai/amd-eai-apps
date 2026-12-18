@@ -4,7 +4,7 @@
 
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 from uuid import uuid4
 
 import pytest
@@ -23,9 +23,13 @@ from app.storages.models import Storage as StorageModel
 from app.storages.repository import create_project_storage_configmap, get_project_storage, get_storage_by_id
 from app.storages.schemas import ProjectStoragesWithParentStorage, S3Spec, StorageIn, Storages
 from app.storages.service import (
+    _assign_and_get_project_storage,
+    assign_projects_to_storage,
     create_storage,
+    ensure_organization_scoped_secret_exists,
     get_project_storages_in_project,
     get_storages_with_assigned_project_storages,
+    recalculate_storage_status,
     submit_delete_project_storage,
     submit_delete_storage,
     update_configmap_status,
@@ -936,3 +940,180 @@ async def test_update_storage_overall_status__status_changed_updates(db_session:
         mock_update_storage_status_in_db.assert_awaited_once_with(
             db_session, storage, StorageStatus.SYNCED, None, "system"
         )
+
+
+@pytest.mark.asyncio
+@patch("app.storages.service.update_storage_status_in_db")
+async def test_recalculate_storage_status_does_nothing_when_status_unchanged(
+    mock_update_storage_status: AsyncMock,
+    db_session: AsyncSession,
+) -> None:
+    env = await factory.create_basic_test_environment(db_session)
+    secret = await factory.create_secret(db_session)
+    storage = await factory.create_storage_with_project_assignment(
+        db_session, env.project, secret, storage_status=StorageStatus.SYNCED.value
+    )
+    await db_session.refresh(storage, attribute_names=["project_storages"])
+
+    await recalculate_storage_status(db_session, storage, datetime.now(UTC))
+
+    mock_update_storage_status.assert_not_called()
+
+
+@pytest.mark.asyncio
+@patch("app.storages.service.get_storage_by_id", return_value=None)
+async def test_submit_delete_project_storage_storage_not_found(
+    _mock_get_storage_by_id: AsyncMock,
+    db_session: AsyncSession,
+) -> None:
+    env = await factory.create_basic_test_environment(db_session)
+    secret = await factory.create_secret(db_session)
+    storage = await factory.create_storage_with_project_assignment(
+        db_session, env.project, secret, name="storage-missing-parent", storage_status=StorageStatus.SYNCED.value
+    )
+    project_storage = await get_project_storage(db_session, storage.id, env.project.id)
+
+    with pytest.raises(NotFoundException, match="Storage not found"):
+        await submit_delete_project_storage(db_session, project_storage, "user@example.com", AsyncMock())
+
+
+@pytest.mark.asyncio
+@patch("app.storages.service.get_project_storage", return_value=None)
+async def test_update_project_storage_assignments_raises_when_removed_assignment_missing(
+    _mock_get_project_storage: AsyncMock,
+    db_session: AsyncSession,
+) -> None:
+    env = await factory.create_basic_test_environment(db_session)
+    secret = await factory.create_secret(db_session)
+    storage = await factory.create_storage_with_project_assignment(
+        db_session, env.project, secret, storage_status=StorageStatus.SYNCED.value
+    )
+    await db_session.refresh(storage, ["project_storages"])
+
+    with pytest.raises(ValueError, match="is not assigned to the storage"):
+        await update_project_storage_assignments(
+            session=db_session,
+            user_email="user@example.com",
+            storage=storage,
+            project_ids=[],
+            message_sender=AsyncMock(),
+        )
+
+
+@pytest.mark.asyncio
+@patch("app.storages.service.publish_project_secret_creation_message")
+@patch("app.storages.service.parse_manifest_yaml_to_model")
+@patch("app.storages.service.create_organization_secret_assignment")
+@patch("app.storages.service.get_organization_scoped_secret")
+@patch("app.storages.service.get_organization_secret_assignment", return_value=None)
+async def test_ensure_organization_scoped_secret_exists_creates_assignment_and_publishes(
+    _mock_get_assignment: AsyncMock,
+    mock_get_org_secret: AsyncMock,
+    mock_create_assignment: AsyncMock,
+    mock_parse_manifest: AsyncMock,
+    mock_publish_message: AsyncMock,
+    db_session: AsyncSession,
+) -> None:
+    env = await factory.create_basic_test_environment(db_session)
+    secret = await factory.create_secret(db_session, secret_scope=SecretScope.ORGANIZATION.value)
+    org_assignment = await factory.create_organization_secret_assignment(db_session, env.project, secret)
+    mock_get_org_secret.return_value = secret
+    mock_create_assignment.return_value = org_assignment
+    mock_parse_manifest.return_value = {"kind": "ExternalSecret"}
+    message_sender = AsyncMock()
+
+    result = await ensure_organization_scoped_secret_exists(
+        db_session, secret.id, env.project.id, "user@example.com", message_sender
+    )
+
+    mock_create_assignment.assert_awaited_once_with(db_session, secret.id, env.project.id, "user@example.com")
+    mock_parse_manifest.assert_called_once_with(secret.manifest, secret.type)
+    mock_publish_message.assert_awaited_once_with(
+        org_assignment, mock_parse_manifest.return_value, message_sender, parent_secret=secret
+    )
+    assert result is org_assignment
+
+
+@pytest.mark.asyncio
+@patch("app.storages.service.get_organization_scoped_secret", return_value=None)
+@patch("app.storages.service.get_organization_secret_assignment", return_value=None)
+async def test_ensure_organization_scoped_secret_exists_raises_when_secret_missing(
+    _mock_get_assignment: AsyncMock,
+    _mock_get_secret: AsyncMock,
+    db_session: AsyncSession,
+) -> None:
+    with pytest.raises(NotFoundException, match="Organization scoped secret with ID"):
+        await ensure_organization_scoped_secret_exists(
+            db_session,
+            uuid4(),
+            uuid4(),
+            "user@example.com",
+            AsyncMock(),
+        )
+
+
+@pytest.mark.asyncio
+@patch("app.storages.service.get_project_storage", return_value=None)
+@patch("app.storages.service.assign_storage_to_projects")
+async def test_assign_and_get_project_storage_raises_when_assignment_lookup_fails(
+    _mock_assign_storage: AsyncMock,
+    _mock_get_project_storage: AsyncMock,
+    db_session: AsyncSession,
+) -> None:
+    with pytest.raises(ConflictException, match="Failed to create project storage"):
+        await _assign_and_get_project_storage(db_session, uuid4(), uuid4(), "user@example.com")
+
+
+@pytest.mark.asyncio
+@patch("app.storages.service._publish_storage_create")
+@patch("app.storages.service._assign_and_get_project_storage")
+@patch("app.storages.service.ensure_organization_scoped_secret_exists")
+@patch("app.storages.service.verify_projects_ready")
+async def test_assign_projects_to_storage_processes_each_project(
+    _mock_verify_projects_ready: AsyncMock,
+    mock_ensure_secret: AsyncMock,
+    mock_assign_and_get_ps: AsyncMock,
+    mock_publish_storage_create: AsyncMock,
+    db_session: AsyncSession,
+) -> None:
+    env = await factory.create_basic_test_environment(db_session)
+    project2 = await factory.create_project(
+        db_session, env.cluster, name="project-two", project_status=ProjectStatus.READY
+    )
+    secret = await factory.create_secret(
+        db_session, secret_scope=SecretScope.ORGANIZATION.value, use_case=SecretUseCase.S3.value
+    )
+    storage = await factory.create_storage(db_session, secret_id=secret.id, status=StorageStatus.SYNCED.value)
+
+    fake_assignment = MagicMock()
+    fake_ps = MagicMock()
+    mock_ensure_secret.return_value = fake_assignment
+    mock_assign_and_get_ps.return_value = fake_ps
+    message_sender = AsyncMock()
+
+    await assign_projects_to_storage(
+        db_session,
+        storage,
+        [env.project.id, project2.id],
+        "user@example.com",
+        message_sender,
+    )
+
+    mock_ensure_secret.assert_has_awaits(
+        [
+            call(db_session, storage.secret_id, env.project.id, "user@example.com", message_sender),
+            call(db_session, storage.secret_id, project2.id, "user@example.com", message_sender),
+        ]
+    )
+    mock_assign_and_get_ps.assert_has_awaits(
+        [
+            call(db_session, storage.id, env.project.id, "user@example.com"),
+            call(db_session, storage.id, project2.id, "user@example.com"),
+        ]
+    )
+    mock_publish_storage_create.assert_has_awaits(
+        [
+            call(fake_ps, storage, fake_assignment, message_sender),
+            call(fake_ps, storage, fake_assignment, message_sender),
+        ]
+    )

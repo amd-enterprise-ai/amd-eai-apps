@@ -11,7 +11,7 @@ Resource            resources/aiwb_cluster.resource
 User can see aim-engine image options for runtime profiles
     [Documentation]    The workbench exposes a catalog of aim-engine image families,
     ...    including Automatic and a cluster-discovered family, for runtime profile configuration.
-    [Tags]    cluster    smoke    list    skip-in-ci
+    [Tags]    cluster    smoke    list    needs-aim-images    skip-in-ci
 
     Given a ready project with user access exists
     When the user requests the aim-engine image catalog
@@ -24,7 +24,7 @@ User can see accelerators available on the cluster
     ...    permits an empty list when no aim-accelerator node labels are present; the separate
     ...    hardware/family assertion requires a non-empty list because it cannot validate an
     ...    image family without reported hardware.
-    [Tags]    cluster    smoke    list    skip-in-ci
+    [Tags]    cluster    smoke    list    pr-smoke
 
     Given a ready project with user access exists
     When the user requests cluster accelerators
@@ -36,7 +36,7 @@ Base image families match the cluster accelerator hardware
     [Documentation]    The workbench exposes every base-image family the cluster's
     ...    accelerator hardware requires. Runs on real hardware, so expectations come
     ...    from the cluster's reported accelerators rather than per-environment values.
-    [Tags]    cluster    smoke    list    skip-in-ci
+    [Tags]    cluster    smoke    list    needs-aim-images    skip-in-ci
 
     Given a ready project with user access exists
     And the cluster reports accelerator hardware

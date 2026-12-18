@@ -17,8 +17,10 @@ var (
 )
 
 // eppConfigText is the EndpointPickerConfig passed to the picker. See the args below for why
-// two parsers are registered and why their order matters.
-const eppConfigText = `{"apiVersion":"llm-d.ai/v1alpha1","kind":"EndpointPickerConfig","plugins":[{"name":"core-metrics-extractor","type":"core-metrics-extractor","parameters":{"engineConfigs":[{"name":"vllm","queuedRequestsSpec":"vllm:num_requests_waiting","runningRequestsSpec":"vllm:num_requests_running","kvUsageSpec":"vllm:kv_cache_usage_perc","loraSpec":"","cacheInfoSpec":"vllm:cache_config_info"}]}},{"name":"openai-parser","type":"openai-parser","parameters":{}},{"name":"passthrough-parser","type":"passthrough-parser","parameters":{}}],"requestHandler":{"parsers":[{"pluginRef":"openai-parser"},{"pluginRef":"passthrough-parser"}]}}`
+// three parsers are registered and why their order matters.
+const eppConfigText = `{"apiVersion":"llm-d.ai/v1alpha1","kind":"EndpointPickerConfig","plugins":[{"name":"core-metrics-extractor","type":"core-metrics-extractor","parameters":{"engineConfigs":[{"name":"vllm","queuedRequestsSpec":"vllm:num_requests_waiting","runningRequestsSpec":"vllm:num_requests_running","kvUsageSpec":"vllm:kv_cache_usage_perc","loraSpec":"","cacheInfoSpec":"vllm:cache_config_info"}]}},{"name":"openai-parser","type":"openai-parser","parameters":{}},{"name":"anthropic-parser","type":"anthropic-parser","parameters":{}},{"name":"passthrough-parser","type":"passthrough-parser","parameters":{}}],"requestHandler":{"parsers":[{"pluginRef":"openai-parser"},{"pluginRef":"anthropic-parser"},{"pluginRef":"passthrough-parser"}]}}`
+
+const eppMaxRecvMsgSize = "64MiB"
 
 // BuildEPPDeployment constructs an EPP Deployment for the given InferenceService.
 // Each IS gets its own EPP deployment named after entry.ResourceName so multiple
@@ -49,9 +51,14 @@ func BuildEPPDeployment(entry BackendEntry, eppName, image string, grpcPort int3
 				fmt.Sprintf("--grpc-port=%d", grpcPort),
 				"--grpc-health-port=9003",
 				"--metrics-port=9090",
-				// Two parsers, in this order. openai-parser claims the JSON endpoints
+				// Three parsers, in this order. openai-parser claims the JSON endpoints
 				// (chat/completions, completions, embeddings, responses, conversations,
 				// images/generations) and parses their bodies as before.
+				// anthropic-parser claims messages and messages/count_tokens. The picker
+				// sees the client's Anthropic request before AI Gateway translates it to
+				// chat/completions, so without this parser /v1/messages falls through to
+				// passthrough unread and the picker loses its model, max_tokens, stream
+				// flag and response usage.
 				// passthrough-parser claims no paths, which registers it as the fallback
 				// for everything else, and it returns the body unread. That is what lets
 				// multipart endpoints such as /v1/audio/transcriptions through: the
@@ -62,6 +69,10 @@ func BuildEPPDeployment(entry BackendEntry, eppName, image string, grpcPort int3
 				// loraSpec is "" because vLLM without LoRA adapters does not expose
 				// vllm:lora_requests_info, and the extractor otherwise fails every poll.
 				"--config-text=" + eppConfigText,
+				// The picker receives the whole request body over gRPC, and the Go default
+				// of 4 MiB rejects larger audio uploads with a 500. Sized to the AI gateway
+				// listener's 50Mi bufferLimit plus multipart overhead.
+				"--grpc-max-recv-msg-size=" + eppMaxRecvMsgSize,
 			},
 			"ports": []interface{}{
 				map[string]interface{}{"name": "grpc", "containerPort": int64(grpcPort)},
@@ -74,7 +85,8 @@ func BuildEPPDeployment(entry BackendEntry, eppName, image string, grpcPort int3
 					"memory": "64Mi",
 				},
 				"limits": map[string]interface{}{
-					"memory": "128Mi",
+					// Room to hold an upload of eppMaxRecvMsgSize while it is decoded.
+					"memory": "512Mi",
 				},
 			},
 		},

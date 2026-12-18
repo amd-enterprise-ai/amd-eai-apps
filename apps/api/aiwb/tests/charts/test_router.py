@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 from api_common.auth.security import auth_token_claimset
 from api_common.exceptions import ConflictException, NotFoundException
 from app import app  # type: ignore[attr-defined]
+from app.charts.config import MLFLOW_CHART_NAME, VSCODE_CHART_NAME
 from app.charts.models import Chart
 from app.charts.schemas import ChartFile as ChartFileSchema
 from app.charts.schemas import ChartListResponse, ChartResponse
@@ -109,7 +110,7 @@ def test_list_charts_with_invalid_type_returns_422() -> None:
     with TestClient(app) as client:
         response = client.get("/v1/charts", params={"type": "INVALID_TYPE"})
 
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies(PLATFORM_ADMIN_OVERRIDES)
@@ -341,8 +342,8 @@ def test_list_charts_workspace_usage_scope(
     assert "data" in response_data
     assert len(response_data["data"]) == 2
 
-    vscode_data = next(chart for chart in response_data["data"] if chart["name"] == "dev-workspace-vscode")
-    mlflow_data = next(chart for chart in response_data["data"] if chart["name"] == "dev-tracking-mlflow")
+    vscode_data = next(chart for chart in response_data["data"] if chart["name"] == VSCODE_CHART_NAME)
+    mlflow_data = next(chart for chart in response_data["data"] if chart["name"] == MLFLOW_CHART_NAME)
 
     # Verify usage_scope values match the expected mapping
     assert vscode_data["usageScope"] == "user"

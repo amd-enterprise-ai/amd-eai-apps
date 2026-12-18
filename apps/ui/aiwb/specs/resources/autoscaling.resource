@@ -48,6 +48,8 @@ User enables autoscaling in deploy wizard
 
     Navigate to scaling step in deploy wizard
     Click autoscaling toggle
+    ${enabled}=    Check autoscaling toggle state
+    Should Be True    ${enabled}    msg=Autoscaling toggle did not switch on after the click
     Wait for autoscaling fields
 
 User opens autoscaling settings
@@ -111,11 +113,11 @@ Autoscaling card should show target value "${target_value}"
 
 Deployment settings drawer should be open
     [Documentation]    Verifies that the deployment settings drawer is visible
-    ...                and contains the autoscaling toggle.
+    ...                and shows the autoscaling form fields.
 
     Wait for deployment settings drawer
-    ${has_toggle}=    Check deployment settings drawer has autoscaling toggle
-    Should Be True    ${has_toggle}    msg=Settings drawer should contain the autoscaling toggle
+    ${has_fields}=    Check deployment settings drawer has autoscaling fields
+    Should Be True    ${has_fields}    msg=Settings drawer should show the autoscaling form fields
 
 Replicas list should be visible
     [Documentation]    Verifies that the replicas table is visible on the autoscaling card.

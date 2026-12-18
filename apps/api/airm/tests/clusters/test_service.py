@@ -654,6 +654,99 @@ async def test_updates_existing_nodes_with_new_information(db_session: AsyncSess
 
 
 @pytest.mark.asyncio
+async def test_update_cluster_nodes_ignores_outdated_message(db_session: AsyncSession) -> None:
+    mock_message_sender = AsyncMock()
+    env = await factory.create_basic_test_environment(db_session, cluster_name="test_cluster")
+    cluster = env.cluster
+    existing = await factory.create_cluster_node(db_session, cluster, name="node1", status="Ready")
+
+    outdated_message = ClusterNodesMessage(
+        message_type="cluster_nodes",
+        cluster_nodes=[
+            ClusterNode(
+                name="node1",
+                cpu_milli_cores=existing.cpu_milli_cores + 1000,
+                memory_bytes=existing.memory_bytes + 1024,
+                ephemeral_storage_bytes=existing.ephemeral_storage_bytes + 1024,
+                gpu_count=existing.gpu_count,
+                gpu_type=existing.gpu_type,
+                gpu_vendor=existing.gpu_vendor,
+                status=existing.status,
+                is_ready=existing.is_ready,
+            )
+        ],
+        updated_at=existing.updated_at - datetime.timedelta(seconds=1),
+    )
+
+    await update_cluster_nodes(db_session, cluster, outdated_message, message_sender=mock_message_sender)
+    refreshed = await get_cluster_nodes_by_cluster_and_name(db_session, cluster, "node1")
+    assert refreshed is not None
+    assert refreshed.cpu_milli_cores == existing.cpu_milli_cores
+    assert not mock_message_sender.enqueue.called
+
+
+@pytest.mark.asyncio
+async def test_update_cluster_nodes_ignores_equal_timestamp_message(db_session: AsyncSession) -> None:
+    mock_message_sender = AsyncMock()
+    env = await factory.create_basic_test_environment(db_session, cluster_name="test_cluster")
+    cluster = env.cluster
+    existing = await factory.create_cluster_node(db_session, cluster, name="node1", status="Ready")
+
+    equal_timestamp_message = ClusterNodesMessage(
+        message_type="cluster_nodes",
+        cluster_nodes=[
+            ClusterNode(
+                name="node1",
+                cpu_milli_cores=existing.cpu_milli_cores + 1000,
+                memory_bytes=existing.memory_bytes + 1024,
+                ephemeral_storage_bytes=existing.ephemeral_storage_bytes + 1024,
+                gpu_count=existing.gpu_count,
+                gpu_type=existing.gpu_type,
+                gpu_vendor=existing.gpu_vendor,
+                status=existing.status,
+                is_ready=existing.is_ready,
+            )
+        ],
+        updated_at=existing.updated_at,
+    )
+
+    await update_cluster_nodes(db_session, cluster, equal_timestamp_message, message_sender=mock_message_sender)
+    refreshed = await get_cluster_nodes_by_cluster_and_name(db_session, cluster, "node1")
+    assert refreshed is not None
+    assert refreshed.cpu_milli_cores == existing.cpu_milli_cores
+    assert not mock_message_sender.enqueue.called
+
+
+@pytest.mark.asyncio
+async def test_update_cluster_nodes_newer_but_unchanged_does_not_recompute(db_session: AsyncSession) -> None:
+    mock_message_sender = AsyncMock()
+    env = await factory.create_basic_test_environment(db_session, cluster_name="test_cluster")
+    cluster = env.cluster
+    existing = await factory.create_cluster_node(db_session, cluster, name="node1", status="Ready")
+
+    unchanged_message = ClusterNodesMessage(
+        message_type="cluster_nodes",
+        cluster_nodes=[
+            ClusterNode(
+                name=existing.name,
+                cpu_milli_cores=existing.cpu_milli_cores,
+                memory_bytes=existing.memory_bytes,
+                ephemeral_storage_bytes=existing.ephemeral_storage_bytes,
+                gpu_count=existing.gpu_count,
+                gpu_type=existing.gpu_type,
+                gpu_vendor=existing.gpu_vendor,
+                status=existing.status,
+                is_ready=existing.is_ready,
+            )
+        ],
+        updated_at=existing.updated_at + datetime.timedelta(seconds=1),
+    )
+
+    await update_cluster_nodes(db_session, cluster, unchanged_message, message_sender=mock_message_sender)
+    assert not mock_message_sender.enqueue.called
+
+
+@pytest.mark.asyncio
 async def test_creates_new_nodes(db_session: AsyncSession) -> None:
     """Test that new cluster nodes are created from cluster nodes message."""
     mock_message_sender = AsyncMock()

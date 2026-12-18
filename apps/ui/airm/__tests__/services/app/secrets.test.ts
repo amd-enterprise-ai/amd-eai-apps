@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: MIT
 
 import {
+  assignSecretToProject,
+  createProjectSecret,
   createSecret,
   deleteProjectSecret,
   deleteSecret,
@@ -69,6 +71,14 @@ describe('secrets service', () => {
         APIRequestError,
       );
       expect(getErrorMessage).toHaveBeenCalled();
+    });
+
+    it('throws APIRequestError when project ID is missing', async () => {
+      await expect(fetchProjectSecrets('')).rejects.toThrow(APIRequestError);
+      await expect(fetchProjectSecrets('')).rejects.toMatchObject({
+        message: 'Project ID is required',
+        statusCode: 400,
+      });
     });
   });
 
@@ -139,6 +149,63 @@ describe('secrets service', () => {
     it('throws APIRequestError on failure', async () => {
       mockFetch.mockResolvedValueOnce({ ok: false, status: 500 });
       await expect(updateSecretAssignment('id1', {} as any)).rejects.toThrow(
+        APIRequestError,
+      );
+      expect(getErrorMessage).toHaveBeenCalled();
+    });
+  });
+
+  describe('createProjectSecret', () => {
+    it('creates project secret and returns result', async () => {
+      const req = { name: 'test-project-secret' };
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: mockJson.mockResolvedValueOnce({ id: 'new-project-secret' }),
+      });
+
+      const result = await createProjectSecret('proj1', req as any);
+
+      expect(result).toEqual({ id: 'new-project-secret' });
+      expect(mockFetch).toHaveBeenCalledWith(
+        '/api/projects/proj1/secrets',
+        expect.objectContaining({
+          method: 'POST',
+          body: JSON.stringify(req),
+        }),
+      );
+    });
+
+    it('throws APIRequestError on create project secret failure', async () => {
+      mockFetch.mockResolvedValueOnce({ ok: false, status: 422 });
+      await expect(
+        createProjectSecret('proj1', { name: 'x' } as any),
+      ).rejects.toThrow(APIRequestError);
+      expect(getErrorMessage).toHaveBeenCalled();
+    });
+  });
+
+  describe('assignSecretToProject', () => {
+    it('assigns secret to project and returns result', async () => {
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: mockJson.mockResolvedValueOnce({ assigned: true }),
+      });
+
+      const result = await assignSecretToProject('proj1', 'sec1');
+
+      expect(result).toEqual({ assigned: true });
+      expect(mockFetch).toHaveBeenCalledWith(
+        '/api/projects/proj1/secrets/sec1/assign',
+        expect.objectContaining({
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+    });
+
+    it('throws APIRequestError on assign secret failure', async () => {
+      mockFetch.mockResolvedValueOnce({ ok: false, status: 500 });
+      await expect(assignSecretToProject('proj1', 'sec1')).rejects.toThrow(
         APIRequestError,
       );
       expect(getErrorMessage).toHaveBeenCalled();

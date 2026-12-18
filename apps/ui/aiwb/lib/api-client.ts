@@ -30,18 +30,11 @@ type ApiPaths = {
 export const apiClient = createClient<ApiPaths>({ baseUrl: '' });
 
 /**
- * Extracts a human-readable message from an {@link apiClient} error result.
- *
- * openapi-fetch drains the response body into the `error` value (parsed JSON
- * when the body is JSON, otherwise the raw string) before returning, so the
- * response body is already consumed. Read the drained `error` instead, applying
- * `error` / `message` / `detail` field precedence, and fall back to the
- * response status text when the error carries no usable message.
+ * Reads the message an API error body carries, or `undefined` when it carries
+ * none. `error` / `message` / `detail` are tried in that order, so a body in the
+ * API's own `{ detail }` envelope is understood as well as the proxy's.
  */
-export const getApiClientErrorMessage = (
-  error: unknown,
-  response: Response,
-): string => {
+export const readErrorBodyMessage = (error: unknown): string | undefined => {
   if (typeof error === 'string' && error.length > 0) {
     return error;
   }
@@ -62,5 +55,22 @@ export const getApiClientErrorMessage = (
       return errorValue;
     }
   }
-  return response.statusText || 'An unknown error occurred';
+  return undefined;
 };
+
+/**
+ * Extracts a human-readable message from an {@link apiClient} error result.
+ *
+ * openapi-fetch drains the response body into the `error` value (parsed JSON
+ * when the body is JSON, otherwise the raw string) before returning, so the
+ * response body is already consumed. Read the drained `error` instead, applying
+ * {@link readErrorBodyMessage}'s field precedence, and fall back to the
+ * response status text when the error carries no usable message.
+ */
+export const getApiClientErrorMessage = (
+  error: unknown,
+  response: Response,
+): string =>
+  readErrorBodyMessage(error) ||
+  response.statusText ||
+  'An unknown error occurred';

@@ -5,6 +5,7 @@
 package aigateway
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/silogen/ai-gateway-discovery/internal/config"
@@ -43,17 +44,53 @@ func ruleHeaderType(t *testing.T, rule interface{}, name string) string {
 	return ""
 }
 
-// TestBuildAIGatewayRoute_BackendRulesGraded guards the routing fixes at once. With a workload id
+// TestBuildAIGatewayRoute_HostnameScopesRoute guards how the route is tied to its hostname. The
+// hostname must be in spec.hostnames, which Envoy Gateway matches with the port ignored, and no
+// rule may match the Host header itself: Envoy compares a header match with the value as the client
+// sent it, so "Host: <hostname>:443" from a client whose base URL names the port would match no rule.
+func TestBuildAIGatewayRoute_HostnameScopesRoute(t *testing.T) {
+	cfg := &config.ControllerConfig{
+		GatewayName:           "ai-gateway",
+		GatewayNamespace:      "envoy-gateway-system",
+		AIRouteHostname:       "ai.example.com",
+		RequestTimeout:        "30m",
+		BackendRequestTimeout: "30m",
+	}
+	cases := map[string]BackendEntry{
+		"with-workload-id":    {ResourceName: "aim-abc", ISName: "is-abc", ISNamespace: "proj", ModelName: "llama-3", WorkloadID: "uuid-123"},
+		"without-workload-id": {ResourceName: "aim-def", ISName: "is-def", ISNamespace: "proj", ModelName: "llama-3"},
+	}
+
+	for name, entry := range cases {
+		t.Run(name, func(t *testing.T) {
+			obj := BuildAIGatewayRoute(entry, cfg)
+			hostnames, _, _ := unstructured.NestedStringSlice(obj.Object, "spec", "hostnames")
+			if len(hostnames) != 1 || hostnames[0] != cfg.AIRouteHostname {
+				t.Errorf("spec.hostnames = %v, want [%s]", hostnames, cfg.AIRouteHostname)
+			}
+			rules, _, _ := unstructured.NestedSlice(obj.Object, "spec", "rules")
+			for i, rule := range rules {
+				for header := range ruleHeaders(t, rule) {
+					if strings.EqualFold(header, "Host") {
+						t.Errorf("rule %d matches the Host header, which refuses a Host with a port", i)
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestBuildAIGatewayRoute_BackendRulesGraded guards the grading of the rules. With a workload id
 // the route must emit three rules, most-specific first:
 //
-//  0. Host + x-ai-eg-backend + x-ai-eg-model(RegularExpression ".*") — the backend rule matches ANY
-//     model header value (wildcard), keeping three header matches so it out-ranks every other
-//     route's two-match model-only rule. This makes x-ai-eg-backend authoritative even when the
-//     model header names a different model, closing the cross-model bypass and keeping
-//     same-name collisions deterministic.
-//  1. Host + x-ai-eg-backend (no model) — binds model-less backend requests to this backend's
+//  0. x-ai-eg-backend + x-ai-eg-model(RegularExpression ".*") — the backend rule matches ANY
+//     model header value (wildcard), keeping two header matches so it out-ranks every other
+//     route's one-match model-only rule. This makes x-ai-eg-backend authoritative even when the
+//     model header names a different model, so one model's key cannot authorize another backend
+//     and a request reaches its backend when two backends serve the same model name.
+//  1. x-ai-eg-backend (no model) — binds model-less backend requests to this backend's
 //     apiKeyAuth instead of a foreign model rule.
-//  2. Host + x-ai-eg-model (Exact, no backend) — the OpenAI-client fallback.
+//  2. x-ai-eg-model (Exact, no backend) — the OpenAI-client fallback.
 func TestBuildAIGatewayRoute_BackendRulesGraded(t *testing.T) {
 	cfg := &config.ControllerConfig{
 		GatewayName:           "ai-gateway",
@@ -70,12 +107,12 @@ func TestBuildAIGatewayRoute_BackendRulesGraded(t *testing.T) {
 		t.Fatalf("expected 3 rules (backend+model, backend, model fallback), got %d", len(rules))
 	}
 
-	// Rule 0: backend + wildcard model. Host and backend are Exact; the model header must be a
+	// Rule 0: backend + wildcard model. The backend is Exact; the model header must be a
 	// RegularExpression wildcard (".*"), NOT this backend's model name — that is what lets a
 	// backend-targeted request with a mismatched model header still bind here (backend wins).
 	both := ruleHeaders(t, rules[0])
-	if both["Host"] != cfg.AIRouteHostname || both["x-ai-eg-backend"] != entry.WorkloadID {
-		t.Errorf("rule 0 must match Host + backend; headers = %v", both)
+	if both["x-ai-eg-backend"] != entry.WorkloadID {
+		t.Errorf("rule 0 must match the backend; headers = %v", both)
 	}
 	if _, present := both["x-ai-eg-model"]; !present {
 		t.Errorf("rule 0 must also match x-ai-eg-model (present, any value); headers = %v", both)
@@ -84,16 +121,16 @@ func TestBuildAIGatewayRoute_BackendRulesGraded(t *testing.T) {
 		t.Errorf("rule 0 x-ai-eg-model match type = %q, want RegularExpression (wildcard)", got)
 	}
 	if both["x-ai-eg-model"] != ".*" {
-		t.Errorf("rule 0 x-ai-eg-model value = %q, want \".*\" (any model); pinning it re-opens the cross-model mismatch bypass", both["x-ai-eg-model"])
+		t.Errorf("rule 0 x-ai-eg-model value = %q, want \".*\" (any model); pinning it re-opens the EAI-7864 mismatch bypass", both["x-ai-eg-model"])
 	}
 	if got := ruleHeaderType(t, rules[0], "x-ai-eg-backend"); got != "Exact" {
 		t.Errorf("rule 0 x-ai-eg-backend match type = %q, want Exact", got)
 	}
 
-	// Rule 1: backend only — Host + x-ai-eg-backend, and NOT x-ai-eg-model.
+	// Rule 1: backend only — x-ai-eg-backend, and NOT x-ai-eg-model.
 	backend := ruleHeaders(t, rules[1])
-	if backend["x-ai-eg-backend"] != entry.WorkloadID || backend["Host"] != cfg.AIRouteHostname {
-		t.Errorf("rule 1 must match Host + backend; headers = %v", backend)
+	if backend["x-ai-eg-backend"] != entry.WorkloadID {
+		t.Errorf("rule 1 must match the backend; headers = %v", backend)
 	}
 	if _, present := backend["x-ai-eg-model"]; present {
 		t.Errorf("rule 1 must NOT require x-ai-eg-model (auth-bypass fix); headers = %v", backend)

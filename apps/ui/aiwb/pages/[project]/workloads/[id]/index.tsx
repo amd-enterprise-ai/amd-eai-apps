@@ -44,6 +44,7 @@ import {
 } from '@/lib/app/workloads';
 import { AIM_MODEL_WORKLOAD_ID_LABEL } from '@/types/aims';
 import {
+  getInferenceApiPath,
   getProjectFineTunedModel,
   resolveBaseModelSource,
 } from '@/lib/app/aims';
@@ -55,10 +56,6 @@ import { getCurrentTimeRange } from '@amdenterpriseai/utils/app';
 import { getWorkloadStatusVariants } from '@/utils/workloads';
 import { getWorkloadTypeVariants } from '@amdenterpriseai/utils/app';
 import type { components } from '@/types/api';
-import {
-  DOCS_WORKBENCH_BASE,
-  WithDocumentationLink,
-} from '@amdenterpriseai/utils/app';
 
 import { TimeRange, TimeRangePeriod } from '@amdenterpriseai/types';
 
@@ -74,7 +71,7 @@ import { useProject } from '@/contexts/ProjectContext';
 import LoadingState from '@/components/shared/PageErrorHandler/LoadingState';
 import ErrorMessage from '@/components/shared/PageErrorHandler/ErrorMessage';
 
-const WorkloadDetailsPage: React.FC & WithDocumentationLink = () => {
+const WorkloadDetailsPage: React.FC = () => {
   const { t } = useTranslation(['workloads', 'common', 'models']);
   const { toast } = useSystemToast();
   const router = useRouter();
@@ -188,6 +185,8 @@ const WorkloadDetailsPage: React.FC & WithDocumentationLink = () => {
     enabled: !!workload?.chartId,
   });
 
+  // Not offered without an external address: the in-cluster one cannot be reached from a
+  // browser, and an install that leaves publishing to a third party has no address to link to.
   const canOpenWorkspace =
     workload?.type === 'WORKSPACE' &&
     workload?.status === 'Running' &&
@@ -212,15 +211,17 @@ const WorkloadDetailsPage: React.FC & WithDocumentationLink = () => {
     !!workload?.type &&
     deletableTypes.includes(workload.type);
 
-  // For inference workloads, append the API endpoint path
   const isInferenceWorkload = workload?.type === 'INFERENCE';
+  // Raw inference workloads carry no catalog tags (AIM catalog deployments,
+  // including non-chat ones, link to /aims/[id]), so chat is the only path.
+  const inferencePath = getInferenceApiPath('chat');
 
   // When the unified Envoy AI Gateway is enabled and configured, inference goes
   // through a single endpoint (the model is selected via the OpenAI `model`
   // field), shown in place of the per-service external host.
   const gatewayEndpointUrl =
     isInferenceWorkload && aiGatewayEnabled && aiGatewayUrl
-      ? `${aiGatewayUrl.replace(/\/$/, '')}/v1/chat/completions`
+      ? `${aiGatewayUrl.replace(/\/$/, '')}${inferencePath}`
       : '';
   const useGateway = !!gatewayEndpointUrl;
 
@@ -273,7 +274,8 @@ const WorkloadDetailsPage: React.FC & WithDocumentationLink = () => {
       return;
     }
 
-    const url = workload?.endpoints?.external || '';
+    const url = workload?.endpoints?.external;
+    if (!url) return;
     window.open(url, '_blank');
   };
 
@@ -286,9 +288,7 @@ const WorkloadDetailsPage: React.FC & WithDocumentationLink = () => {
   };
 
   const getEndpointUrl = (baseUrl: string) => {
-    return isInferenceWorkload
-      ? `${baseUrl}/v1/chat/completions`
-      : baseUrl || '';
+    return isInferenceWorkload ? `${baseUrl}${inferencePath}` : baseUrl || '';
   };
 
   return isWorkloadLoading ? (
@@ -831,5 +831,3 @@ export async function getServerSideProps(context: {
 }
 
 export default WorkloadDetailsPage;
-
-WorkloadDetailsPage.documentationLink = `${DOCS_WORKBENCH_BASE}/workloads.html`;

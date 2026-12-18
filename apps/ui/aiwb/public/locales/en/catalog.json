@@ -17,6 +17,7 @@
   "card": {
     "tagsMoreCount": "+{{count}} more",
     "moreInformation": "More information",
+    "actions": "Actions",
     "actionsMenu": "Actions menu"
   },
   "list": {

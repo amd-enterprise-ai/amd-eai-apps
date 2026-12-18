@@ -6,7 +6,10 @@
 
 from typing import Final, Literal
 
-from ..config import AIWB_METADATA_PREFIX
+from ..config import AIM_ROUTING_ENABLED, AIWB_METADATA_PREFIX
+
+# Upper bound on the adapters one deployment may serve.
+MAX_ADAPTERS: Final[int] = 64
 
 # CRD definitions
 AIM_API_GROUP = "aim.eai.amd.com"
@@ -65,6 +68,10 @@ CHAT_TAG_VALUE = "chat"
 # Whisper-style images advertise one or more of these on their catalog metadata.
 TRANSCRIPTION_TAG_VALUES = frozenset({"transcription", "speech-to-text", "automatic-speech-recognition"})
 
+# Tags that identify a diffusion- (text-to-video) capable AIM deployment.
+# Diffusers-format images served by vLLM-Omni, such as Wan2.2, advertise one or more of these.
+DIFFUSION_TAG_VALUES = frozenset({"diffusion", "text-to-video"})
+
 # Annotation key that forces aim-engine to route AIMService reconciliation through
 # the v1alpha2 profile pipeline (which writes status.resolvedProfile) instead of
 # the default v1alpha1 template pipeline. Without this, AIMServices that only set
@@ -74,6 +81,11 @@ TRANSCRIPTION_TAG_VALUES = frozenset({"transcription", "speech-to-text", "automa
 # becomes the default.
 RECONCILER_PIPELINE_ANNOTATION = f"{AIM_API_GROUP}/reconciler-pipeline"
 RECONCILER_PIPELINE_PROFILE = "profile"
+
+# Annotation stamped on AIMService CRs deployed from an uploaded profile YAML. The spec alone
+# cannot tell this apart from a deployment that set engine overrides by hand, and the details
+# page names the profile's origin.
+CUSTOM_PROFILE_ANNOTATION = f"{AIWB_METADATA_PREFIX}/custom-profile"
 
 # Label stamped on AIMService CRs deployed from namespace-scoped fine-tuned models
 FINE_TUNED_LABEL = f"{AIWB_METADATA_PREFIX}/fine-tuned"
@@ -86,7 +98,16 @@ NAMESPACE_AIM_MODEL_LABEL = f"{AIWB_METADATA_PREFIX}/namespace-aim-model"
 AIM_COND_INFERENCE_SERVICE_READY = "InferenceServiceReady"
 AIM_COND_HTTP_ROUTE_READY = "HTTPRouteReady"
 
-# Serving-readiness conditions that must all be True before a service can expose
-# any inference capability (endpoint reachable + routing configured). This gate is
-# capability-neutral; the specific capability is read from the model's catalog tags.
-AIM_SERVING_READY_CONDITIONS = (AIM_COND_INFERENCE_SERVICE_READY, AIM_COND_HTTP_ROUTE_READY)
+
+def serving_ready_conditions() -> tuple[str, ...]:
+    """Conditions that must all be True before a service can expose any inference capability.
+
+    The endpoint must be reachable and, when routing is on, routed. With routing off aim-engine
+    creates no HTTPRoute, so requiring HTTPRouteReady would hide a healthy service whose
+    in-cluster address is the only one AIWB knows. This gate is capability-neutral; the specific
+    capability is read from the model's tags, except for fine-tuned models, which are identified
+    by their label and are always chat.
+    """
+    if AIM_ROUTING_ENABLED:
+        return (AIM_COND_INFERENCE_SERVICE_READY, AIM_COND_HTTP_ROUTE_READY)
+    return (AIM_COND_INFERENCE_SERVICE_READY,)

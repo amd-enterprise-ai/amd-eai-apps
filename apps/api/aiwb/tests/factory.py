@@ -314,6 +314,8 @@ def make_aim_service_k8s(
     as_response: bool = False,
     conditions: list[dict[str, Any]] | None = None,
     profile_name: str | None = None,
+    generation: int | None = None,
+    resource_version: str | None = None,
 ) -> AIMServiceResource | AIMServiceResponse:
     """Create an AIMServiceResource (K8s CRD) for testing.
 
@@ -323,6 +325,8 @@ def make_aim_service_k8s(
         conditions: List of condition dicts with "type" and "status" keys.
         profile_name: When set, emits spec.profile.name; when unset the
             engine auto-resolves the profile from the model.
+        generation: metadata.generation, as the cluster reports it.
+        resource_version: metadata.resourceVersion, the precondition token for writes.
     """
     wid = workload_id or uuid4()
     svc_name = name or f"wb-aim-{str(wid)[:8]}"
@@ -347,6 +351,8 @@ def make_aim_service_k8s(
         metadata=K8sMetadata(
             name=svc_name,
             namespace=namespace,
+            generation=generation,
+            resource_version=resource_version,
             labels={WORKLOAD_ID_LABEL: str(wid)},
             annotations={SUBMITTER_ANNOTATION: "test@example.com"},
         ),

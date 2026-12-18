@@ -77,7 +77,7 @@
     "autoprefixer": "*",
     "cross-env": "*",
     "jsdom": "*",
-    "postcss": "^8.5.13",
+    "postcss": "^8.5.32",
     "tailwindcss": "*",
     "typescript": "*",
     "vite": "*",

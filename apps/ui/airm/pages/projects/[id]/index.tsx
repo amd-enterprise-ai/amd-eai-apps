@@ -48,10 +48,6 @@ import { getProject } from '@/services/server';
 
 import { getProjectEditUrl } from '@/utils/projects';
 import { getCurrentTimeRange } from '@amdenterpriseai/utils/app';
-import {
-  DOCS_RESOURCE_MANAGER_BASE,
-  WithDocumentationLink,
-} from '@amdenterpriseai/utils/app';
 import { APIRequestError } from '@amdenterpriseai/utils/app';
 import { isHttpUrl, stripTrailingSlashes } from '@amdenterpriseai/utils/app';
 import { authOptions } from '@amdenterpriseai/utils/server';
@@ -87,9 +83,7 @@ interface Props {
   project: ProjectWithMembers;
 }
 
-const ProjectDashboardPage: React.FC<Props> & WithDocumentationLink = ({
-  project,
-}) => {
+const ProjectDashboardPage: React.FC<Props> = ({ project }) => {
   const { t } = useTranslation('projects');
   const router = useRouter();
   const { id } = router.query;
@@ -284,14 +278,14 @@ const ProjectDashboardPage: React.FC<Props> & WithDocumentationLink = ({
             <Dropdown>
               <DropdownTrigger>
                 <ActionButton
-                  aria-label={t('dashboard.action.label') || ''}
+                  aria-label={t('dashboard.action.label')}
                   endContent={<IconChevronDown size={16} />}
                 >
                   {t('dashboard.action.label')}
                 </ActionButton>
               </DropdownTrigger>
               <DropdownMenu
-                aria-label={t('dashboard.action.label') || ''}
+                aria-label={t('dashboard.action.label')}
                 disabledKeys={[
                   ...(!project.cluster?.workbenchBaseUrl ||
                   !isHttpUrl(project.cluster.workbenchBaseUrl)
@@ -407,8 +401,6 @@ const ProjectDashboardPage: React.FC<Props> & WithDocumentationLink = ({
     </div>
   );
 };
-
-ProjectDashboardPage.documentationLink = `${DOCS_RESOURCE_MANAGER_BASE}/projects/project-dashboard.html`;
 
 export default ProjectDashboardPage;
 

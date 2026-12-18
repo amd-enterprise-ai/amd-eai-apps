@@ -12,7 +12,7 @@ import {
 } from 'react-hook-form';
 import { ActionButton } from '../Buttons';
 import { zodResolver } from '@hookform/resolvers/zod';
-import { type ZodType, type ZodTypeDef } from 'zod';
+import { type ZodType } from 'zod';
 
 /**
  * Shallow merge for submit/reset: parsed resolver output overwrites current values,
@@ -67,10 +67,10 @@ interface Props<T extends FieldValues> {
   formRef?: React.RefObject<HTMLFormElement | null> | null;
   onFormFailure?: (errors: FieldErrors<T>, data: T) => void;
   onFormSuccess: (data: T) => void;
-  validationSchema: ZodType<T, ZodTypeDef, unknown>;
+  validationSchema: ZodType<T, unknown>;
   isActioning?: boolean;
   renderFields: (form: UseFormReturn<T>) => React.ReactNode;
-  resolver?: (schema: ZodType<T, ZodTypeDef, unknown>) => Resolver<T>;
+  resolver?: (schema: ZodType<T, unknown>) => Resolver<T>;
   showResetButton?: boolean;
   showSubmitButton?: boolean;
   submitButtonText?: string;

@@ -26,6 +26,9 @@ type ListInferenceDeploymentsQuery = NonNullable<
 
 type InferencePatchRequest = components['schemas']['InferencePatchRequest'];
 
+type InferenceProfileExportResponse =
+  components['schemas']['InferenceProfileExportResponse'];
+
 /**
  * Refreshes deployment data after an adapter attachment or replacement.
  *
@@ -120,24 +123,18 @@ export const listInferenceModels = async (
 /**
  * Lists every inference base model in the cluster catalog by walking all pages.
  *
- * Thin wrapper around fetchAllPages. Returns `[]` on any failure so callers can
- * render an empty state without an error boundary.
+ * Thin wrapper around fetchAllPages. Failures propagate: a catalog that cannot be
+ * read must not be shown as an empty one, so callers render an error state.
  *
  * @param {AIMStatus[]} [statusFilter] - Optional model statuses to filter by.
  * @returns {Promise<AIMClusterModel[]>} All base models matching the filter.
  */
-export const listAllInferenceModels = async (
+export const listAllInferenceModels = (
   statusFilter?: AIMStatus[],
-): Promise<AIMClusterModel[]> => {
-  try {
-    return await fetchAllPages<AIMClusterModel>((page, pageSize) =>
-      listInferenceModels({ page, pageSize, statusFilter }),
-    );
-  } catch (error) {
-    console.warn('Error fetching inference models:', error);
-    return [];
-  }
-};
+): Promise<AIMClusterModel[]> =>
+  fetchAllPages<AIMClusterModel>((page, pageSize) =>
+    listInferenceModels({ page, pageSize, statusFilter }),
+  );
 
 /**
  * Deploys a model for inference in the given project.
@@ -214,8 +211,8 @@ export const listInferenceDeployments = async (
 /**
  * Lists every inference deployment for a project by walking all pages.
  *
- * Thin wrapper around fetchAllPages. Returns `[]` on any failure so callers can
- * render an empty state without an error boundary.
+ * Thin wrapper around fetchAllPages. Failures propagate: deployments that cannot be
+ * read must not be shown as none, so callers render an error state.
  *
  * @param {string} project - The project (1:1 with namespace) to list in.
  * @param {object} [options] - Optional capability and status filters.
@@ -226,16 +223,10 @@ export const listAllInferenceDeployments = async (
   options: Partial<
     Pick<ListInferenceDeploymentsQuery, 'capability' | 'statusFilter'>
   > = {},
-): Promise<AIMService[]> => {
-  try {
-    return await fetchAllPages<AIMService>((page, pageSize) =>
-      listInferenceDeployments(project, { ...options, page, pageSize }),
-    );
-  } catch (error) {
-    console.warn('Error fetching inference deployments:', error);
-    return [];
-  }
-};
+): Promise<AIMService[]> =>
+  fetchAllPages<AIMService>((page, pageSize) =>
+    listInferenceDeployments(project, { ...options, page, pageSize }),
+  );
 
 /**
  * Gets a single inference deployment by ID.
@@ -258,6 +249,47 @@ export const getInferenceDeployment = async (
   if (error || !data) {
     throw new APIRequestError(
       `Failed to fetch inference deployment: ${getApiClientErrorMessage(error, response)}`,
+      response.status,
+    );
+  }
+  return data;
+};
+
+/**
+ * Exports the profile a deployment runs as an aim-build YAML document, the
+ * format the deploy wizard accepts back as a custom profile.
+ */
+export const getInferenceDeploymentProfile = async (
+  project: string,
+  id: string,
+): Promise<InferenceProfileExportResponse> => {
+  const { data, error, response } = await apiClient.GET(
+    '/api/projects/{project}/inference/{id}/profile',
+    { params: { path: { project, id } } },
+  );
+  if (error || !data) {
+    throw new APIRequestError(
+      getApiClientErrorMessage(error, response),
+      response.status,
+    );
+  }
+  return data;
+};
+
+/**
+ * Exports a catalog profile as an aim-build YAML document, so it can be edited
+ * and deployed as a custom profile without deploying the model first.
+ */
+export const getInferenceProfileYaml = async (
+  name: string,
+): Promise<InferenceProfileExportResponse> => {
+  const { data, error, response } = await apiClient.GET(
+    '/api/inference/profiles/{name}/yaml',
+    { params: { path: { name } } },
+  );
+  if (error || !data) {
+    throw new APIRequestError(
+      getApiClientErrorMessage(error, response),
       response.status,
     );
   }
@@ -322,28 +354,82 @@ export const updateInferenceScaling = async (
   }
 };
 
-/** Replaces the complete adapter set served by a dynamic deployment. */
-export const updateInferenceAdapters = async (
+/**
+ * Thrown when a deployment update is refused with 409.
+ *
+ * `currentGeneration` is the version the API found the deployment at when it
+ * refused. It differs from the version the caller based its change on when
+ * someone else edited the deployment, and equals it when the API gave up
+ * because controller activity kept the deployment from being written.
+ */
+export class DeploymentChangedError extends APIRequestError {
+  readonly currentGeneration?: number;
+
+  constructor(message: string, currentGeneration?: number) {
+    super(message, 409);
+    this.name = 'DeploymentChangedError';
+    this.currentGeneration = currentGeneration;
+  }
+}
+
+/** Reads `additionalInfo.currentGeneration` from a 409 body, ignoring any other shape. */
+const readCurrentGeneration = (error: unknown): number | undefined => {
+  const info = (error as { additionalInfo?: unknown } | undefined)
+    ?.additionalInfo;
+  const value = (info as { currentGeneration?: unknown } | undefined)
+    ?.currentGeneration;
+  return typeof value === 'number' ? value : undefined;
+};
+
+const patchInferenceAdapters = async (
   project: string,
   id: string,
-  adapters: string[],
+  body: Pick<
+    InferencePatchRequest,
+    'adapters' | 'addAdapters' | 'expectedGeneration'
+  >,
 ): Promise<void> => {
   const { error, response } = await apiClient.PATCH(
     '/api/projects/{project}/inference/{id}',
-    {
-      params: { path: { project, id } },
-      body: { adapters },
-    },
+    { params: { path: { project, id } }, body },
   );
-  if (!response.ok) {
-    throw new APIRequestError(
-      `Failed to update inference adapters: ${getApiClientErrorMessage(error, response)}`,
-      response.status,
-    );
+  if (response.ok) {
+    return;
   }
+  const message = getApiClientErrorMessage(error, response);
+  if (response.status === 409) {
+    throw new DeploymentChangedError(message, readCurrentGeneration(error));
+  }
+  throw new APIRequestError(
+    `Failed to update inference adapters: ${message}`,
+    response.status,
+  );
 };
 
-/** Attaches an adapter without removing adapters already on the deployment. */
+/**
+ * Replaces the complete adapter set served by a dynamic deployment.
+ *
+ * Pass `expectedGeneration` (the `metadata.generation` the adapter list was
+ * read from) to have the update refused instead of overwriting edits made by
+ * someone else since; omit it to replace whatever the deployment holds.
+ *
+ * @throws {DeploymentChangedError} If `expectedGeneration` no longer matches (409).
+ * @throws {APIRequestError} If the API request fails.
+ */
+export const updateInferenceAdapters = (
+  project: string,
+  id: string,
+  adapters: string[],
+  expectedGeneration?: number | null,
+): Promise<void> =>
+  patchInferenceAdapters(project, id, { adapters, expectedGeneration });
+
+/**
+ * Attaches an adapter without removing adapters already on the deployment.
+ *
+ * The API merges the name into the adapter set it holds when the change is
+ * applied, so adapters attached by someone else in the meantime are kept.
+ */
 export const attachAdapterToDeployment = async (
   project: string,
   deployment: AIMService,
@@ -352,14 +438,9 @@ export const attachAdapterToDeployment = async (
   if (!deployment.id) {
     throw new APIRequestError('No inference deployment ID provided', 422);
   }
-
-  // TODO: this read-then-replace can drop a concurrent attach made
-  // between the read and the PATCH; revisit once the API supports merging.
-  const latestDeployment = await getInferenceDeployment(project, deployment.id);
-  const existingAdapters =
-    latestDeployment.spec?.adapters?.map((adapter) => adapter.name) ?? [];
-  const adapters = Array.from(new Set([...existingAdapters, adapterName]));
-  await updateInferenceAdapters(project, deployment.id, adapters);
+  await patchInferenceAdapters(project, deployment.id, {
+    addAdapters: [adapterName],
+  });
 };
 
 /**

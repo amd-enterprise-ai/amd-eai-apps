@@ -11,6 +11,7 @@ import {
   isValidS3Uri,
   onboardModel,
   previewModelSource,
+  isSpeechToTextSource,
 } from '@/lib/app/model-import';
 
 import { APIRequestError } from '@amdenterpriseai/utils/app';
@@ -359,5 +360,20 @@ describe('model-import', () => {
         getModelOnboardingStatus('ns', 'missing'),
       ).rejects.toMatchObject({ statusCode: 404 });
     });
+  });
+});
+
+describe('isSpeechToTextSource', () => {
+  it('matches the speech tags onboarding checks, case-insensitively', () => {
+    expect(isSpeechToTextSource(['automatic-speech-recognition'])).toBe(true);
+    expect(isSpeechToTextSource(['Audio-Text-To-Text'])).toBe(true);
+    expect(isSpeechToTextSource([' speech-to-text '])).toBe(true);
+    expect(isSpeechToTextSource(['transcription'])).toBe(true);
+  });
+
+  it('does not treat other models as speech-to-text', () => {
+    // `audio` alone also covers text-to-speech and music models.
+    expect(isSpeechToTextSource(['audio', 'text-generation'])).toBe(false);
+    expect(isSpeechToTextSource([])).toBe(false);
   });
 });

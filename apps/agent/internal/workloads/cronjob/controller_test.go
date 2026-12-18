@@ -35,6 +35,7 @@ func setupReconciler(objs ...client.Object) *Reconciler {
 
 func setupReconcilerWithPublisher(publisher messaging.MessagePublisher, objs ...client.Object) *Reconciler {
 	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
 	_ = batchv1.AddToScheme(scheme)
 
 	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
@@ -43,6 +44,7 @@ func setupReconcilerWithPublisher(publisher messaging.MessagePublisher, objs ...
 
 func TestReconcile_AddsFinalizer(t *testing.T) {
 	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
 	_ = batchv1.AddToScheme(scheme)
 
 	cj := &batchv1.CronJob{
@@ -85,6 +87,7 @@ func TestReconcile_AddsFinalizer(t *testing.T) {
 
 func TestReconcile_HandlesDeletion(t *testing.T) {
 	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
 	_ = batchv1.AddToScheme(scheme)
 
 	workloadID := uuid.New()
@@ -239,6 +242,7 @@ func TestReconcile_CronJob_AutoDiscoveryBehavior(t *testing.T) {
 
 func TestReconcile_CronJob_StatusPublishFailure(t *testing.T) {
 	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
 	_ = batchv1.AddToScheme(scheme)
 
 	cronJob := &batchv1.CronJob{
@@ -285,6 +289,7 @@ func TestReconcile_CronJob_StatusPublishFailure(t *testing.T) {
 
 func TestReconcile_CronJob_WithoutRequiredLabels(t *testing.T) {
 	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
 	_ = batchv1.AddToScheme(scheme)
 
 	cronJob := &batchv1.CronJob{
@@ -321,6 +326,7 @@ func TestReconcile_CronJob_WithoutRequiredLabels(t *testing.T) {
 
 func TestReconcile_CronJob_AutoDiscoveryPublishFailure(t *testing.T) {
 	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
 	_ = batchv1.AddToScheme(scheme)
 
 	cronJob := &batchv1.CronJob{

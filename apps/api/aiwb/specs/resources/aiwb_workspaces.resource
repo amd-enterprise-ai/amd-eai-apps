@@ -10,29 +10,96 @@ Documentation       High-level workspace testing keywords.
 Resource            api/workspaces.resource
 Resource            api/workloads.resource
 Resource            resources/airm_projects.resource
+Resource            resources/airm_workloads.resource
 Resource            resources/resource_tracking.resource
 Resource            resources/common/resource_lifecycle.resource
 Resource            aiwb_common.resource
+Resource            gpu_quota_headroom.resource
 Library             Collections
 Library             String
+Library             WorkspaceFootprint
+Library             WorkspaceStatusWait
 Library             RequestsLibrary
 
 
 *** Variables ***
 ${TEST_WORKSPACE_ID}        ${None}
+# The per-GPU footprint every GPU workspace requests. Named rather than repeated so the
+# quota a scenario reserves is derived from the same numbers the request carries: a
+# project sized below its own workspace's request is admitted only by borrowing, which a
+# guaranteed-quota project may reclaim.
+${WORKSPACE_GPU_MEMORY_GIB}     ${128}
+${WORKSPACE_GPU_CPU_CORES}      ${4}
+# A CPU-only workspace (gpus=0) still has its per-GPU fields applied as its pod request, so
+# it must not carry the GPU footprint: 4 CPU / 128Gi stays Pending on a node that cannot
+# spare it, though the workspace needs no more than this.
+${WORKSPACE_CPU_ONLY_MEMORY_GIB}    ${20}
+${WORKSPACE_CPU_ONLY_CPU_CORES}     ${1}
+# The workspace request carries no ephemeral-storage field, so this is the reservation the
+# project makes for the pod's writable layer rather than a mirror of a requested value.
+${WORKSPACE_EPHEMERAL_STORAGE_BYTES}    ${10737418240}
 # CREATED_WORKLOAD_IDS is lazy-initialized by Track Workload For Cleanup (workspaces are workloads)
 
 
 *** Keywords ***
+Workspace resource footprint
+    [Documentation]    The per-GPU memory and CPU a workspace requests, sized to its GPU count.
+    [Arguments]    ${gpus}
+    ${footprint}=    Select Workspace Resource Footprint
+    ...    ${gpus}
+    ...    ${WORKSPACE_GPU_MEMORY_GIB}
+    ...    ${WORKSPACE_GPU_CPU_CORES}
+    ...    ${WORKSPACE_CPU_ONLY_MEMORY_GIB}
+    ...    ${WORKSPACE_CPU_ONLY_CPU_CORES}
+    RETURN    ${footprint}
+
+A fresh project sized for one GPU workspace exists
+    [Documentation]    Creates the scenario's own project with quota matching what a single-GPU
+    ...    workspace actually requests, so admission does not depend on borrowing.
+    ...
+    ...    A scenario needs its own project because the one-per-user-per-type slot is per user
+    ...    per namespace, and it needs quota because a fresh project starts at zero on every
+    ...    dimension: the shared project only has GPU quota because sibling suites raise it. A
+    ...    zero-quota project is admitted only by borrowing from the Kueue cohort, and a
+    ...    guaranteed-quota project may reclaim what it borrowed (reclaimWithinCohort: Any) --
+    ...    so the workspace could be evicted mid-scenario rather than failing outright.
+    ...
+    ...    Every dimension is sized from the same variables the deploy request carries, not just
+    ...    gpuCount: reserving the GPU while leaving CPU and memory to be borrowed just moves the
+    ...    dependency to a different resource. CPU and memory are set at creation; the GPU is
+    ...    claimed right after, waiting while suite groups running side by side hold the GPUs, and
+    ...    the queue is checked to carry it before the workload arrives.
+    ${cpu_milli_cores}=    Cores To Milli Cores    ${WORKSPACE_GPU_CPU_CORES}
+    ${memory_bytes}=    Gib To Bytes    ${WORKSPACE_GPU_MEMORY_GIB}
+    ${quota_data}=    Prepare Quota    gpu_count=${1}
+    ...    cpu_milli_cores=${cpu_milli_cores}
+    ...    memory_bytes=${memory_bytes}
+    ...    ephemeral_storage_bytes=${WORKSPACE_EPHEMERAL_STORAGE_BYTES}
+    A fresh project is created with its quota once the lane can grant its GPUs    ${quota_data}
+
+A fresh project sized for one CPU-only workspace exists
+    [Documentation]    Creates the scenario's own project with quota matching what a CPU-only
+    ...    workspace requests, for the same reasons as the single-GPU variant above: a fresh
+    ...    project starts at zero quota, and a workspace admitted by borrowing may never be
+    ...    admitted on a cluster with nothing spare, or be evicted mid-scenario.
+    ${cpu_milli_cores}=    Cores To Milli Cores    ${WORKSPACE_CPU_ONLY_CPU_CORES}
+    ${memory_bytes}=    Gib To Bytes    ${WORKSPACE_CPU_ONLY_MEMORY_GIB}
+    ${quota_data}=    Prepare Quota    gpu_count=${0}
+    ...    cpu_milli_cores=${cpu_milli_cores}
+    ...    memory_bytes=${memory_bytes}
+    ...    ephemeral_storage_bytes=${WORKSPACE_EPHEMERAL_STORAGE_BYTES}
+    Create Project With User Access    quota_data=${quota_data}    project_name=${None}
+
 JupyterLab workspace is deployed
     [Documentation]    Deploys a JupyterLab workspace via AIWB API
     ...    Uses default configuration: 1 GPU, standard image
     [Arguments]    ${display_name}=test-jupyter    ${gpus}=1    ${image}=${None}
 
+    ${footprint}=    Workspace resource footprint    ${gpus}
     ${workspace_data}=    Create Dictionary
     ...    gpus=${gpus}
-    ...    memoryPerGpu=128
-    ...    cpuPerGpu=4
+    ...    memoryPerGpu=${footprint}[memory]
+    ...    cpuPerGpu=${footprint}[cpu]
     # Omit image when the caller didn't pass one so the server applies the chart's
     # default workspace image (matching the UI) rather than pinning a stale tag.
     IF    $image is not None
@@ -98,10 +165,11 @@ VSCode workspace is deployed
     ...    Uses default configuration: 1 GPU, standard image
     [Arguments]    ${display_name}=test-vscode    ${gpus}=1    ${image}=${None}
 
+    ${footprint}=    Workspace resource footprint    ${gpus}
     ${workspace_data}=    Create Dictionary
     ...    gpus=${gpus}
-    ...    memoryPerGpu=128
-    ...    cpuPerGpu=4
+    ...    memoryPerGpu=${footprint}[memory]
+    ...    cpuPerGpu=${footprint}[cpu]
     # Omit image when the caller didn't pass one so the server applies the chart's
     # default workspace image (matching the UI) rather than pinning a stale tag.
     IF    $image is not None
@@ -130,10 +198,11 @@ ComfyUI workspace is deployed
     ...    ComfyUI requires a GPU to start, so the default is 1.
     [Arguments]    ${display_name}=test-comfyui    ${gpus}=1    ${image}=${None}
 
+    ${footprint}=    Workspace resource footprint    ${gpus}
     ${workspace_data}=    Create Dictionary
     ...    gpus=${gpus}
-    ...    memoryPerGpu=128
-    ...    cpuPerGpu=4
+    ...    memoryPerGpu=${footprint}[memory]
+    ...    cpuPerGpu=${footprint}[cpu]
     # Omit image when the caller didn't pass one so the server applies the chart's
     # default workspace image (matching the UI) rather than pinning a stale tag.
     IF    $image is not None
@@ -179,8 +248,8 @@ Attempting to deploy second JupyterLab workspace
     ${workspace_data}=    Create Dictionary
     ...    image=rocm/pytorch:rocm6.4_ubuntu24.04_py3.12_pytorch_release_2.6.0
     ...    gpus=0
-    ...    memoryPerGpu=128
-    ...    cpuPerGpu=4
+    ...    memoryPerGpu=${WORKSPACE_CPU_ONLY_MEMORY_GIB}
+    ...    cpuPerGpu=${WORKSPACE_CPU_ONLY_CPU_CORES}
 
     ${namespace}=    Get Project Namespace
     ${response}=    Create workspace
@@ -198,8 +267,8 @@ Attempting to deploy second VSCode workspace
     ${workspace_data}=    Create Dictionary
     ...    image=rocm/pytorch:rocm6.4_ubuntu24.04_py3.12_pytorch_release_2.6.0
     ...    gpus=0
-    ...    memoryPerGpu=128
-    ...    cpuPerGpu=4
+    ...    memoryPerGpu=${WORKSPACE_CPU_ONLY_MEMORY_GIB}
+    ...    cpuPerGpu=${WORKSPACE_CPU_ONLY_CPU_CORES}
 
     ${namespace}=    Get Project Namespace
     ${response}=    Create workspace
@@ -217,8 +286,8 @@ Attempting to deploy second ComfyUI workspace
     ${workspace_data}=    Create Dictionary
     ...    image=rocm/pytorch:rocm6.4_ubuntu24.04_py3.12_pytorch_release_2.6.0
     ...    gpus=0
-    ...    memoryPerGpu=128
-    ...    cpuPerGpu=4
+    ...    memoryPerGpu=${WORKSPACE_CPU_ONLY_MEMORY_GIB}
+    ...    cpuPerGpu=${WORKSPACE_CPU_ONLY_CPU_CORES}
 
     ${namespace}=    Get Project Namespace
     ${response}=    Create workspace
@@ -276,7 +345,7 @@ Workspace transitions to "${expected_status}"
     ...    Polls the workspace endpoint until status becomes expected value
     ...    Timeout: 20 min (MLflow downloads large models and installs dependencies)
     ${namespace}=    Get Project Namespace
-    Wait For Resource Status    Get AIWB workload    ${TEST_WORKSPACE_ID}    ${expected_status}    timeout=20 min    interval=10 sec    namespace=${namespace}
+    Wait For Workspace Status    Get AIWB workload    ${TEST_WORKSPACE_ID}    ${expected_status}    ${namespace}    timeout=1200    interval=10
 
 Verify workspace has status "${expected_status}"
     [Documentation]    Helper keyword to verify workspace status (used with polling)
@@ -359,6 +428,23 @@ Workspace is deleted
     ${response}=    Delete workspace    ${TEST_WORKSPACE_ID}    namespace=${namespace}    expected_status=204
 
     Log    Deleted workspace ${TEST_WORKSPACE_ID} via API    INFO
+
+Workspace is removed and its deletion awaited
+    [Documentation]    Deletes a workspace by id and waits until it is Deleted, so the per-user
+    ...    workspace slot is free for the next test. Tolerant of any current status,
+    ...    including Failed, because it is meant for teardown.
+    [Arguments]    ${workload_id}    ${namespace}
+    ${response}=    Delete workspace    ${workload_id}    namespace=${namespace}    expected_status=any
+    IF    ${response.status_code} == 404
+        Log    Workspace ${workload_id} is already gone    INFO
+        RETURN
+    END
+    IF    ${response.status_code} not in [200, 202, 204]
+        Log    Deleting workspace ${workload_id} returned ${response.status_code}: ${response.text}    WARN
+    END
+    Wait For Resource Status    Get AIWB workload    ${workload_id}    Deleted
+    ...    timeout=5 min    interval=5 sec    namespace=${namespace}
+    Log    Workspace ${workload_id} has status Deleted    INFO
 
 Workspace should not be visible via API
     [Documentation]    Verifies that the workspace has status "Deleted" via AIWB workloads API

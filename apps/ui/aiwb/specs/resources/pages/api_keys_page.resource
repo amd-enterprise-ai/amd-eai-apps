@@ -6,6 +6,7 @@
 Documentation       Page object for the AIWB API Keys page.
 ...                 Contains selectors and atomic browser interactions only.
 ...                 Business logic and assertions belong in feature resources.
+Library             ../../libraries/E2EResilience.py
 
 
 *** Variables ***
@@ -13,10 +14,10 @@ ${API_KEYS_PATH}                       /api-keys
 
 # Page elements — scoped to main content area to avoid matching sidebar nav links
 ${API_KEYS_PAGE_HEADING}               css=main div.text-md.font-semibold
-${CREATE_API_KEY_BUTTON}               button:has-text("Create API Key")
+${CREATE_API_KEY_BUTTON}               main button:text-is("Create API key"):not([type="submit"])
 
-# Create API key drawer — use header element to avoid matching the trigger button
-${CREATE_DRAWER_TITLE}                 css=header:has-text("Create API Key")
+# Create API key drawer — use the drawer heading to avoid matching the trigger button
+${CREATE_DRAWER_TITLE}                 css=[role="dialog"] [data-slot="drawer-heading"]:text-is("Create API key")
 ${NAME_INPUT_PLACEHOLDER}              Enter API key name
 # Shared by both the create and edit drawers — only one is ever open at a time.
 ${API_KEY_FORM_SUBMIT_BUTTON}          button[type="submit"]
@@ -26,18 +27,20 @@ ${API_KEY_FORM_SUBMIT_BUTTON}          button[type="submit"]
 ${MODEL_DEPLOYMENTS_SELECT_TRIGGER}    css=button:has-text("Select model deployments")
 ${MODEL_DEPLOYMENTS_OPTION_SELECTOR}    css=[role="listbox"] [role="option"]
 # In the edit drawer the trigger already shows the bound deployment names instead of
-# the placeholder, so it is matched by accessible name (the field label) instead.
-${MODEL_DEPLOYMENTS_EDIT_TRIGGER}      role=button[name="Model deployments"]
+# the placeholder, and its accessible name is the field label plus that value, so it is
+# matched by a pattern on the label rather than by the exact label.
+${MODEL_DEPLOYMENTS_EDIT_TRIGGER}      role=button[name=/Model deployments/]
 
 # Key created drawer
 ${KEY_CREATED_TITLE}                   text="Key created"
-${COPY_API_KEY_BUTTON}                 button[aria-label="Copy API key"]
+${COPY_API_KEY_BUTTON}                 [role="dialog"] button[aria-label="Copy"]
 ${KEY_CREATED_DONE_BUTTON}             button:has-text("Done")
 
 # Edit API key drawer
-${EDIT_DRAWER_TITLE}                   css=header:has-text("Edit API Key")
+${EDIT_DRAWER_TITLE}                   css=[role="dialog"] [data-slot="drawer-heading"]:text-is("Edit API key")
 ${LINKED_DEPLOYMENTS_SECTION}          css=div:has(> label:text-is("Linked deployments"))
 ${API_KEY_UPDATED_TOAST}               text="API key updated successfully"
+${MODEL_DEPLOYMENTS_LOAD_ERROR}        text="Model deployments could not be loaded. Close the form and try again."
 
 # Delete confirmation modal
 ${DELETE_MODAL_SELECTOR}               [data-testid="confirmation-modal"]
@@ -47,6 +50,9 @@ ${CONFIRM_DELETE_BUTTON}               [data-testid="confirm-button"]
 ${API_KEYS_TABLE_ROW}                  css=table tbody tr
 ${EMPTY_TABLE_TEXT}                     text="No API keys found for this project."
 
+# Shown instead of the page on an installation without API key management
+${API_KEYS_DISABLED_NOTICE}            [data-testid="api-keys-disabled-notice"]
+
 # Metrics page elements
 ${METRICS_KEY_NAME_HEADER}             [data-testid="metrics-header-key-name"]
 ${METRICS_USAGE_METRICS_LABEL}         text=Usage metrics
@@ -54,6 +60,9 @@ ${METRICS_STAT_CARDS_GRID}             [data-testid="metrics-stat-cards"]
 ${METRICS_INFERENCE_CHART_TITLE}       text=Inference requests
 ${METRICS_TOKEN_CHART_TITLE}           text=Token consumption
 ${METRICS_TIME_TAB_7DAYS}             css=[role="tab"]:has-text("7 days")
+# Each stat card is a direct child of the stat-cards grid.
+${METRICS_LINKED_DEPLOYMENTS_CARD}     css=${METRICS_STAT_CARDS_GRID} > :has-text("Linked deployments")
+${METRICS_LINKED_DEPLOYMENTS_TABLE}    [data-testid="metrics-linked-deployments"]
 ${METRICS_TIME_TAB_7DAYS_SELECTED}    css=[role="tab"][aria-selected="true"]:has-text("7 days")
 
 
@@ -143,9 +152,9 @@ Click actions menu on API key row
     Click    ${actions_btn}
 
 Click edit action in actions menu
-    [Documentation]    Clicks the "Edit API Key" option in the actions dropdown.
+    [Documentation]    Clicks the "Edit API key" option in the actions dropdown.
 
-    VAR    ${edit_option}    text="Edit API Key"
+    VAR    ${edit_option}    role=menuitem[name="Edit API key"]
     Wait For Elements State    ${edit_option}    visible    timeout=5s
     Click    ${edit_option}
 
@@ -159,6 +168,18 @@ Wait for edit drawer to close
     [Documentation]    Waits for the Edit API Key drawer to close after a successful save.
 
     Wait For Elements State    ${EDIT_DRAWER_TITLE}    hidden    timeout=10s
+
+Wait for model deployments load error
+    [Documentation]    Waits for the drawer's alert that model deployments could not be loaded.
+    ...                The app retries a failed read before reporting it.
+
+    Wait For Elements State    ${MODEL_DEPLOYMENTS_LOAD_ERROR}    visible    timeout=45s
+
+Get API key form submit state
+    [Documentation]    Returns whether the drawer's submit button is enabled.
+
+    ${enabled}=    Get Element States    css=${API_KEY_FORM_SUBMIT_BUTTON}    then    bool(value & enabled)
+    RETURN    ${enabled}
 
 Wait for API key updated toast
     [Documentation]    Waits for the "API key updated successfully" toast to appear.
@@ -193,8 +214,23 @@ Open model deployments select
 
     Wait For Elements State    ${trigger}    visible    timeout=15s
     Wait For Elements State    ${trigger}    enabled    timeout=30s
-    Click    ${trigger}
-    Wait For Elements State    css=[role="listbox"]    visible    timeout=10s
+    Click until visible    ${trigger}    css=[role="listbox"]
+
+Close model deployments select
+    [Documentation]    Closes the open deployments listbox with Escape and waits until it is gone.
+    ...                An open listbox covers the drawer, so a click on Save would hit the page
+    ...                behind it instead of the button.
+
+    Keyboard Key    press    Escape
+    Wait For Elements State    css=[role="listbox"]    hidden    timeout=10s
+
+Close create API key drawer
+    [Documentation]    Closes the create drawer with Escape and waits until it is gone, so it does
+    ...                not keep covering the page for the next navigation. Close the deployments
+    ...                listbox first: Escape closes only the topmost layer.
+
+    Keyboard Key    press    Escape
+    Wait For Elements State    ${CREATE_DRAWER_TITLE}    hidden    timeout=10s
 
 Click model deployments option "${text}"
     [Documentation]    Clicks the open deployments picker's option matching the given text,
@@ -214,9 +250,9 @@ Get model deployments option count for text "${text}"
     RETURN    ${count}
 
 Click delete action in actions menu
-    [Documentation]    Clicks the "Delete API Key" option in the actions dropdown.
+    [Documentation]    Clicks the "Delete API key" option in the actions dropdown.
 
-    VAR    ${delete_option}    text="Delete API Key"
+    VAR    ${delete_option}    role=menuitem[name="Delete API key"]
     Wait For Elements State    ${delete_option}    visible    timeout=5s
     Click    ${delete_option}
 
@@ -249,6 +285,38 @@ Navigate to API key metrics page
     Go To    ${base_url}/${project}${API_KEYS_PATH}/${api_key_id}
     Wait For Elements State    ${METRICS_KEY_NAME_HEADER}    visible    timeout=15s
 
+Open API keys page by address
+    [Documentation]    Opens the API Keys page by its URL without waiting for any of its content,
+    ...                which an installation without API key management never shows.
+    [Arguments]    ${base_url}    ${project}
+
+    Go To    ${base_url}/${project}${API_KEYS_PATH}
+
+Open API key details page by address
+    [Documentation]    Opens the details page of an API key by its URL without waiting for any
+    ...                of its content, which an installation without API key management never shows.
+    [Arguments]    ${base_url}    ${project}    ${api_key_id}
+
+    Go To    ${base_url}/${project}${API_KEYS_PATH}/${api_key_id}
+
+Get API keys disabled notice count
+    [Documentation]    Returns how many times the page says API key management is not available.
+
+    ${count}=    Get Element Count    css=${API_KEYS_DISABLED_NOTICE}
+    RETURN    ${count}
+
+Get Create API key button count
+    [Documentation]    Returns the number of Create API key buttons on the page.
+
+    ${count}=    Get Element Count    css=${CREATE_API_KEY_BUTTON}
+    RETURN    ${count}
+
+Get API key metrics header count
+    [Documentation]    Returns the number of API key metrics headers on the page.
+
+    ${count}=    Get Element Count    css=${METRICS_KEY_NAME_HEADER}
+    RETURN    ${count}
+
 API key name should be visible in metrics header
     [Documentation]    Verifies the API key name appears in the metrics page header.
     [Arguments]    ${key_name}
@@ -269,6 +337,13 @@ Token consumption chart should be visible
     [Documentation]    Verifies the token consumption chart section is present.
 
     Wait For Elements State    ${METRICS_TOKEN_CHART_TITLE}    visible    timeout=10s
+
+Get linked deployments stat card text
+    [Documentation]    Returns the text of the "Linked deployments" stat card once it has loaded.
+
+    Wait For Elements State    ${METRICS_LINKED_DEPLOYMENTS_CARD}    visible    timeout=15s
+    ${text}=    Get Text    ${METRICS_LINKED_DEPLOYMENTS_CARD}
+    RETURN    ${text}
 
 Click 7 day time range tab
     [Documentation]    Clicks the "7 days" tab in the time range selector.

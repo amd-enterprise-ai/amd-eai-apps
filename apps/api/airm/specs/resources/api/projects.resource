@@ -8,6 +8,7 @@ Documentation       Keywords for interacting with the Projects API endpoints.
 ...                 Includes operations for listing, creating, and deleting projects.
 Library             RequestsLibrary
 Library             Collections
+Library             ../../libraries/ProjectDeletion.py
 Resource            resources/api/common.resource
 
 
@@ -50,10 +51,16 @@ Create project
 Delete project
     [Documentation]    Delete a specific project
     [Arguments]             ${project_id}           ${expected_status}=any
+    # Every cleanup path deletes through here, so the status of the last attempt is recorded for the failure
+    # reports that tell an accepted deletion that never finishes from a refused one. It is forgotten before
+    # anything that can raise (session or token setup, the request itself): an attempt that never got an answer
+    # must not leave an earlier attempt's status behind.
+    Forget Project Delete Status    ${project_id}
     Create api session    airm
     ${endpoint}=            Projects endpoint
     Log    API Request: DELETE ${endpoint}/${project_id}    DEBUG
     ${response}=            Safe Delete Request     ${endpoint}/${project_id}                       expected_status=${expected_status}
+    Record Project Delete Status    ${project_id}    ${response.status_code}
     Log    API Response: ${response.status_code}    DEBUG
     RETURN                  ${response}
 

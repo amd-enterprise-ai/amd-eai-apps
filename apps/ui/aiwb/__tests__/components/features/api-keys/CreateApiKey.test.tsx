@@ -10,6 +10,8 @@ import {
   waitFor,
 } from '@testing-library/react';
 
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+
 import {
   createApiKey,
   fetchApiKeyDetails,
@@ -265,6 +267,16 @@ beforeEach(() => {
   // Mock fetchApiKeyDetails to return mock API key details
   mockFetchApiKeyDetails.mockResolvedValue(mockApiKeyDetails);
 });
+
+// Save stays disabled until the edit selection is filled from successful reads.
+const waitForSaveEnabled = async (): Promise<HTMLElement> => {
+  const label = await screen.findByText('form.edit.action.save');
+  const button = label.closest('button') as HTMLElement;
+  await waitFor(() => {
+    expect(button).toBeEnabled();
+  });
+  return button;
+};
 
 describe('CreateApiKey', () => {
   const defaultProps = {
@@ -580,7 +592,7 @@ describe('CreateApiKey', () => {
       });
 
       // In edit mode, the button should be "save"
-      const saveButton = screen.getByText('form.edit.action.save');
+      const saveButton = await waitForSaveEnabled();
 
       // Click save button
       await act(async () => {
@@ -597,6 +609,279 @@ describe('CreateApiKey', () => {
       });
     });
 
+    it('keeps saving disabled until the deployment list has loaded', async () => {
+      let resolveServices: (value: typeof mockAimServices) => void = () => {};
+      mockGetAimServices.mockReturnValue(
+        new Promise((resolve) => {
+          resolveServices = resolve;
+        }),
+      );
+
+      await act(async () => {
+        render(<CreateApiKey {...editProps} />, { wrapper });
+      });
+      const label = await screen.findByText('form.edit.action.save');
+      const button = label.closest('button') as HTMLElement;
+      expect(button).toBeDisabled();
+      await act(async () => {
+        fireEvent.click(button);
+      });
+      expect(mockUpdateApiKeyBindings).not.toHaveBeenCalled();
+
+      await act(async () => {
+        resolveServices(mockAimServices);
+      });
+      await waitFor(() => {
+        expect(button).toBeEnabled();
+      });
+    });
+
+    it('restores the key bindings when deployments become readable again', async () => {
+      mockGetAimServices.mockRejectedValueOnce(new Error('Bad Gateway'));
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+
+      await act(async () => {
+        render(<CreateApiKey {...editProps} />, {
+          wrapper: ({ children }) => (
+            <QueryClientProvider client={queryClient}>
+              {children}
+            </QueryClientProvider>
+          ),
+        });
+      });
+      await waitFor(() => {
+        expect(
+          screen.getByText('form.create.field.modelDeployment.loadError'),
+        ).toBeInTheDocument();
+      });
+
+      mockGetAimServices.mockResolvedValue(mockAimServices);
+      await act(async () => {
+        await queryClient.refetchQueries({
+          queryKey: ['aim-services', 'project-1'],
+        });
+      });
+
+      const modelDeploymentSelect = screen.getByRole('button', {
+        name: /form.create.field.modelDeployment.label/i,
+      });
+      await waitFor(() => {
+        expect(modelDeploymentSelect).toHaveTextContent(/AIM GPT-4 Deployment/);
+        expect(modelDeploymentSelect).toHaveTextContent(/my-finetuned-model/);
+      });
+      await waitForSaveEnabled();
+    }, 20000);
+
+    it('keeps bindings it cannot show instead of unlinking them on save', async () => {
+      mockUpdateApiKeyBindings.mockResolvedValue(mockApiKeyDetails);
+      mockFetchApiKeyDetails.mockResolvedValue({
+        ...mockApiKeyDetails,
+        groups: [...mockApiKeyDetails.groups, 'aim-service-not-listed'],
+      });
+
+      await act(async () => {
+        render(<CreateApiKey {...editProps} />, { wrapper });
+      });
+      const saveButton = await waitForSaveEnabled();
+      await act(async () => {
+        fireEvent.click(saveButton);
+      });
+
+      await waitFor(() => {
+        expect(mockUpdateApiKeyBindings).toHaveBeenCalledWith(
+          'project-1',
+          mockApiKey.id,
+          expect.arrayContaining(['aim-service-not-listed']),
+        );
+      });
+    });
+
+    it('keeps bindings when the deployment list is empty but the key has bindings', async () => {
+      mockUpdateApiKeyBindings.mockResolvedValue(mockApiKeyDetails);
+      mockGetAimServices.mockResolvedValue([]);
+
+      await act(async () => {
+        render(<CreateApiKey {...editProps} />, { wrapper });
+      });
+      const saveButton = await waitForSaveEnabled();
+      await act(async () => {
+        fireEvent.click(saveButton);
+      });
+
+      await waitFor(() => {
+        expect(mockUpdateApiKeyBindings).toHaveBeenCalledWith(
+          'project-1',
+          mockApiKey.id,
+          expect.arrayContaining(mockApiKeyDetails.groups),
+        );
+      });
+    });
+
+    it('blocks saving when deployments fail to refresh after the form was filled', async () => {
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+
+      await act(async () => {
+        render(<CreateApiKey {...editProps} />, {
+          wrapper: ({ children }) => (
+            <QueryClientProvider client={queryClient}>
+              {children}
+            </QueryClientProvider>
+          ),
+        });
+      });
+      const saveButton = await waitForSaveEnabled();
+
+      mockGetAimServices.mockRejectedValue(new Error('Bad Gateway'));
+      await act(async () => {
+        await queryClient.refetchQueries({
+          queryKey: ['aim-services', 'project-1'],
+        });
+      });
+
+      await waitFor(() => {
+        expect(saveButton).toBeDisabled();
+      });
+      await act(async () => {
+        fireEvent.click(saveButton);
+      });
+      expect(mockUpdateApiKeyBindings).not.toHaveBeenCalled();
+    });
+
+    it('reports a failed read of the key and keeps saving disabled', async () => {
+      mockFetchApiKeyDetails.mockRejectedValue(new Error('Bad Gateway'));
+
+      await act(async () => {
+        render(<CreateApiKey {...editProps} />, { wrapper });
+      });
+
+      expect(
+        await screen.findByText('form.edit.detailsLoadError'),
+      ).toBeInTheDocument();
+      const button = screen
+        .getByText('form.edit.action.save')
+        .closest('button') as HTMLElement;
+      expect(button).toBeDisabled();
+    });
+
+    it('blocks saving when refreshing the key fails after the form was filled', async () => {
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+
+      await act(async () => {
+        render(<CreateApiKey {...editProps} />, {
+          wrapper: ({ children }) => (
+            <QueryClientProvider client={queryClient}>
+              {children}
+            </QueryClientProvider>
+          ),
+        });
+      });
+      const saveButton = await waitForSaveEnabled();
+
+      mockFetchApiKeyDetails.mockRejectedValue(new Error('Bad Gateway'));
+      await act(async () => {
+        await queryClient.refetchQueries({ queryKey: ['api-key-details'] });
+      });
+
+      expect(
+        await screen.findByText('form.edit.detailsLoadError'),
+      ).toBeInTheDocument();
+      await waitFor(() => {
+        expect(saveButton).toBeDisabled();
+      });
+    });
+
+    it('submits fresh bindings, not cached ones, when the drawer is reopened', async () => {
+      mockUpdateApiKeyBindings.mockResolvedValue(mockApiKeyDetails);
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const clientWrapper = ({ children }: { children: React.ReactNode }) => (
+        <QueryClientProvider client={queryClient}>
+          {children}
+        </QueryClientProvider>
+      );
+
+      const { rerender } = render(<CreateApiKey {...editProps} />, {
+        wrapper: clientWrapper,
+      });
+      await waitForSaveEnabled();
+      rerender(<CreateApiKey {...editProps} isOpen={false} />);
+
+      mockFetchApiKeyDetails.mockResolvedValue({
+        ...mockApiKeyDetails,
+        groups: ['aim-service-3'],
+      });
+      rerender(<CreateApiKey {...editProps} isOpen />);
+      const saveButton = await waitForSaveEnabled();
+      await act(async () => {
+        fireEvent.click(saveButton);
+      });
+
+      await waitFor(() => {
+        expect(mockUpdateApiKeyBindings).toHaveBeenCalledWith(
+          'project-1',
+          mockApiKey.id,
+          ['aim-service-3'],
+        );
+      });
+    }, 20000);
+
+    it('blocks saving when deployments cannot be read, so existing links are kept', async () => {
+      mockGetAimServices.mockRejectedValue(new Error('Bad Gateway'));
+
+      await act(async () => {
+        render(<CreateApiKey {...editProps} />, {
+          wrapper,
+        });
+      });
+
+      await waitFor(() => {
+        expect(
+          screen.getByText('form.create.field.modelDeployment.loadError'),
+        ).toBeInTheDocument();
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByText('form.edit.action.save'));
+      });
+
+      expect(mockUpdateApiKeyBindings).not.toHaveBeenCalled();
+    });
+
+    it('blocks saving when refreshing deployments fails over a cached list', async () => {
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      queryClient.setQueryData(['aim-services', 'project-1'], mockAimServices);
+      mockGetAimServices.mockRejectedValue(new Error('Bad Gateway'));
+
+      await act(async () => {
+        render(<CreateApiKey {...editProps} />, {
+          wrapper: ({ children }) => (
+            <QueryClientProvider client={queryClient}>
+              {children}
+            </QueryClientProvider>
+          ),
+        });
+      });
+
+      await waitFor(() => {
+        expect(
+          screen.getByText('form.create.field.modelDeployment.loadError'),
+        ).toBeInTheDocument();
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByText('form.edit.action.save'));
+      });
+
+      expect(mockUpdateApiKeyBindings).not.toHaveBeenCalled();
+    });
+
     it('closes drawer after successful update in edit mode', async () => {
       mockUpdateApiKeyBindings.mockResolvedValue(mockApiKeyDetails);
 
@@ -611,7 +896,7 @@ describe('CreateApiKey', () => {
         expect(screen.getByText('form.edit.title')).toBeInTheDocument();
       });
 
-      const saveButton = screen.getByText('form.edit.action.save');
+      const saveButton = await waitForSaveEnabled();
 
       // Click save button
       await act(async () => {
@@ -653,7 +938,7 @@ describe('CreateApiKey', () => {
         expect(screen.getByText('form.edit.title')).toBeInTheDocument();
       });
 
-      const saveButton = screen.getByText('form.edit.action.save');
+      const saveButton = await waitForSaveEnabled();
 
       // Click save button
       await act(async () => {
@@ -685,7 +970,7 @@ describe('CreateApiKey', () => {
         expect(screen.getByText('form.edit.title')).toBeInTheDocument();
       });
 
-      const saveButton = screen.getByText('form.edit.action.save');
+      const saveButton = await waitForSaveEnabled();
 
       // Click save button
       await act(async () => {
@@ -743,7 +1028,7 @@ describe('CreateApiKey', () => {
       });
 
       // Click save button
-      const saveButton = screen.getByText('form.edit.action.save');
+      const saveButton = await waitForSaveEnabled();
       await act(async () => {
         fireEvent.click(saveButton);
       });
@@ -816,7 +1101,7 @@ describe('CreateApiKey', () => {
         );
       });
 
-      const saveButton = screen.getByText('form.edit.action.save');
+      const saveButton = await waitForSaveEnabled();
       await act(async () => {
         fireEvent.click(saveButton);
       });

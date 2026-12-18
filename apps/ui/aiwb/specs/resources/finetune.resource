@@ -22,6 +22,11 @@ Resource            resources/aiwb_models.resource
 Resource            resources/aiwb_aims.resource
 Resource            resources/aiwb_secrets.resource
 Library             libraries/FinetuneRecipeSelector.py
+Library             libraries/TrainingProvenance.py
+
+
+*** Variables ***
+${FINETUNABLE_MODELS_API_PATH}    ^/api/fine-tuning/models$
 
 
 *** Keywords ***
@@ -29,18 +34,50 @@ Library             libraries/FinetuneRecipeSelector.py
 # Given keywords (preconditions)
 # =============================================================================
 
-A cluster with no GPU hardware exists
-    [Documentation]    Skips the test if the cluster has GPU hardware. Fine-tuning recipes
-    ...    are filtered by GPU compatibility, so the empty-state message only appears on
-    ...    CPU-only clusters where no recipes match the available hardware.
-    ${gpu_count}=    Get cluster GPU capacity
-    Skip If    ${gpu_count} > 0    Cluster has ${gpu_count} GPUs — recipes will match, empty state not expected
+A cluster with no compatible fine-tuning recipes exists
+    [Documentation]    The fine-tuning catalog offers no recipe for the cluster's hardware, so
+    ...    the empty state shows on any cluster, GPU or not. Only this browser's catalog read is
+    ...    answered with an empty list; the cluster and other users are unaffected.
+
+    answerRequestsWithEmptyList    ${FINETUNABLE_MODELS_API_PATH}
 
 A completed fine-tuned model exists for the test project
-    [Documentation]    Creates a minimal AIMModel CR and patches its status to Ready,
-    ...    so the UI treats the row as Complete and displays the Fine-tune row action.
+    [Documentation]    Creates a synthetic AIMModel CR for list and detail scenarios only. On a
+    ...    cluster running the AIM engine it cannot stay Ready, so the UI never offers its row
+    ...    actions; scenarios that use the Fine-tune or Deploy row actions must use
+    ...    "A trained fine-tuned model exists for the test project" instead.
     ...    Delegates to the API resource keyword to avoid duplication and drift.
     A completed fine-tuned model exists in the namespace
+
+A completed fine-tuned model that records how it was trained exists for the test project
+    [Documentation]    Creates a synthetic fine-tuned model for detail scenarios that carries the
+    ...    training settings and datasets a finished fine-tuning run records.
+    A completed fine-tuned model with training provenance exists in the namespace
+
+A trained fine-tuned model exists for the test project
+    [Documentation]    Provides a fine-tuned model the cluster actually reports Ready, by reusing
+    ...    the suite's shared fine-tuning run. The seeded stand-in of "A completed fine-tuned
+    ...    model exists" cannot reach Ready on a cluster running the AIM engine: the engine owns
+    ...    the status and resets the patched Ready within a second (NoMatchingProfiles), so the
+    ...    UI lists it as Pending and never offers its Fine-tune or Deploy actions.
+    ...    Sets TEST_MODEL_NAME (resource name) and TEST_MODEL_DISPLAY_NAME (listed name).
+    A completed fine-tuned model usable as a finetuning base exists
+    Finetuned model onboarding status should be "ready"
+    ${namespace}=    Get Project Namespace
+    ${result}=    Run Process    kubectl    get    aimmodels    ${TEST_MODEL_NAME}    -n    ${namespace}
+    ...    -o    jsonpath\={.metadata.labels.aiwb\\.apps\\.eai\\.amd\\.com/model-name}
+    Should Be Equal As Integers    ${result.rc}    0
+    ...    msg=Failed to read the listed name of ${TEST_MODEL_NAME}: ${result.stderr}
+    VAR    ${TEST_MODEL_DISPLAY_NAME}    ${{ $result.stdout.strip() or $TEST_MODEL_NAME }}    scope=TEST
+    # The suite-shared base run stays identified by TEST_BASE_MODEL_WORKLOAD_ID. The generic
+    # "current job" slot is cleared so a teardown can only ever cancel a job this test started.
+    VAR    ${TEST_FINETUNING_WORKLOAD_ID}    ${None}    scope=TEST
+
+Listed name of the fine-tuned model
+    [Documentation]    Returns the name the fine-tuned models list shows for the scenario's model:
+    ...    its display name when it has one, otherwise its resource name.
+    ${listed}=    Get Variable Value    ${TEST_MODEL_DISPLAY_NAME}    ${TEST_MODEL_NAME}
+    RETURN    ${listed}
 
 A completed described fine-tuned model exists for the test project
     [Documentation]    Creates a completed fine-tuned model with its user-supplied description.
@@ -50,25 +87,23 @@ A LoRA-output fine-tuning job exists
     [Documentation]    Starts a fine-tuning job that produces a standalone LoRA adapter.
     An adapter-output fine-tuning job is started
 
-A base model that can be fine-tuned with LoRA but cannot serve adapters exists
-    [Documentation]    Picks a base model this cluster can train a LoRA adapter for, but whose
-    ...                serving profiles can never load that adapter afterwards — the situation
-    ...                in which the wizard is expected to withhold LoRA output. Records the
-    ...                choice for the later "user selects the base model that cannot serve
-    ...                adapters" step.
-    ...
-    ...                Skips when every LoRA-capable base model here can serve adapters: there
-    ...                is then no cause to withhold anything, and failing would report a
-    ...                missing restriction that is correctly absent.
+A LoRA base model for the cluster's adapter-serving catalog exists
+    [Documentation]    Picks a non-gated base model this cluster can train a LoRA adapter for,
+    ...                preferring one whose serving profiles cannot load the adapter, and
+    ...                records whether the wizard should offer LoRA output for it. Clusters
+    ...                differ in which case their catalog publishes; the scenario checks the
+    ...                wizard against whichever one this cluster has. Skips when the cluster
+    ...                has no non-gated LoRA recipe at all.
+    ...                Sets: LORA_BASE_MODEL, LORA_OUTPUT_EXPECTED_OFFERED
 
     ${response}=    Get finetunable models    expected_status=200
     VAR    ${models}    ${response.json()["data"]}
     ${profiles}=    All inference profiles
-    ${canonical_name}=    Find LoRA recipe without adapter support    ${models}    ${profiles}
-    Skip If    $canonical_name == ''
-    ...    Every LoRA-capable base model on this cluster can serve adapters — nothing to withhold
-    VAR    ${LORA_NO_ADAPTER_BASE_MODEL}    ${canonical_name}    scope=TEST
-    Log    Base model that cannot serve adapters: ${canonical_name}    INFO
+    ${canonical_name}    ${offered}=    Find LoRA recipe and expected adapter offer    ${models}    ${profiles}
+    Skip If    $canonical_name == ''    No non-gated LoRA recipe is available on this cluster
+    VAR    ${LORA_BASE_MODEL}    ${canonical_name}    scope=TEST
+    VAR    ${LORA_OUTPUT_EXPECTED_OFFERED}    ${offered}    scope=TEST
+    Log    LoRA base model ${canonical_name}: LoRA output expected offered=${offered}    INFO
 
 A base model that can be fine-tuned with LoRA and can serve adapters exists
     [Documentation]    Picks a base model this cluster can train a LoRA adapter for and whose
@@ -88,8 +123,7 @@ A base model that can be fine-tuned with LoRA and can serve adapters exists
     VAR    ${models}    ${response.json()["data"]}
     ${profiles}=    All inference profiles
     ${canonical_name}=    Find LoRA recipe with adapter support    ${models}    ${profiles}
-    Skip If    $canonical_name == ''
-    ...    No LoRA-capable base model on this cluster can serve adapters — LoRA output is not offered
+    Skip If    $canonical_name == ''    No LoRA-capable base model on this cluster can serve adapters — LoRA output is not offered
     VAR    ${LORA_ADAPTER_BASE_MODEL}    ${canonical_name}    scope=TEST
     Log    Base model that can serve adapters: ${canonical_name}    INFO
 
@@ -106,6 +140,33 @@ Test project is selected
     ...                Extracts the project name from TEST_PROJECT and selects it via the toolbar.
 
     Project "${TEST_PROJECT}[name]" is selected
+
+Fine-tuned models should say deployment counts are incomplete
+    [Documentation]    Verifies the Fine-tune Models page tells the user its deployment
+    ...                counts may be missing.
+
+    Wait for missing deployments warning
+
+The completed fine-tuned model should show its workload count as unavailable
+    [Documentation]    Verifies the model's row reports its deployment count as unavailable
+    ...                rather than a false zero. Requires: TEST_MODEL_NAME.
+
+    Wait Until Keyword Succeeds    30s    2s    Fine-tuned model row shows an unavailable count
+
+Fine-tuned model row shows an unavailable count
+    [Documentation]    Fails until the row's workload count cell shows a dash instead of a number.
+
+    ${text}=    Get fine-tune model workload count text    ${TEST_MODEL_NAME}
+    Should Be Equal    ${text}    —    msg=Workload count should be unavailable, not a number
+
+The completed fine-tuned model should still be listed
+    [Documentation]    Verifies the completed model's row is still shown, so the missing
+    ...                deployment counts do not hide the models themselves.
+    ...                Requires: TEST_MODEL_NAME, set by "A trained fine-tuned model exists for the test project"
+    ...                or "A completed fine-tuned model exists for the test project".
+
+    ${visible}=    Fine-tune models row is visible    ${TEST_MODEL_NAME}
+    Should Be True    ${visible}    msg=Fine-tuned model '${TEST_MODEL_NAME}' should still be listed
 
 User is on fine-tune models page
     [Documentation]    Navigates to the Fine-tune Models tab on the models page.
@@ -141,7 +202,7 @@ User selects the first compatible recipe
         Skip    No GPU-compatible fine-tuning recipes available for this cluster
     END
     ${option_text}=    Get base model option text
-    ${recipe_name}=    Evaluate    $option_text.split("\n")[0]
+    ${recipe_name}=    Evaluate    $option_text.splitlines()[0]
     VAR    ${SELECTED_FINETUNING_RECIPE}    ${recipe_name}    scope=TEST
     Click first base model option
 
@@ -181,11 +242,19 @@ User creates a new HuggingFace token via the token selector
     ...                selector auto-selects the newly created token on success.
 
     ${suffix}=    Generate Random String    8    [LOWER][NUMBERS]
-    Open project Hugging Face token dropdown
+    VAR    ${token_name}    finetune-hf-${suffix}
+    Open project Hugging Face token dropdown for a new token
     Click Hugging Face token add new button
-    Fill Hugging Face token dialog fields    finetune-hf-${suffix}    hf_dummytoken1234567890abcdef
+    Fill Hugging Face token dialog fields    ${token_name}    hf_dummytoken1234567890abcdef
     Click Hugging Face token dialog submit button
-    Wait For Elements State    ${HF_TOKEN_DIALOG_SUBMIT_SELECTOR}    detached    timeout=15s
+    Wait Until Keyword Succeeds    30s    1s    Selected HuggingFace token should be    ${token_name}
+
+Selected HuggingFace token should be
+    [Documentation]    Verifies the token selector shows ${label} as the chosen token.
+    [Arguments]    ${label}
+
+    ${selected}=    Get selected Hugging Face token label
+    Should Be Equal    ${selected.strip()}    ${label}
 
 User continues to training settings
     [Documentation]    Advances from model selection to training data.
@@ -275,8 +344,9 @@ The hyperparameter defaults should show the selected recipe's values
 
     ${response}=    Get finetunable models    expected_status=200
     VAR    ${recipes}    ${response.json()["data"]}
+    # A generator has its own scope, so the recipe name is bound as a lambda default.
     ${recipe}=    Evaluate
-    ...    next(recipe for recipe in $recipes if recipe["canonicalName"] == $SELECTED_FINETUNING_RECIPE)
+    ...    next(filter(lambda recipe, name=$SELECTED_FINETUNING_RECIPE: recipe["canonicalName"] == name, $recipes))
     ${hyperparameters}=    Get From Dictionary    ${recipe}    hyperparameters
     ${expected_epochs}=    Format hyperparameter placeholder    ${hyperparameters["epochs"]}
     ${expected_learning_rate}=    Format hyperparameter placeholder    ${hyperparameters["learningRate"]}
@@ -299,10 +369,12 @@ User submits the fine-tuning form
     Select first training dataset
     Click fine-tuning wizard next button
     ${suffix}=    Generate Random String    8    [LOWER][NUMBERS]
-    Fill finetune display name    finetune-defaults-${suffix}
+    VAR    ${display_name}    finetune-defaults-${suffix}
+    Fill finetune display name    ${display_name}
     Click fine-tuning wizard next button
     Click fine-tuning wizard next button
     Click finetune wizard submit button
+    The fine-tuning job named "${display_name}" was submitted
 
 User submits fine-tuning leaving the batch size field at its default
     [Documentation]    Advances through the remaining wizard steps, enables hyper-parameter
@@ -320,12 +392,14 @@ User submits fine-tuning leaving the batch size field at its default
     Select first training dataset
     Click fine-tuning wizard next button
     ${suffix}=    Generate Random String    8    [LOWER][NUMBERS]
-    Fill finetune display name    finetune-defaults-${suffix}
+    VAR    ${display_name}    finetune-defaults-${suffix}
+    Fill finetune display name    ${display_name}
     Click fine-tuning wizard next button
     Enable hyper-parameter customization
     Focus and blur batch size input
     Click fine-tuning wizard next button
     Click finetune wizard submit button
+    The fine-tuning job named "${display_name}" was submitted
 
 User submits the fine-tuning form with a description
     [Documentation]    Completes the wizard with a description and starts training.
@@ -334,22 +408,25 @@ User submits the fine-tuning form with a description
     Select first training dataset
     Click fine-tuning wizard next button
     ${suffix}=    Generate Random String    8    [LOWER][NUMBERS]
-    VAR    ${TEST_FINETUNING_DISPLAY_NAME}    finetune-described-${suffix}    scope=TEST
-    Fill finetune display name    ${TEST_FINETUNING_DISPLAY_NAME}
+    VAR    ${display_name}    finetune-described-${suffix}
+    Fill finetune display name    ${display_name}
     Fill finetune description    ${FINETUNED_MODEL_DESCRIPTION}
     Click fine-tuning wizard next button
     Click fine-tuning wizard next button
     Click finetune wizard submit button
+    The fine-tuning job named "${display_name}" was submitted
 
 User submits fine-tuning with the selected training datasets
     [Documentation]    Completes the wizard using the datasets already selected.
 
     Click fine-tuning wizard next button
     ${suffix}=    Generate Random String    8    [LOWER][NUMBERS]
-    Fill finetune display name    finetune-multiple-${suffix}
+    VAR    ${display_name}    finetune-multiple-${suffix}
+    Fill finetune display name    ${display_name}
     Click fine-tuning wizard next button
     Click fine-tuning wizard next button
     Click finetune wizard submit button
+    The fine-tuning job named "${display_name}" was submitted
 
 User selects a non-gated base model
     [Documentation]    Opens the base model dropdown and selects the first recipe whose
@@ -378,13 +455,19 @@ User selects the base model that can serve adapters
     Wait Until Keyword Succeeds    10s    500ms    Base model options should be non-empty
     Click base model option with name    ${LORA_ADAPTER_BASE_MODEL}
 
-User selects the base model that cannot serve adapters
-    [Documentation]    Selects the LoRA-capable base model without adapter-serving support
-    ...                that the matching Given step picked for this cluster.
+User selects that LoRA base model
+    [Documentation]    Selects the LoRA-capable base model the matching Given step picked.
 
     Click base model select
     Wait Until Keyword Succeeds    10s    500ms    Base model options should be non-empty
-    Click base model option with name    ${LORA_NO_ADAPTER_BASE_MODEL}
+    # The adapter-support answer comes from a profiles request issued on selection; the wizard
+    # treats an unanswered request as "offer LoRA", so an offered LoRA is only meaningful once
+    # that request has settled.
+    IF    ${LORA_OUTPUT_EXPECTED_OFFERED}
+        ${profiles_settled}=    Promise To    Wait For Response    matcher=/api.inference.profiles/    timeout=30s
+        VAR    ${LORA_PROFILES_SETTLED}    ${profiles_settled}    scope=TEST
+    END
+    Click base model option with name    ${LORA_BASE_MODEL}
 
 User submits LoRA adapter fine-tuning
     [Documentation]    Completes the wizard with representative LoRA hyper-parameters.
@@ -393,7 +476,8 @@ User submits LoRA adapter fine-tuning
     Select first training dataset
     Click fine-tuning wizard next button
     ${suffix}=    Generate Random String    8    [LOWER][NUMBERS]
-    Fill finetune display name    finetune-lora-${suffix}
+    VAR    ${display_name}    finetune-lora-${suffix}
+    Fill finetune display name    ${display_name}
     Click fine-tuning wizard next button
     Enable hyper-parameter customization
     Fill LoRA rank    16
@@ -401,6 +485,7 @@ User submits LoRA adapter fine-tuning
     Fill LoRA dropout    0.05
     Click fine-tuning wizard next button
     Click finetune wizard submit button
+    The fine-tuning job named "${display_name}" was submitted
 
 # =============================================================================
 # Then keywords (verification)
@@ -501,6 +586,41 @@ Resolve submitted fine-tuning workload
     VAR    ${TEST_FINETUNING_WORKLOAD_ID}    ${matches}[0][id]    scope=TEST
     RETURN    ${matches}[0]
 
+The fine-tuning job named "${display_name}" was submitted
+    [Documentation]    Records the job this test's wizard submission may have started, by the
+    ...                display name it was given, so teardown can find and cancel it. Recorded
+    ...                for every submit click, not only once the wizard is seen to close: a submit
+    ...                still in flight when a close check gives up can be accepted moments later,
+    ...                and a job dropped from cleanup then holds a GPU for the rest of the suite.
+    ...                A refused submit started nothing, and costs teardown only its lookup.
+
+    VAR    ${TEST_FINETUNING_DISPLAY_NAME}    ${display_name}    scope=TEST
+
+The fine-tuning job started by this test is torn down
+    [Documentation]    Cancels the job this test submitted through the wizard, so a training run
+    ...                nobody watches does not hold a GPU for the rest of the suite and starve the
+    ...                scenarios that need one. Ownership is the display name recorded at submit:
+    ...                a test that never submitted cancels nothing, and the suite's shared base
+    ...                training job is never touched, whatever a failed precondition left behind.
+    ...                Best-effort, like any teardown: a job that cannot be found, or a cancel the
+    ...                service refuses, is logged as a warning rather than failing a test whose own
+    ...                assertions passed. A job already gone counts as cancelled.
+
+    ${display_name}=    Get Variable Value    ${TEST_FINETUNING_DISPLAY_NAME}    ${None}
+    IF    $display_name is None    RETURN
+    TRY
+        Wait Until Keyword Succeeds    2 min    5 sec    Resolve submitted fine-tuning workload
+        ${response}=    The current fine-tuning job is torn down
+    EXCEPT    AS    ${error}
+        Log    Could not cancel the fine-tuning job named ${display_name}: ${error}    WARN
+        RETURN
+    END
+    IF    $response.status_code not in (200, 202, 204, 404)
+        Log
+        ...    The fine-tuning job named ${display_name} may still be running: cancelling it returned ${response.status_code}
+        ...    WARN
+    END
+
 User opens details for the completed fine-tuned model
     [Documentation]    Opens the details dialog for the prepared fine-tuned model.
 
@@ -510,6 +630,30 @@ Fine-tuned model details should show its description
     [Documentation]    Verifies the prepared model's description is visible in its details.
 
     Model details should show description    ${FINETUNED_MODEL_DESCRIPTION}
+
+The model details should show the training settings it was trained with
+    [Documentation]    Verifies the model details show every recorded training setting.
+
+    Wait Until Keyword Succeeds    15s    1s
+    ...    Model details should show training settings once loaded
+
+Model details should show training settings once loaded
+    [Documentation]    Single-poll check used while the details dialog loads its content.
+
+    ${details}=    Get model details text
+    Details should show training settings    ${details}    ${FINETUNED_MODEL_TRAINING_HYPERPARAMETERS}
+
+The model details should show the datasets it was trained on
+    [Documentation]    Verifies the model details name every dataset its training used.
+
+    Wait Until Keyword Succeeds    15s    1s
+    ...    Model details should show training datasets once loaded
+
+Model details should show training datasets once loaded
+    [Documentation]    Single-poll check used while the details dialog loads its content.
+
+    ${details}=    Get model details text
+    Details should show training datasets    ${details}    ${FINETUNED_MODEL_TRAINING_DATASETS}
 
 The training dataset selection limit should be shown
     [Documentation]    Verifies the wizard explains that at most ten datasets may be selected.
@@ -526,14 +670,43 @@ The fine-tuning success toast should offer navigation to LoRAs
 
     Fine-tuning success toast link should be visible    View LoRAs
 
+LoRA fine-tuning type should be disabled
+    ${enabled}=    Get LoRA fine-tuning type enabled state
+    Should Not Be True    ${enabled}
+    ...    msg=LoRA output should be unavailable for a base model whose adapters could never be served
+
 LoRA fine-tuning should not be offered
     [Documentation]    Verifies the user cannot choose an output this base model could never
     ...                have deployed. Offering it would send the user down a path the run is
     ...                refused at the end of.
 
-    ${enabled}=    Get LoRA fine-tuning type enabled state
-    Should Not Be True    ${enabled}
-    ...    msg=LoRA output should be unavailable for a base model whose adapters could never be served
+    # The wizard offers LoRA until the base model's serving profiles have loaded, so the
+    # withdrawal lands asynchronously after the step opens.
+    Wait Until Keyword Succeeds    15s    500ms    LoRA fine-tuning type should be disabled
+
+LoRA fine-tuning should be withheld only when adapter serving is ruled out
+    [Documentation]    Verifies the wizard withholds LoRA output, says why and moves to a usable
+    ...                output when the base model cannot serve adapters, and keeps LoRA
+    ...                selectable when it can.
+
+    ${check}=    Lora Offer Check Keyword    ${LORA_OUTPUT_EXPECTED_OFFERED}
+    Run Keyword    ${check}
+
+LoRA fine-tuning should stay on offer
+    [Documentation]    LoRA starts enabled and is withdrawn when the profiles query resolves, so
+    ...                the query is let to finish before asserting the option stayed on offer.
+
+    Wait For    ${LORA_PROFILES_SETTLED}
+    Wait For Load State    networkidle    timeout=15s
+    Wait For Elements State    ${LORA_TYPE_RADIO_SELECTOR}    enabled    timeout=15s
+
+LoRA fine-tuning should be withheld and explained
+    [Documentation]    LoRA is unavailable, the user is told why, and the form moves to a
+    ...                usable output.
+
+    LoRA fine-tuning should not be offered
+    The wizard should explain that adapters for this model cannot be deployed
+    A usable fine-tuning type should be chosen instead
 
 The wizard should explain that adapters for this model cannot be deployed
     [Documentation]    Verifies the unavailable option says why. A silently unavailable choice
@@ -569,8 +742,9 @@ The batch size input should require multiples of the recipe's GPU count
     Batch size input should be enabled
     ${response}=    Get finetunable models    expected_status=200
     VAR    ${recipes}    ${response.json()["data"]}
+    # A generator has its own scope, so the recipe name is bound as a lambda default.
     ${recipe}=    Evaluate
-    ...    next(recipe for recipe in $recipes if recipe["canonicalName"] == $SELECTED_FINETUNING_RECIPE)
+    ...    next(filter(lambda recipe, name=$SELECTED_FINETUNING_RECIPE: recipe["canonicalName"] == name, $recipes))
     ${hyperparameters}=    Get From Dictionary    ${recipe}    hyperparameters
     ${gpu_count}=    Get From Dictionary    ${recipe}    gpuCount
     ${recipe_batch_size}=    Get From Dictionary    ${hyperparameters}    batchSize
@@ -584,8 +758,6 @@ The batch size input should require multiples of the recipe's GPU count
         Click batch size increment button
         ${value}=    Get batch size value
         Should Be Equal As Integers    ${value}    ${gpu_count}
-        Skip If    ${gpu_count} <= 1
-        ...    Selected recipe uses ${gpu_count} GPU; multiple-of constraint does not apply
         Click batch size increment button
         ${value}=    Get batch size value
         ${expected}=    Evaluate    2 * $gpu_count
@@ -619,7 +791,8 @@ User opens fine-tune action on the completed model row
     [Documentation]    Finds the completed model row in the custom models table, opens its row
     ...    actions menu, and clicks the Fine-tune option.
 
-    Open fine-tune action from model row    ${TEST_MODEL_NAME}
+    ${listed}=    Listed name of the fine-tuned model
+    Open fine-tune action from model row    ${listed}
 
 The user can submit the fine-tuning form without a token
     [Documentation]    Fills in the display name and submits the wizard for a re-fine-tuned
@@ -632,10 +805,12 @@ The user can submit the fine-tuning form without a token
     Select first training dataset
     Click fine-tuning wizard next button
     ${suffix}=    Generate Random String    8    [LOWER][NUMBERS]
-    Fill finetune display name    refinetune-${suffix}
+    VAR    ${display_name}    refinetune-${suffix}
+    Fill finetune display name    ${display_name}
     Click fine-tuning wizard next button
     Click fine-tuning wizard next button
     Click finetune wizard submit button
+    The fine-tuning job named "${display_name}" was submitted
     HF token section should not be present
 
 Fine-tuning wizard should be open
@@ -648,9 +823,10 @@ The base model selector should be locked to the completed model
     ...    model's name, proving the row action pre-selected the correct model rather than
     ...    locking on an unrelated state (e.g., no-recipes lock).
 
-    Wait For Elements State    ${BASE_MODEL_SELECT_SELECTOR}    disabled    timeout=10s
+    Wait For Elements State    ${BASE_MODEL_SELECT_TRIGGER}    disabled    timeout=10s
     ${selector_text}=    Get Text    ${BASE_MODEL_SELECT_SELECTOR}
-    Should Contain    ${selector_text}    ${TEST_MODEL_NAME}
+    ${listed}=    Listed name of the fine-tuned model
+    Should Contain    ${selector_text}    ${listed}
     ...    msg=Base model selector should show the completed model name but shows: ${selector_text}
 
 # =============================================================================
@@ -702,9 +878,10 @@ User opens the deploy drawer for the custom model
     ...                opens its row actions menu, and clicks the Deploy option.
     ...                Returns after the menu action; scenarios should assert drawer
     ...                visibility in Then steps (e.g. ``Wait for custom model deploy drawer``).
-    ...                Requires: TEST_MODEL_NAME (set by "A completed fine-tuned model exists for the test project")
+    ...                Requires: TEST_MODEL_NAME (set by "A trained fine-tuned model exists for the test project")
 
-    Open deploy action from model row    ${TEST_MODEL_NAME}
+    ${listed}=    Listed name of the fine-tuned model
+    Open deploy action from model row    ${listed}
 
 The deploy drawer should show the custom model's details
     [Documentation]    Verifies the deploy drawer header shows the custom model name
@@ -713,7 +890,8 @@ The deploy drawer should show the custom model's details
     ...                Requires: TEST_MODEL_NAME
 
     Wait for custom model deploy drawer
-    Deploy drawer header should show model name    ${TEST_MODEL_NAME}
+    ${listed}=    Listed name of the fine-tuned model
+    Deploy drawer header should show model name    ${listed}
     Deploy drawer header should show namespace
 
 The deploy drawer should offer a deployment name and autoscaling

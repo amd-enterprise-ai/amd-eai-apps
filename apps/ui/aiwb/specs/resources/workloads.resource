@@ -9,12 +9,15 @@ Documentation       BDD keywords for workload UI features.
 ...
 ...                 Layer: Feature (tests import this, NOT page resources directly)
 Resource            common/session.resource
+Resource            common/gateway_outage.resource
 Resource            pages/workloads_page.resource
 Resource            resources/aiwb_aims.resource
 
 
 *** Variables ***
 ${SEMVER_PATTERN}       \\d+\\.\\d+\\.\\d+
+# The row shows the version in parentheses; allow a v prefix, prerelease suffix and build metadata.
+${ROW_VERSION_PATTERN}    \\(v?\\d+\\.\\d+\\.\\d+[-+.0-9A-Za-z]*\\)
 
 
 *** Keywords ***
@@ -31,10 +34,14 @@ User is on workloads page
 AIM has been deleted
     [Documentation]    Ensures the deployed AIM service is deleted so subsequent UI
     ...                scenarios can exercise the deleted-AIM detail page.
-    ...                Requires: TEST_AIM_ID to be set by a preceding "AIM is deployed".
+    ...                Requires: TEST_AIM_ID to be set by a preceding "AIM is deployed and running".
+    ...                The live lookup answers 404 as soon as the service leaves the cluster, but
+    ...                the deleted-history record the pages fall back to is only written by the
+    ...                next syncer pass, so wait for the record before any page reads it.
 
     AIM is undeployed
     Wait for AIM workload to reach state    Deleted    timeout=120
+    Historical list should include the undeployed AIM
 
 User is on AIM details page
     [Documentation]    Navigates to the AIM service details page.
@@ -55,7 +62,53 @@ AIM is deployed without custom deployment name and running
     ...                custom deployment name. Delegates deployment orchestration to
     ...                AIM business logic so fallback title assertions are deterministic.
     ...                Sets: TEST_AIM_ID, TEST_AIM_DEPLOY_DISPLAY_NAME
-    AIM deployment is recreated without custom deployment name and running
+    AIM deployment without custom deployment name is running
+
+User opens the AIM details page while its details cannot be read
+    [Documentation]    Opens the deployment's details page directly. Its content never
+    ...                renders, so this does not wait for the details section.
+    ...                Expects ${UI_BASE_URL}, ${TEST_PROJECT}, and ${TEST_AIM_ID} to be set.
+
+    Open AIM details page without waiting    ${UI_BASE_URL}    ${TEST_PROJECT}[name]    ${TEST_AIM_ID}
+
+User leaves the details page and comes back to it
+    [Documentation]    Visits another page and returns, so the details page refetches over
+    ...                what the app already loaded for it.
+
+    Leave the AIM details page through the sidebar    ${TEST_PROJECT}[name]
+    Return to the previous page
+
+User retries loading the details page
+    [Documentation]    Uses the details page's retry action after a failed load.
+
+    Retry the load in    body
+
+AIM details should be rendered
+    [Documentation]    Verifies the details page shows the deployment's Basic information.
+
+    ${visible}=    Is basic information section visible
+    Should Be True    ${visible}    msg=Basic information section should render
+
+The workload's chat and connect actions should be unavailable
+    [Documentation]    Opens the workload's actions menu and verifies neither Chat nor Connect
+    ...                is offered, since what the deployment supports cannot be known while
+    ...                its details cannot be read. Requires: TEST_AIM_ID.
+
+    Click actions menu on inference workload    ${TEST_AIM_ID}
+    ${chat}=    Get workload action count    chat
+    ${connect}=    Get workload action count    connect
+    Close the open actions menu
+    Should Be Equal As Integers    ${chat}    0    msg=Chat should not be offered without deployment details
+    Should Be Equal As Integers    ${connect}    0    msg=Connect should not be offered without deployment details
+
+The workload's connect action should be available
+    [Documentation]    Opens the workload's actions menu and verifies Connect is offered once
+    ...                deployment details are readable again. Requires: TEST_AIM_ID.
+
+    Click actions menu on inference workload    ${TEST_AIM_ID}
+    ${connect}=    Get workload action count    connect
+    Close the open actions menu
+    Should Be Equal As Integers    ${connect}    1    msg=Connect should be offered again
 
 User navigates directly to the deleted AIM detail page by ID
     [Documentation]    Navigates to the details page of an AIM that has been deleted,
@@ -121,10 +174,22 @@ User removes all attached LoRAs
 # =============================================================================
 
 Inference workload should show AIM version in list
-    [Documentation]    Verifies an inference workload row contains a semver version string.
+    [Documentation]    Verifies an inference workload row names its model together with the
+    ...                AIM version, as "<model name> (<version>)".
+    ...                Requires: TEST_AIM_CANONICAL_NAME, TEST_AIM_ID
 
-    ${text}=    Get inference workload row text
-    Should Match Regexp    ${text}    ${SEMVER_PATTERN}
+    # The row's name cell is enriched from the AIM catalog after the row first renders.
+    Wait Until Keyword Succeeds    30s    2s    Workload row should name the model and version    ${TEST_AIM_ID}
+
+Workload row should name the model and version
+    [Documentation]    Single-poll helper: asserts the workload's name cell shows the test's
+    ...                model followed by a parenthesised version (optional v prefix,
+    ...                prerelease suffix or build metadata).
+    [Arguments]    ${workload_id}
+
+    ${text}=    Get workload name cell text    ${workload_id}
+    Should Contain    ${text}    ${TEST_AIM_CANONICAL_NAME}
+    Should Match Regexp    ${text}    ${ROW_VERSION_PATTERN}
 
 Workload details should show AIM version
     [Documentation]    Verifies the workload details page shows the AIM image version
@@ -182,10 +247,10 @@ LoRA adapters should be listed with their supported ranks
 
     ${text}=    Get LoRA adapters card text
     Should Contain    ${text}    Max supported LoRA rank
-    Should Contain    ${text}    ${TEST_MAX_LORA_RANK}
+    Should Contain    ${text}    ${{str($TEST_MAX_LORA_RANK)}}
     Should Contain    ${text}    ${TEST_SERVABLE_ADAPTER_DISPLAY_NAME}
     Should Contain    ${text}    ${TEST_SERVABLE_ADAPTER_NAME}
-    Should Contain    ${text}    ${TEST_SERVABLE_ADAPTER_RANK}
+    Should Contain    ${text}    ${{str($TEST_SERVABLE_ADAPTER_RANK)}}
 
 Deployment should show only the replacement LoRA
     [Documentation]    Waits until the card reflects the replacement adapter selection.
@@ -201,7 +266,7 @@ Card should show only the replacement LoRA
     ${text}=    Get LoRA adapters card text
     Should Contain    ${text}    ${TEST_REPLACEMENT_ADAPTER_DISPLAY_NAME}
     Should Contain    ${text}    ${TEST_REPLACEMENT_ADAPTER_NAME}
-    Should Contain    ${text}    ${TEST_REPLACEMENT_ADAPTER_RANK}
+    Should Contain    ${text}    ${{str($TEST_REPLACEMENT_ADAPTER_RANK)}}
     Should Not Contain    ${text}    ${TEST_SERVABLE_ADAPTER_DISPLAY_NAME}
     Should Not Contain    ${text}    ${TEST_SERVABLE_ADAPTER_NAME}
 

@@ -176,7 +176,7 @@ async def create_organization_scoped_secret(
         return result.unique().scalar_one()
     except IntegrityError as e:
         error_message = str(e)
-        if "uq_secret_proj_name_type" in error_message or "name" in error_message.lower():
+        if "uq_secret_proj_name_type" in error_message:
             raise ConflictException(f"A secret with the name '{secret_in.name}' already exists")
         raise e
 

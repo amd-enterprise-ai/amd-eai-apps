@@ -25,12 +25,16 @@ from AIMPodInspector import aim_pods_should_not_be_in_a_terminal_state  # noqa: 
 AIM = "wb-aim-example"
 
 
-def _pod(name, replica_set=None, container="kserve-container", reason=None, *, init=False):
+def _pod(name, replica_set=None, container="kserve-container", reason=None, *, init=False, service=AIM):
     owner = [{"kind": "ReplicaSet", "name": replica_set}] if replica_set else []
     state = {"waiting": {"reason": reason}} if reason else {"running": {}}
     status_key = "initContainerStatuses" if init else "containerStatuses"
     return {
-        "metadata": {"name": name, "ownerReferences": owner},
+        "metadata": {
+            "name": name,
+            "ownerReferences": owner,
+            "labels": {"aim.eai.amd.com/service.name": service},
+        },
         "status": {status_key: [{"name": container, "state": state}]},
     }
 
@@ -120,7 +124,7 @@ def test_pods_of_other_aims_are_not_considered(cluster):
     """Only pods of the AIM under test can fail it — namespaces are shared."""
     other = "wb-aim-other-abcdef-predictor"
     cluster["replicasets"] = [_replica_set(f"{other}-abc", other, revision=1)]
-    cluster["pods"] = [_pod(f"{other}-abc-xyz", f"{other}-abc", reason="CrashLoopBackOff")]
+    cluster["pods"] = [_pod(f"{other}-abc-xyz", f"{other}-abc", reason="CrashLoopBackOff", service="wb-aim-other")]
 
     aim_pods_should_not_be_in_a_terminal_state(AIM, "qa-test")
 
@@ -201,3 +205,24 @@ def test_superseded_revision_is_decided_per_deployment(cluster):
 
     with pytest.raises(AssertionError, match="CrashLoopBackOff"):
         aim_pods_should_not_be_in_a_terminal_state(AIM, "qa-test")
+
+
+def test_crash_loop_of_a_predictor_whose_name_aim_engine_truncated_fails_fast(cluster):
+    """aim-engine truncates the AIMService name when naming the predictor, so pod names
+    need not start with the service name; the service label still ties them to it."""
+    service = "wb-aim-0a1b2c3d"
+    deployment = "wb-aim-0a1b2c3-deadbeef-predictor"
+    cluster["replicasets"] = [_replica_set(f"{deployment}-rs", deployment, revision=1)]
+    cluster["pods"] = [_pod(f"{deployment}-rs-pod", f"{deployment}-rs", reason="CrashLoopBackOff", service=service)]
+
+    with pytest.raises(AssertionError, match="CrashLoopBackOff"):
+        aim_pods_should_not_be_in_a_terminal_state(service, "qa-test")
+
+
+def test_a_pod_whose_name_merely_starts_with_the_service_name_is_not_its_pod(cluster):
+    """A neighbouring AIM's pod can start with "<this service>-"; the label decides ownership."""
+    deployment = f"{AIM}-x-abcdef-predictor"
+    cluster["replicasets"] = [_replica_set(f"{deployment}-rs", deployment, revision=1)]
+    cluster["pods"] = [_pod(f"{deployment}-rs-pod", f"{deployment}-rs", reason="CrashLoopBackOff", service=f"{AIM}-x")]
+
+    aim_pods_should_not_be_in_a_terminal_state(AIM, "qa-test")

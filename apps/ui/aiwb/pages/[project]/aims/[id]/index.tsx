@@ -7,6 +7,7 @@ import {
   Card,
   CardBody,
   CardHeader,
+  Chip,
   Select,
   SelectItem,
   ActionButton,
@@ -26,6 +27,7 @@ import {
   IconCpu,
   IconDashboard,
   IconDatabase,
+  IconDownload,
   IconFileText,
   IconLink,
   IconMessage,
@@ -37,11 +39,6 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { useRouter } from 'next/router';
 
 import { useTranslation } from 'next-i18next';
-
-import {
-  DOCS_WORKBENCH_BASE,
-  WithDocumentationLink,
-} from '@amdenterpriseai/utils/app';
 
 import { useSystemToast } from '@amdenterpriseai/hooks';
 import { getPageTranslations } from '@/lib/server/i18n';
@@ -59,18 +56,26 @@ import {
   getMetricTranslationKey,
   getModelCapability,
   getInferenceApiPath,
+  isGatewayCapability,
+  type InferenceCapability,
 } from '@/lib/app/aims';
 import {
   deleteInferenceDeployment,
   getInferenceDeployment,
+  getInferenceDeploymentProfile,
   getInferenceModel,
   getInferenceReplicas,
   listAllInferenceDeployments,
 } from '@/lib/app/inference';
 import { getCustomModel } from '@/lib/app/custom-models';
 import type { AutoscalingFieldValues } from '@/lib/app/aims';
+import {
+  AIM_PROFILE_SOURCE_MODEL_LABEL,
+  AIM_PROFILE_SOURCE_MODEL_SCOPE_LABEL,
+} from '@/lib/app/aims/filterProfilesBySourceModel';
 import type { AIMService, AIMServiceCondition } from '@/types/aims';
 import {
+  AIM_CUSTOM_PROFILE_ANNOTATION,
   AIM_DISPLAY_NAME_ANNOTATION,
   AIM_PROFILE_TYPE_OPTIMIZED,
   AIMClusterModel,
@@ -97,6 +102,7 @@ import {
 } from '@/hooks/useScalingConvergence';
 import AIMConditionsList from '@/components/shared/AIMConditionsList';
 import { resolveModelDeploymentName } from '@/lib/app/modelDeploymentDisplay';
+import { useDownloadProfile } from '@/hooks/useDownloadProfile';
 
 type CustomModelResponse = components['schemas']['CustomModelResponse'];
 
@@ -161,9 +167,7 @@ const formatProfileDetailValue = (
   return `${display} ${automaticLabel}`;
 };
 
-const AimDetailsPage: React.FC<AimDetailsPageProps> & WithDocumentationLink = ({
-  id,
-}) => {
+const AimDetailsPage: React.FC<AimDetailsPageProps> = ({ id }) => {
   const { t } = useTranslation([
     'workloads',
     'common',
@@ -173,6 +177,7 @@ const AimDetailsPage: React.FC<AimDetailsPageProps> & WithDocumentationLink = ({
   const router = useRouter();
   const queryClient = useQueryClient();
   const { toast } = useSystemToast();
+  const downloadProfile = useDownloadProfile();
   const [isLogsModalOpen, setIsLogsModalOpen] = useState(false);
   const [isDeleteModalOpen, setIsDeleteModalOpen] = useState(false);
   const [isConnectModalOpen, setIsConnectModalOpen] = useState(false);
@@ -231,104 +236,24 @@ const AimDetailsPage: React.FC<AimDetailsPageProps> & WithDocumentationLink = ({
 
   // The history query walks the entire Deleted list via fetchAllPages — gate it
   // on liveQuery404 so live-AIM visits don't pay that cost.
-  const { data: aimServiceHistory, isLoading: isLoadingAimServiceHistory } =
-    useQuery({
-      queryKey: ['aimServiceHistory', namespace, id],
-      queryFn: () =>
-        listAllInferenceDeployments(namespace as string, {
-          statusFilter: ['Deleted'],
-        }),
-      enabled: !!namespace && !!id && !isDeleting && liveQuery404,
-      refetchOnWindowFocus: false,
-      refetchOnMount: false,
-    });
-
-  const historicalService: AIMService | undefined = aimServiceHistory?.find(
-    (h) => h.id === id,
-  );
-
-  // The AIMClusterModel/AIMModel resource name. AIWB always sets
-  // `spec.model.name` at create time; the backend (`AIMServiceResource`)
-  // backfills it from `status.resolvedModel.name` for legacy v1alpha1
-  // deploy-by-image services where the user only set `spec.model.image`.
-  const resourceName =
-    aimService?.spec?.model?.name || historicalService?.spec?.model?.name;
-
-  const _isHistorical = !aimService && !!historicalService;
-
-  const isFinetunedModel =
-    aimService?.metadata?.labels?.[FINE_TUNED_LABEL] === 'true';
-
-  const isCustomModel =
-    aimService?.metadata?.labels?.[NAMESPACE_AIM_MODEL_LABEL] === 'true';
-
-  // The cluster-model branch shares its cache with useInferenceModelsByName via
-  // ['inferenceModel', resourceName] so list pages and this details page resolve to a
-  // single fetch per name. The fine-tuned, custom-model, and historical-fallback branches
-  // keep their namespace-scoped key because they hit different endpoints.
-  const clusterModelQueryKey = ['inferenceModel', resourceName] as const;
-  const finetunedQueryKey = [
-    'aim',
-    namespace,
-    id,
-    resourceName,
-    isFinetunedModel,
-  ] as const;
-  const customModelQueryKey = ['customModel', namespace, resourceName] as const;
   const {
-    data: aimClusterModel,
-    isLoading: isLoadingAim,
-    isError: isAimError,
-  } = useQuery<AIMClusterModel | AIMModel | CustomModelResponse>({
-    queryKey:
-      isFinetunedModel || _isHistorical
-        ? finetunedQueryKey
-        : isCustomModel
-          ? customModelQueryKey
-          : clusterModelQueryKey,
-    queryFn: async () => {
-      if (isFinetunedModel) {
-        return getProjectFineTunedModel(
-          resourceName as string,
-          namespace as string,
-        );
-      }
-      if (isCustomModel) {
-        // Custom (BYOM) models are namespace-scoped AIMModels; their detail
-        // data lives on the custom-models endpoint, not the cluster catalog.
-        return getCustomModel(namespace as string, resourceName as string);
-      }
-      // For historical services isFinetunedModel is always false (aimService is gone).
-      // Try cluster-scoped first; if it 404s, the model was namespace-scoped (finetuned or custom).
-      if (_isHistorical) {
-        try {
-          return await getInferenceModel(resourceName as string);
-        } catch {
-          return getProjectFineTunedModel(
-            resourceName as string,
-            namespace as string,
-          );
-        }
-      }
-      return getInferenceModel(resourceName as string);
-    },
-    enabled:
-      !!resourceName && (!isFinetunedModel || !!namespace) && !isDeleting,
+    data: aimServiceHistory,
+    isLoading: isLoadingAimServiceHistory,
+    isError: isAimServiceHistoryError,
+  } = useQuery({
+    queryKey: ['aimServiceHistory', namespace, id],
+    queryFn: () =>
+      listAllInferenceDeployments(namespace as string, {
+        statusFilter: ['Deleted'],
+      }),
+    enabled: !!namespace && !!id && !isDeleting && liveQuery404,
     refetchOnWindowFocus: false,
     refetchOnMount: false,
   });
 
-  const { data: replicas } = useQuery({
-    queryKey: ['inferenceReplicas', namespace, id],
-    queryFn: () => getInferenceReplicas(namespace as string, id as string),
-    enabled:
-      !!namespace &&
-      !!id &&
-      !isDeleting &&
-      (aimService?.status?.status === 'Running' ||
-        aimService?.status?.status === 'Degraded'),
-    refetchOnWindowFocus: false,
-  });
+  const historicalService: AIMService | undefined = aimServiceHistory?.find(
+    (h) => h.id === id,
+  );
 
   const resolvedProfile = aimService?.status?.resolvedProfile;
   const resolvedProfileName = resolvedProfile?.name ?? null;
@@ -349,6 +274,111 @@ const AimDetailsPage: React.FC<AimDetailsPageProps> & WithDocumentationLink = ({
     }),
   );
   const resolvedProfileSpec = resolvedProfileResource?.spec;
+
+  // The AIMClusterModel/AIMModel resource name. aim-engine serves a pinned
+  // profile's own model and ignores `spec.model.name`, which a hand-written
+  // manifest may set to a canonical id like `org/model` that names no
+  // resource, so the profile's source-model label wins. AIWB always sets
+  // `spec.model.name` at create time; the backend (`AIMServiceResource`)
+  // backfills it from `status.resolvedModel.name` for legacy v1alpha1
+  // deploy-by-image services where the user only set `spec.model.image`.
+  const resolvedProfileLabels = resolvedProfileResource?.metadata?.labels;
+  const profileSourceModel =
+    resolvedProfileLabels?.[AIM_PROFILE_SOURCE_MODEL_LABEL];
+  const resourceName =
+    profileSourceModel ||
+    aimService?.spec?.model?.name ||
+    historicalService?.spec?.model?.name;
+
+  const _isHistorical = !aimService && !!historicalService;
+
+  const isFinetunedModel =
+    aimService?.metadata?.labels?.[FINE_TUNED_LABEL] === 'true';
+
+  // Read off the service actually shown, so a deleted custom deployment still
+  // resolves its model through the custom-models endpoint. Fine-tuned services
+  // carry the namespace-model label too but have their own endpoint. A
+  // hand-written manifest may lack the label, so a resolved profile whose
+  // source model is namespace-scoped also marks it. The profile's own scope
+  // can't: namespaced profiles are also derived from AIMClusterModels.
+  const shownServiceLabels = (aimService ?? historicalService)?.metadata
+    ?.labels;
+  const isCustomModel =
+    (shownServiceLabels?.[NAMESPACE_AIM_MODEL_LABEL] === 'true' ||
+      (!!profileSourceModel &&
+        resolvedProfileLabels?.[AIM_PROFILE_SOURCE_MODEL_SCOPE_LABEL] ===
+          'namespace')) &&
+    shownServiceLabels?.[FINE_TUNED_LABEL] !== 'true';
+
+  // The cluster-model branch shares its cache with useInferenceModelsByName via
+  // ['inferenceModel', resourceName] so list pages and this details page resolve to a
+  // single fetch per name. The fine-tuned, custom-model, and historical-fallback branches
+  // keep their namespace-scoped key because they hit different endpoints.
+  const clusterModelQueryKey = ['inferenceModel', resourceName] as const;
+  const finetunedQueryKey = [
+    'aim',
+    namespace,
+    id,
+    resourceName,
+    isFinetunedModel,
+  ] as const;
+  const customModelQueryKey = ['customModel', namespace, resourceName] as const;
+  const {
+    data: aimClusterModel,
+    isLoading: isLoadingAim,
+    isError: isAimError,
+  } = useQuery<AIMClusterModel | AIMModel | CustomModelResponse>({
+    queryKey: isCustomModel
+      ? customModelQueryKey
+      : isFinetunedModel || _isHistorical
+        ? finetunedQueryKey
+        : clusterModelQueryKey,
+    queryFn: async () => {
+      if (isCustomModel) {
+        // Custom (BYOM) models are namespace-scoped AIMModels; their detail
+        // data lives on the custom-models endpoint, not the cluster catalog.
+        return getCustomModel(namespace as string, resourceName as string);
+      }
+      if (isFinetunedModel) {
+        return getProjectFineTunedModel(
+          resourceName as string,
+          namespace as string,
+        );
+      }
+      // For historical services isFinetunedModel is always false (aimService is gone).
+      // Try cluster-scoped first; if it 404s, the model was namespace-scoped (finetuned or custom).
+      if (_isHistorical) {
+        try {
+          return await getInferenceModel(resourceName as string);
+        } catch {
+          return getProjectFineTunedModel(
+            resourceName as string,
+            namespace as string,
+          );
+        }
+      }
+      return getInferenceModel(resourceName as string);
+    },
+    enabled:
+      !!resourceName &&
+      (!isFinetunedModel || !!namespace) &&
+      !isDeleting &&
+      !isResolvedProfileLoading,
+    refetchOnWindowFocus: false,
+    refetchOnMount: false,
+  });
+
+  const { data: replicas } = useQuery({
+    queryKey: ['inferenceReplicas', namespace, id],
+    queryFn: () => getInferenceReplicas(namespace as string, id as string),
+    enabled:
+      !!namespace &&
+      !!id &&
+      !isDeleting &&
+      (aimService?.status?.status === 'Running' ||
+        aimService?.status?.status === 'Degraded'),
+    refetchOnWindowFocus: false,
+  });
 
   const isMetricUnoptimized =
     !!resolvedProfileSpec &&
@@ -385,6 +415,11 @@ const AimDetailsPage: React.FC<AimDetailsPageProps> & WithDocumentationLink = ({
     router.back();
   };
 
+  const handleDownloadProfile = () =>
+    downloadProfile(() =>
+      getInferenceDeploymentProfile(namespace as string, id as string),
+    );
+
   // History only starts loading after the live query 404s, so the two loading
   // flags must be ORed (not ANDed) — sequenced via liveQuery404.
   const isLoadingFirstQuery =
@@ -418,6 +453,32 @@ const AimDetailsPage: React.FC<AimDetailsPageProps> & WithDocumentationLink = ({
   // A live error that isn't recovered by a historical lookup is the error path.
   const hasServiceError = isAimServiceError && !_isHistorical;
   const hasAimError = isAimError || !aimClusterModel;
+
+  // "Not found" is only a valid answer when the live lookup 404s and the history
+  // lookup succeeds without a match. A gateway error on either read means we could
+  // not tell, so offer a retry instead of a definitive answer.
+  // Use the live query's own error: a cached history entry must not make an
+  // unreadable live service look deleted.
+  const isLiveLoadFailure = isAimServiceError && !liveQuery404;
+  const isHistoryLoadFailure = liveQuery404 && isAimServiceHistoryError;
+  if ((isLiveLoadFailure || isHistoryLoadFailure) && !isLoading) {
+    return (
+      <HeroMessage
+        intent={Intent.DANGER}
+        title={t('common:error.fetchFailed.title')}
+        description={t('common:error.fetchFailed.description')}
+        endContent={
+          <ActionButton
+            className="mt-4"
+            onPress={() => router.reload()}
+            icon={<IconRefresh size={18} />}
+          >
+            {t('common:error.refreshActionLabel')}
+          </ActionButton>
+        }
+      />
+    );
+  }
 
   if ((hasServiceError && !isLoading) || hasAimError) {
     return (
@@ -461,9 +522,15 @@ const AimDetailsPage: React.FC<AimDetailsPageProps> & WithDocumentationLink = ({
 
   // Speech-to-text deployments advertise transcription tags; the Connect snippet
   // and chat-playground affordances key off this so STT users get the audio
-  // endpoint instead of chat completions.
-  const capability = getModelCapability(parsedAim.tags);
-  const isTranscription = capability === 'transcription';
+  // endpoint instead of chat completions. A custom model's capability is the one
+  // the server recorded when onboarding chose its runtime; its tags are editable
+  // display metadata and may no longer match. A custom model without one is
+  // unresolved: like the deployment tables, offer neither Chat nor Connect rather
+  // than guessing chat.
+  const capability: InferenceCapability | undefined = isCustomModel
+    ? (aimClusterModel as CustomModelResponse | undefined)?.capability
+    : getModelCapability(parsedAim.tags);
+  const isChat = capability === 'chat';
 
   const specOverrides = deployedService?.spec?.profileOverrides as
     | Record<string, unknown>
@@ -497,6 +564,9 @@ const AimDetailsPage: React.FC<AimDetailsPageProps> & WithDocumentationLink = ({
   const isPrecisionOverride = Boolean(overridePrecision);
 
   const profileAutomaticLabel = t('details.profile.automatic');
+  const isCustomProfile =
+    deployedService?.metadata?.annotations?.[AIM_CUSTOM_PROFILE_ANNOTATION] ===
+    'true';
 
   // Backend types conditions as a loose map; read them via the FE-known shape.
   const aimConditions = deployedService?.status?.conditions as
@@ -505,15 +575,14 @@ const AimDetailsPage: React.FC<AimDetailsPageProps> & WithDocumentationLink = ({
   const { external, internal } = deployedService?.endpoints || {};
   // Share the path selection with the Connect modal so the copyable host URLs in
   // the Output card never contradict the snippet the modal generates.
-  const inferencePath = getInferenceApiPath(capability);
+  const inferencePath = capability ? getInferenceApiPath(capability) : '';
   const externalHost = external ? `${external}${inferencePath}` : '';
   const internalHost = internal ? `${internal}${inferencePath}` : '';
 
-  // The unified Envoy AI Gateway serves JSON chat completions; speech-to-text is
-  // a multipart upload, so transcription deployments use the per-service host
-  // instead of the gateway (matching the Connect modal).
+  // Matches the Connect modal: every capability the gateway serves targets it,
+  // since only gateway traffic is attributed to the caller's API key.
   const gatewayHost =
-    !isTranscription && aiGatewayEnabled && aiGatewayUrl
+    isGatewayCapability(capability) && aiGatewayEnabled && aiGatewayUrl
       ? `${aiGatewayUrl.replace(/\/$/, '')}${inferencePath}`
       : '';
   const useGateway = !!gatewayHost;
@@ -604,7 +673,7 @@ const AimDetailsPage: React.FC<AimDetailsPageProps> & WithDocumentationLink = ({
               ))}
             </Select>
           )}
-          {!isTranscription && (
+          {isChat && (
             <ActionButton
               secondary
               onPress={() =>
@@ -619,6 +688,15 @@ const AimDetailsPage: React.FC<AimDetailsPageProps> & WithDocumentationLink = ({
               {t('list.actions.chat.label')}
             </ActionButton>
           )}
+
+          <ActionButton
+            secondary
+            onPress={handleDownloadProfile}
+            icon={<IconDownload size={16} />}
+            isDisabled={!resolvedProfileName}
+          >
+            {t('list.actions.downloadProfile.label')}
+          </ActionButton>
 
           <ActionButton
             secondary
@@ -775,11 +853,21 @@ const AimDetailsPage: React.FC<AimDetailsPageProps> & WithDocumentationLink = ({
             </Card>
 
             <Card>
-              <CardHeader>
+              <CardHeader className="flex-row items-center justify-between gap-2">
                 <h4 className="flex items-center gap-2 font-semibold">
                   <IconCpu size={16} className="text-muted" />
                   {t('details.profile.title')}
                 </h4>
+                {isCustomProfile && (
+                  <Chip
+                    size="sm"
+                    color="accent"
+                    variant="flat"
+                    data-testid="aimCustomProfileBadge"
+                  >
+                    {t('details.profile.customBadge')}
+                  </Chip>
+                )}
               </CardHeader>
               <CardBody className="space-y-4">
                 {isLoadingAim ? (
@@ -792,6 +880,18 @@ const AimDetailsPage: React.FC<AimDetailsPageProps> & WithDocumentationLink = ({
                 ) : (
                   <>
                     <div className="space-y-3">
+                      {isCustomProfile && (
+                        <div>
+                          <h5 className="text-sm text-foreground">
+                            {t('details.profile.source')}
+                          </h5>
+                          <p className="font-mono text-sm">
+                            {t('details.profile.sourceCustom', {
+                              name: deployedService?.spec?.profile?.name ?? '—',
+                            })}
+                          </p>
+                        </div>
+                      )}
                       <div>
                         <h5 className="text-sm text-foreground">
                           {t('details.profile.performanceMetric')}
@@ -941,15 +1041,17 @@ const AimDetailsPage: React.FC<AimDetailsPageProps> & WithDocumentationLink = ({
                   <IconWorld size={16} className="text-muted" />
                   {t('details.sections.output')}
                 </h4>
-                <Button
-                  data-testid="connect-to-model-button"
-                  size="sm"
-                  variant="light"
-                  startContent={<IconLink size={14} />}
-                  onPress={() => setIsConnectModalOpen(true)}
-                >
-                  {t('models:aimCatalog.actions.connect.label')}
-                </Button>
+                {capability && (
+                  <Button
+                    data-testid="connect-to-model-button"
+                    size="sm"
+                    variant="light"
+                    startContent={<IconLink size={14} />}
+                    onPress={() => setIsConnectModalOpen(true)}
+                  >
+                    {t('models:aimCatalog.actions.connect.label')}
+                  </Button>
+                )}
               </div>
             </CardHeader>
             <CardBody className="space-y-2">
@@ -1000,7 +1102,7 @@ const AimDetailsPage: React.FC<AimDetailsPageProps> & WithDocumentationLink = ({
         />
       )}
 
-      {isConnectModalOpen && (
+      {isConnectModalOpen && capability && (
         <AIMConnectModal
           isOpen={isConnectModalOpen}
           onOpenChange={setIsConnectModalOpen}
@@ -1087,5 +1189,3 @@ export async function getServerSideProps(context: {
 }
 
 export default AimDetailsPage;
-
-AimDetailsPage.documentationLink = `${DOCS_WORKBENCH_BASE}/models.html`;

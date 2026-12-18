@@ -27,6 +27,7 @@ vi.mock('@/contexts/ProjectContext', () => ({
 const defaultProjectContext = {
   activeProject: 'project1',
   apiKeysManagementEnabled: true,
+  isAppConfigLoading: false,
   projects: [{ id: 'project1', name: 'Project 1' }],
   isLoading: false,
   setActiveProject: vi.fn(),
@@ -78,6 +79,24 @@ describe('ApiKeysPage', () => {
 
       const modal = screen.getByTestId('create-api-key');
       expect(modal).toHaveAttribute('data-open', 'false');
+    });
+  });
+
+  describe('while the install configuration is loading', () => {
+    it('renders neither the table nor the disabled notice', () => {
+      mockUseProject.mockReturnValue({
+        ...defaultProjectContext,
+        isAppConfigLoading: true,
+        apiKeysManagementEnabled: false,
+      });
+
+      const { container } = render(<ApiKeysPage />, { wrapper });
+
+      expect(
+        screen.queryByText('list.apiKeysDisabled'),
+      ).not.toBeInTheDocument();
+      expect(screen.queryByTestId('api-keys-table')).not.toBeInTheDocument();
+      expect(container.textContent).toBe('');
     });
   });
 

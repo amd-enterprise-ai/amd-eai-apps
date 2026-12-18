@@ -111,7 +111,6 @@ prek install --prepare-hooks --hook-type pre-commit --hook-type pre-push
 > - **AIRM API**: pytest in `apps/api/airm`
 > - **AIWB API**: pytest in `apps/api/aiwb`
 > - **Agent**: Go tests in `apps/agent`
-> - **Robot dry-run**: Validates Robot Framework syntax in `apps/api/aiwb`, `apps/api/airm`, and `apps/ui/aiwb`
 >
 > These hooks catch issues before pushing to remote and ensure code quality standards are met.
 > If the pre-push stage is too slow for your workflow, you can disable it and rely on CI instead:

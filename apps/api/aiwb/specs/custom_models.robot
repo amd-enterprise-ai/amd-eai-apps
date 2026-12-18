@@ -7,10 +7,10 @@ Documentation       E2E coverage for custom-model preview, onboard, list, and de
 # Suite Setup discovers a base-image family from the cluster catalog, so every test here dies in
 # setup on a cluster that publishes none. Tagging every test is what lets RF prune the suite at
 # build time -- before Suite Setup runs -- instead of reporting the whole suite as failures.
-Test Tags           needs-aim-images
+Test Tags           needs-aim-images    requires-base-image-family
 Suite Setup         Run Keywords    Initialize AIWB Storage Tracking    AND    Leftover custom models in the shared test project are swept or reported    AND    Use discovered cluster onboarding image for custom model tests
 Test Teardown       Reset Custom Models In Test Project
-Suite Teardown      Run Keywords    Clean Up Prepared S3 Sources For Custom Model Preview    AND    Clean Up All Created AIWB Storages    AND    Clean Up All Created Custom Models    AND    Clean Up All Created Projects With Wait
+Suite Teardown      Run Keywords    AIM deployments created by this suite are removed    AND    Clean Up Prepared S3 Sources For Custom Model Preview    AND    Clean Up All Created AIWB Storages    AND    Clean Up All Created Custom Models    AND    Clean Up All Created Projects With Wait    AND    Release quota held by shared projects
 Resource            resources/airm_projects.resource
 Resource            resources/airm_secrets.resource
 Resource            resources/aiwb_storages.resource
@@ -222,7 +222,7 @@ Onboard uses the selected runtime image family
     ...    even when hardware discovery would otherwise prefer another installed family.
     ...    Runs in a fresh project so a same-family alternate tag cannot 409 against
     ...    the shared testing project's already-provisioned base model.
-    [Tags]    custom-models    onboard    profile    smoke    kubectl
+    [Tags]    custom-models    onboard    profile    smoke    kubectl    requires-second-runtime-image
     Given a fresh project with user access exists
     And secret "minio-credentials-fetcher" is assigned to project
     And the user selects a runtime image other than the cluster default
@@ -236,9 +236,9 @@ Onboard uses the selected runtime image family
     Then the copied AIMModel should use runtime family from image "${TEST_SELECTED_ONBOARD_IMAGE}"
 
 Onboard refuses another tag of the same runtime family
-    [Documentation]    A second selected tag of a family already provisioned in the project
-    ...    must be refused rather than silently re-pointing the shared base model.
-    [Tags]    custom-models    onboard    negative    smoke
+    [Documentation]    A second selected tag of a family that a custom model in the project is
+    ...    built on must be refused rather than silently re-pointing the shared base model.
+    [Tags]    custom-models    onboard    negative    smoke    requires-second-runtime-tag
     Given a ready project with user access exists
     And secret "minio-credentials-fetcher" is assigned to project
     And a custom model is onboarded in the project
@@ -247,6 +247,31 @@ Onboard refuses another tag of the same runtime family
     Then custom model preview response status should be "200"
     When the previewed custom model is onboarded with image "${TEST_CONFLICTING_ONBOARD_IMAGE}" overriding display name to "Second Custom Import"
     Then custom model onboard response status should be "409"
+
+Onboard accepts another tag of a runtime family once its last custom model is deleted
+    [Documentation]    A runtime family stays on one tag only while a custom model in the project
+    ...    is built on it. After the user deletes the last such model, nothing uses the family
+    ...    any more, so importing a model on a different tag of it must succeed and run that tag
+    ...    rather than being refused because of the earlier, now unused, import.
+    ...    The first model is fully reconciled before it is deleted, so the import that follows
+    ...    runs while the profiles it left behind are still being cleaned up.
+    ...    Runs in a fresh project so no other model in a shared project keeps the family in use.
+    [Tags]    custom-models    onboard    delete    smoke    kubectl    requires-second-runtime-tag
+    Given a fresh project with user access exists
+    And secret "minio-credentials-fetcher" is assigned to project
+    And a custom model is onboarded in the project
+    And the onboarded model's Default profile is ready
+    And another published tag of the onboarded runtime family is recorded
+    When the user deletes the onboarded model
+    Then custom model delete response status should be "204"
+    And the onboarded AIMModel should no longer exist in the namespace
+    When a custom model preview is requested for "${CUSTOM_MODELS_PUBLIC_REPO}"
+    Then custom model preview response status should be "200"
+    When the previewed custom model is onboarded with image "${TEST_CONFLICTING_ONBOARD_IMAGE}"
+    Then custom model onboard response status should be "204"
+    And the onboarded custom model from "${CUSTOM_MODELS_PUBLIC_REPO}" should use runtime family from image "${TEST_CONFLICTING_ONBOARD_IMAGE}"
+    And the project base model should use selected image "${TEST_CONFLICTING_ONBOARD_IMAGE}"
+    And the onboarded model's Default profile should be ready on image "${TEST_CONFLICTING_ONBOARD_IMAGE}"
 
 Onboard rejects an invalid selected runtime image without creating a model
     [Documentation]    A selected image without a tag or digest cannot identify a runtime
@@ -329,9 +354,9 @@ Copy returns not-found for a missing source model
 
 Copy is refused when the source runtime image conflicts with the project family
     [Documentation]    A copy carries the source model's runtime image. When that image is a
-    ...    different tag of a runtime family the project already provisioned, the copy must be
+    ...    different tag of a runtime family a model in the project is built on, the copy must be
     ...    refused rather than silently re-pointing the shared family for every model using it.
-    [Tags]    custom-models    copy    negative    smoke
+    [Tags]    custom-models    copy    negative    smoke    requires-second-runtime-tag
     Given a ready project with user access exists
     And secret "minio-credentials-fetcher" is assigned to project
     And a custom model is onboarded in the project
@@ -354,8 +379,8 @@ Onboard wires HF_TOKEN env when a secret is supplied
     [Documentation]    When the user supplies a token secret on onboard, the resulting
     ...    AIMModel CR must reference it from spec.profiles.overrides.modelSources[0].env
     ...    so the engine can authenticate
-    ...    to Hub for gated/private weights. The token only matters on onboard, so the
-    ...    preview here intentionally runs without a secret to isolate the dimension.
+    ...    to Hub for gated/private weights. The onboard names its secret explicitly, so the
+    ...    assertion holds whichever secret the preview used.
     [Tags]    custom-models    onboard    auth    smoke
     [Teardown]    Run Keywords    Custom model preview secret cleanup is performed
     ...    AND    Reset Custom Models In Test Project
@@ -832,7 +857,7 @@ Deploying a custom model pins the profile matching the onboarded precision
     ...    precision, not an arbitrary one. Every precision the base template offers is
     ...    exercised, so no offered precision is left unproven and a single-precision
     ...    template - a valid configuration - is covered by one round rather than skipped.
-    [Tags]    custom-models    deploy    profile    gpu
+    [Tags]    custom-models    deploy    profile    requires-gpu    precision    requires-gpu-unallocated:1
     [Teardown]    Run Keywords
     ...    Undeploy the custom model AIM service if present
     ...    AND    Reset Custom Models In Test Project
@@ -847,16 +872,15 @@ Deploying a custom model serves its Default when the model has other profiles
     [Documentation]    Resolving a deploy through the profile that owns it must not change which
     ...    profile an unqualified deploy gets: a model that also has an authored profile must
     ...    still serve its Default, never the authored one merely because it exists.
-    [Tags]    custom-models    deploy    profile    gpu
+    [Tags]    custom-models    deploy    profile    requires-gpu    requires-gpu-unallocated:1
     [Teardown]    Run Keywords
     ...    Undeploy the custom model AIM service if present
     ...    AND    Reset Custom Models In Test Project
     Given a ready project with user access exists
     And secret "minio-credentials-fetcher" is assigned to project
-    And project quota is set to    gpu_count=2
     And a custom model is onboarded in the project
     And custom model onboarding status should be "Ready"
-    And the onboarded model's Default profile is ready
+    And the project has quota for the custom model's Default profile
     And the user adds a profile named "High speed fun" to the onboarded custom model
     And the profile the user added is ready to serve
     When custom model is deployed as an AIM service
@@ -867,16 +891,15 @@ Deploying a custom model with a chosen profile serves that profile
     ...    deployment, and the deployment must then serve that profile rather than the model's
     ...    Default. The choice is expressed with the identifier the profile list reports, so
     ...    users never handle engine-generated profile names.
-    [Tags]    custom-models    deploy    profile    gpu
+    [Tags]    custom-models    deploy    profile    requires-gpu    requires-gpu-unallocated:1
     [Teardown]    Run Keywords
     ...    Undeploy the custom model AIM service if present
     ...    AND    Reset Custom Models In Test Project
     Given a ready project with user access exists
     And secret "minio-credentials-fetcher" is assigned to project
-    And project quota is set to    gpu_count=2
     And a custom model is onboarded in the project
     And custom model onboarding status should be "Ready"
-    And the onboarded model's Default profile is ready
+    And the project has quota for the custom model's Default profile
     And the user adds a profile named "High speed fun" to the onboarded custom model
     And the profile the user added is ready to serve
     When custom model is deployed with the profile the user selected
@@ -1060,14 +1083,14 @@ Custom onboarded model can run deploy to chat lifecycle
     ...    onboard → deploy → running/chat-capable → chat completion → undeploy.
     ...    This deploy asks for no particular profile, so it must serve the model's Default
     ...    with the runtime settings from model settings, and no deploy-time override fields.
-    [Tags]    custom-models    deploy    chat    undeploy    gpu
+    [Tags]    custom-models    deploy    chat    undeploy    requires-gpu    requires-gpu-unallocated:1
     [Teardown]    Run Keywords    Remove custom model deployment if present
     ...    AND    Reset Custom Models In Test Project
     Given a ready project with user access exists
     And secret "minio-credentials-fetcher" is assigned to project
-    And project quota is set to    gpu_count=2
     And a custom model is onboarded in the project
     And custom model onboarding status should be "Ready"
+    And the project has quota for the custom model's Default profile
     When custom model is deployed as an AIM service
     Then deployed AIMService should reference the custom model
     And AIMService CR should pin model-settings AIMProfile for custom model in kubernetes
@@ -1083,14 +1106,14 @@ Custom model cleanup confirms both API deletion and Kubernetes predictor removal
     ...    disappears. This test drives the production idempotent cleanup keyword directly and
     ...    observes a real kubectl round-trip: the predictor exists before cleanup runs, and is
     ...    gone from Kubernetes — not just from the API — after it.
-    [Tags]    custom-models    deploy    undeploy    cleanup    gpu    kubectl
+    [Tags]    custom-models    deploy    undeploy    cleanup    requires-gpu    kubectl    requires-gpu-unallocated:1
     [Teardown]    Run Keywords    Remove custom model deployment if present
     ...    AND    Reset Custom Models In Test Project
     Given a ready project with user access exists
     And secret "minio-credentials-fetcher" is assigned to project
-    And project quota is set to    gpu_count=2
     And a custom model is onboarded in the project
     And custom model onboarding status should be "Ready"
+    And the project has quota for the custom model's Default profile
     When custom model is deployed as an AIM service
     And Deployed AIM reaches Running state
     Then AIM deployment should exist in kubernetes
@@ -1105,14 +1128,14 @@ Custom model cleanup still removes the Kubernetes predictor when the API record 
     ...    by the time cleanup runs. Undeploys via the API first so the service already reads
     ...    404, then drives cleanup directly and confirms it still verifies the predictor
     ...    Deployment is gone from Kubernetes instead of trusting the API's 404 alone.
-    [Tags]    custom-models    deploy    undeploy    cleanup    gpu    kubectl
+    [Tags]    custom-models    deploy    undeploy    cleanup    requires-gpu    kubectl    requires-gpu-unallocated:1
     [Teardown]    Run Keywords    Remove custom model deployment if present
     ...    AND    Reset Custom Models In Test Project
     Given a ready project with user access exists
     And secret "minio-credentials-fetcher" is assigned to project
-    And project quota is set to    gpu_count=2
     And a custom model is onboarded in the project
     And custom model onboarding status should be "Ready"
+    And the project has quota for the custom model's Default profile
     When custom model is deployed as an AIM service
     And Deployed AIM reaches Running state
     When custom model deployment is removed
@@ -1125,18 +1148,18 @@ Verifying predictor absence fails while the predictor Deployment is still presen
     ...    teeth: called while the predictor Deployment is still genuinely running, it must
     ...    raise rather than pass, so a real leak in the production cleanup keyword would be
     ...    caught by this suite instead of silently passing every other assertion.
-    [Tags]    custom-models    undeploy    cleanup    gpu    kubectl    negative
+    [Tags]    custom-models    undeploy    cleanup    requires-gpu    kubectl    negative    requires-gpu-unallocated:1
     [Teardown]    Run Keywords    Remove custom model deployment if present
     ...    AND    Reset Custom Models In Test Project
     Given a ready project with user access exists
     And secret "minio-credentials-fetcher" is assigned to project
-    And project quota is set to    gpu_count=2
     And a custom model is onboarded in the project
     And custom model onboarding status should be "Ready"
+    And the project has quota for the custom model's Default profile
     When custom model is deployed as an AIM service
     And Deployed AIM reaches Running state
     And the deployed custom model's Kubernetes name is captured
-    Then Predictor absence verification should fail while the predictor exists
+    Then Custom model predictor absence verification should fail while the predictor exists
 
 Custom model runtime profile round-trips from onboard through the inference pod
     [Documentation]    The full customProfile round-trip on a real cluster: onboard a public
@@ -1146,14 +1169,14 @@ Custom model runtime profile round-trips from onboard through the inference pod
     ...    profile and sends no override fields, so the runtime settings can only have come from
     ...    model settings. Teardown removes the deployment so a mid-test failure cannot leave
     ...    an AIMService behind.
-    [Tags]    custom-models    onboard    patch    profile    deploy    undeploy    gpu    kubectl
+    [Tags]    custom-models    onboard    patch    profile    deploy    undeploy    requires-gpu    kubectl    requires-gpu-unallocated:1
     [Teardown]    Run Keywords    Remove custom model deployment if present
     ...    AND    Reset Custom Models In Test Project
     Given a ready project with user access exists
     And secret "minio-credentials-fetcher" is assigned to project
-    And project quota is set to    gpu_count=2
     And a custom model is onboarded with a non-default runtime profile
     And custom model onboarding status should be "Ready"
+    And the project has quota for the custom model's Default profile
     And an AIMProfile for the onboarded model exists
     When the user revises the model's engine settings
     Then the model runtime profile should carry the revised engine settings
@@ -1175,14 +1198,14 @@ Deploying a custom model that does not exist returns not-found
 Custom model deployed with a display name shows that name
     [Documentation]    Validates that the display name entered at deploy time is persisted
     ...    on the deployment, so users can give meaningful names to deployed custom models.
-    [Tags]    custom-models    deploy    gpu
+    [Tags]    custom-models    deploy    requires-gpu    requires-gpu-unallocated:1
     [Teardown]    Run Keywords    Remove custom model deployment if present
     ...    AND    Reset Custom Models In Test Project
     Given a ready project with user access exists
     And secret "minio-credentials-fetcher" is assigned to project
-    And project quota is set to    gpu_count=2
     And a custom model is onboarded in the project
     And custom model onboarding status should be "Ready"
+    And the project has quota for the custom model's Default profile
     When custom model is deployed as an AIM service with display name    My TinyLlama
     Then deployed AIMService should show the deploy display name
     When custom model deployment is removed

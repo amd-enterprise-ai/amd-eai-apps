@@ -135,4 +135,13 @@ describe('CopySnippet adapter', () => {
       expect(onCopyError).toHaveBeenCalledTimes(1);
     });
   });
+
+  it('puts data-testid on the field holding the text, for single and multi-line values', () => {
+    const { rerender } = render(
+      <CopySnippet data-testid="snip" value="one line" />,
+    );
+    expect(screen.getByTestId('snip')).toHaveValue('one line');
+    rerender(<CopySnippet data-testid="snip" value={'a\nb'} />);
+    expect(screen.getByTestId('snip')).toHaveValue('a\nb');
+  });
 });

@@ -117,8 +117,8 @@ def test_get_api_keys_rejects_invalid_page_size() -> None:
             params={"pageSize": 101},
         )
 
-    assert too_small.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
-    assert too_large.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert too_small.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert too_large.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies(APIKEY_OVERRIDES)

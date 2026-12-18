@@ -12,6 +12,7 @@ from pydantic import AfterValidator, ConfigDict, Field, model_validator
 from api_common.schemas import BaseModel
 
 from ..aims.crds import AIMModelResource, AIMProfileResource, ProfileSelector
+from ..inference.enums import InferenceCapability
 from ..secrets.constants import SECRET_NAME_MAX_LENGTH, SECRET_NAME_MIN_LENGTH, SECRET_NAME_PATTERN
 from .enums import CustomModelImportType, OnboardPhase
 
@@ -139,18 +140,21 @@ class OnboardRequest(SourceSecretRequest):
     custom_profile: dict[str, Any] | None = Field(
         None,
         description=(
-            "Optional opaque profile overrides written verbatim to "
-            "`AIMModel.spec.profiles.overrides`. aim-engine consumes this block at "
-            "admission and bakes the values (engine, engineArgs, engineEnv, "
-            "containerEnv, metric, precision, accelerator settings, etc.) into each "
-            "emitted AIMProfile.spec. `engineEnv` is supplied as `[{name, value}]` "
-            "entries (env var names are UPPER_SNAKE_CASE, so they ride as values to "
-            "stay outside the camelCase contract); its entry shape is validated and "
-            "collapsed to a `map[string]string` server-side. Other fields pass through "
-            "verbatim — the API does not validate their shape, and aim-engine rejects "
-            "unknown keys at admission. If `customProfile.image` "
-            "is supplied it must agree with the top-level `image` field, otherwise "
-            "the two image references would disagree once the profile is emitted."
+            "Optional profile overrides written to `AIMModel.spec.profiles.overrides`, "
+            "which aim-engine bakes into each emitted AIMProfile.spec. Only the fields "
+            "that overrides schema has are written: acceleratorCount, acceleratorModel, "
+            "acceleratorPartitioningMode, acceleratorVendor, containerEnv, engineArgs, "
+            "engineEnv, features and profileId. Any other key is accepted and dropped; "
+            "`precision` is recorded as the model's chosen precision, while the derived "
+            "profiles take precision, metric and type from the base profiles. "
+            "`engineEnv` is supplied as `[{name, value}]` entries (env var names are "
+            "UPPER_SNAKE_CASE, so they ride as values to stay outside the camelCase "
+            "contract); its entry shape is validated and collapsed to a "
+            "`map[string]string` server-side. Other written fields are not "
+            "shape-validated by the API; aim-engine validates them at admission. If "
+            "`customProfile.image` is supplied it must agree with the top-level `image` "
+            "field, otherwise the two image references would disagree once the profile "
+            "is emitted."
         ),
     )
 
@@ -248,6 +252,16 @@ class CustomModelResponse(AIMModelResource):
     # lifecycle phase that aggregates AIMModel, AIMProfile, and AIMArtifact.
     phase: CustomModelOnboardStatus = Field(
         default_factory=lambda: CustomModelOnboardStatus(state=OnboardPhase.PENDING)
+    )
+    capability: InferenceCapability = Field(
+        default=InferenceCapability.CHAT,
+        description=(
+            "What the model serves, recorded when onboarding chose its runtime. Editing the "
+            "model's tags afterwards does not change it; re-onboarding recomputes it. Models "
+            "without a valid recorded capability (onboarded before it was recorded, or a "
+            "hand-edited value) are classified from their current source tags instead, so "
+            "for those a tag edit does change it."
+        ),
     )
     profiles: list["CustomProfileResponse"] = Field(
         default_factory=list,
@@ -414,12 +428,16 @@ class CustomModelPatchRequest(BaseModel):
     custom_profile: dict[str, Any] | None = Field(
         None,
         description=(
-            "Complete runtime profile overrides written verbatim to "
-            "`AIMModel.spec.profiles.overrides` and merged onto the live "
-            "`AIMProfile.spec`. Merge-patch semantics apply: send every field to "
+            "Complete runtime profile overrides merged onto the live `AIMProfile.spec` "
+            "and written to `AIMModel.spec.profiles.overrides`. Only the fields that "
+            "overrides schema has are written to it (acceleratorCount, acceleratorModel, "
+            "acceleratorPartitioningMode, acceleratorVendor, containerEnv, engineArgs, "
+            "engineEnv, features and profileId); other keys such as engine and precision "
+            "reach only the live AIMProfile, and `precision` is also recorded as the "
+            "model's chosen precision. Merge-patch semantics apply: send every field to "
             "keep, send `null` to reset a field to the aim-engine default. The API "
-            "does not validate field shape — aim-engine rejects unknown keys at "
-            "admission. If `customProfile.image` is supplied it must agree with the "
+            "does not validate field shape; aim-engine validates it at admission. "
+            "If `customProfile.image` is supplied it must agree with the "
             "top-level `image`, otherwise the two image references would disagree "
             "once the profile is re-emitted."
         ),
@@ -489,17 +507,22 @@ class RuntimeProfileCombination(BaseModel):
 class RuntimeProfileOptions(BaseModel):
     """Runtime options a custom model will support, derived from the namespace's base-image profiles.
 
-    A BYOM model inherits its runtime matrix from the base-image model's
+    A BYOM model inherits its runtime matrix from its base-image model's
     base-role AIMProfiles, so these distinct values are what the onboard wizard
     should offer (and preset) — the onboard-time analogue of the deploy wizard's
-    Ready-profile selectors. Empty lists mean the base model has not emitted
-    profiles yet; the client should fall back to its static defaults.
+    Ready-profile selectors. Empty lists mean no base model has emitted profiles
+    yet; the client should fall back to its static defaults.
 
     The distinct per-axis lists are kept for presetting and for the empty-matrix
     fallback, but they cannot express which axis values coexist. ``combinations``
     carries the emitted four-axis tuples so the client can narrow each selector to
     values still reachable from the current selection, rather than offering a
     cartesian product the base never emits (which a create/update would reject).
+
+    Every list is the union across the namespace's base-image models, because the
+    endpoint does not know which base the caller's model derives from. A tuple
+    that resolves to a single profile in one base but is ambiguous in another is
+    offered, and create/update for a model of the second base reject it.
     """
 
     accelerator_models: list[str] = Field(
@@ -525,16 +548,17 @@ class RuntimeProfileOptions(BaseModel):
     combinations: list[RuntimeProfileCombination] = Field(
         default_factory=list,
         description=(
-            "Emitted four-axis tuples (acceleratorModel, acceleratorCount, precision, metric). "
-            "Only these combinations resolve to a single base profile; the client narrows its "
-            "selectors to combinations reachable from the current selection. Empty when the base "
-            "model has not emitted profiles yet."
+            "Emitted four-axis tuples (acceleratorModel, acceleratorCount, precision, metric) that "
+            "resolve to a single base profile in at least one of the namespace's base-image models; "
+            "a create/update still rejects a tuple that is ambiguous within the model's own base. "
+            "The client narrows its selectors to combinations reachable from the current selection. "
+            "Empty when no base model has emitted profiles yet."
         ),
     )
     profiles_available: bool = Field(
         default=False,
         description=(
-            "Whether the base model has emitted any runtime profiles yet. Distinguishes an empty "
+            "Whether any base model has emitted runtime profiles yet. Distinguishes an empty "
             "`combinations` that means 'not ready — fall back to defaults' (false) from one that "
             "means 'profiles exist but none resolves to a single base profile' (true), where the "
             "client must offer no runtime choices and block the save rather than fall back."
@@ -629,15 +653,18 @@ CustomProfileDisplayName = Annotated[str, AfterValidator(_validate_custom_profil
 class CustomProfileCreateRequest(BaseModel):
     """Request body for creating a named profile on an already-onboarded custom model.
 
-    Unlike ``OnboardRequest.customProfile`` (a pure opaque passthrough), the four
-    narrowing axes are typed first-class fields. The server composes *both* the
-    AIMProfileSet's ``spec.selector`` (which base profile the set narrows to) and
-    its ``spec.overrides`` from them, so the accelerator count cannot be stated
-    twice and drift apart from ``tensor-parallel-size`` — the divergence found on
-    live custom models where one opaque overrides block was stamped across all
-    derived profiles. Everything else stays opaque under ``customProfile`` with
-    the existing merge-patch contract (aim-engine rejects unknown keys at
-    admission).
+    Unlike ``OnboardRequest.customProfile`` (opaque, filtered only to the fields
+    the overrides schema has), the four narrowing axes are typed first-class
+    fields. The server composes the AIMProfileSet's ``spec.selector`` (which base
+    profile the set narrows to) from all four, and its ``spec.overrides`` from
+    only ``acceleratorModel`` and ``acceleratorCount``: the overrides schema has no
+    ``precision`` or ``metric``, and the derived profile carries those from the
+    base profile the selector picks. Composing the count from one field means it
+    cannot be stated twice and drift apart from ``tensor-parallel-size`` — the
+    divergence found on live custom models where one opaque overrides block was
+    stamped across all derived profiles.
+    Everything else stays opaque under ``customProfile`` with the existing
+    merge-patch contract and the same overrides-schema filter.
 
     Weights and model identity are copied from the parent AIMModel server-side,
     so the created profile is self-contained and deployable on its own without
@@ -691,7 +718,8 @@ class CustomProfileCreateRequest(BaseModel):
         None,
         description=(
             "Optional opaque profile overrides (engineArgs, engineEnv, containerEnv, etc.) "
-            "written verbatim to the AIMProfileSet overrides. The four narrowing axes above "
+            "written to the AIMProfileSet overrides; as for onboarding, keys the overrides "
+            "schema lacks are dropped. The four narrowing axes above "
             "are composed by the server and must not be restated here — doing so is rejected "
             "with a 422. `engineEnv` is supplied as `[{name, value}]` entries and collapsed to "
             "a map server-side. If `customProfile.image` is supplied it must agree with the "
@@ -725,9 +753,9 @@ class CustomProfileCreateRequest(BaseModel):
     def _reject_narrowing_axes_in_custom_profile(self) -> "CustomProfileCreateRequest":
         """Reject restating a narrowing axis under customProfile so an invalid payload can't silently succeed.
 
-        The server composes the four axes into the set's selector and overrides from
-        the typed top-level fields, overwriting anything with the same key in
-        customProfile. Rejecting them here makes that clash a clear 422 rather than a
+        The server composes the four axes into the set's selector (and accelerator
+        model and count into its overrides) from the typed top-level fields,
+        overwriting anything with the same key in customProfile. Rejecting them here makes that clash a clear 422 rather than a
         silent overwrite.
         """
         if not self.custom_profile:
@@ -774,19 +802,23 @@ class CustomProfileConfiguration(BaseModel):
     AIMProfileSet's overrides. ``extra="ignore"`` drops everything else —
     server-composed identity/model-source/selector-axis fields and any future
     engine-authored keys — so the response fails closed rather than leaking
-    whatever the engine happens to stamp into ``spec.overrides``. This must stay
-    in sync with the create/update request field set so an
-    authored profile round-trips losslessly through the edit drawer.
+    whatever the engine happens to stamp into ``spec.overrides``.
+
+    ``engine`` and ``acceleratorType`` are accepted on a write for compatibility
+    with existing clients but are not stored on a named profile: the AIMProfileSet
+    overrides schema has neither field, so they never round-trip. The derived
+    profile takes both from the base profile it copies; read them from the row's
+    ``profile.spec``.
     """
 
     model_config = ConfigDict(extra="ignore")
 
     image: str | None = None
     engine: str | None = None
-    # Authored as an opaque customProfile knob rather than a narrowing axis:
-    # aim-engine resolves the base profile by accelerator *model*, so this only
-    # ever reaches spec.overrides. It is surfaced because the drawer offers it as
-    # an editable field and would otherwise lose the user's choice on reopen.
+    # Accepted but not stored (see the class docstring): the overrides schema has no
+    # acceleratorType, and aim-engine resolves the base profile by accelerator
+    # *model*. The edit drawer still sends it and reads the effective value back
+    # from the derived profile's spec.
     accelerator_type: str | None = None
     engine_args: dict[str, Any] | None = None
     engine_env: list[dict[str, Any]] | dict[str, str] | None = None
@@ -907,8 +939,10 @@ class CustomProfilePatchRequest(BaseModel):
         None,
         description=(
             "Complete runtime overrides (engineArgs, engineEnv, containerEnv, etc.) merged onto the "
-            "profile. Typed as the closed CustomProfileConfiguration so it round-trips with the read "
-            "path. If `customProfile.image` is supplied it must agree with the top-level `image`."
+            "profile, typed as the closed CustomProfileConfiguration the read path returns. `engine` "
+            "and `acceleratorType` are accepted but not stored: the profile overrides schema has "
+            "neither, so the derived profile takes both from its base profile (see `profile.spec`). "
+            "If `customProfile.image` is supplied it must agree with the top-level `image`."
         ),
     )
 

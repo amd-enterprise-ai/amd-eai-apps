@@ -10,6 +10,7 @@ Documentation       Low-level keywords for Catalog API models endpoints.
 Library             RequestsLibrary
 Library             Collections
 Library             OperatingSystem
+Library             ChatAssertions
 Resource            resources/api/common.resource
 Resource            resources/api/aims.resource
 Resource            resources/api/external_aim.resource
@@ -17,6 +18,10 @@ Resource            resources/api/external_aim.resource
 
 *** Variables ***
 ${HEADERS}      Content-Type=application/json
+# Output budget for the probe that asserts a final answer. Larger than the reachability
+# probe's 64: a family that cannot suppress its reasoning pass spends part of this budget
+# before answering, and this probe treats an empty answer as a failure.
+${CHAT_PROBE_MAX_TOKENS}    ${128}
 
 
 *** Keywords ***
@@ -227,10 +232,15 @@ Send chat completion request to external endpoint
     END
 
     ${messages}=    Evaluate    [{"role": "user", "content": "Hello"}]
+    # The reasoning control is family-specific: enable_thinking is a Qwen-style chat-template
+    # variable that other families silently drop. This probe never inspects the response body,
+    # so it takes only the request fields and owes no suppression proof.
+    ${reasoning_fields}=    Reasoning Request Fields    ${model_id}
     ${request_data}=    Create dictionary
     ...    model=${model_id}
     ...    messages=${messages}
-    ...    max_tokens=10
+    ...    max_tokens=64
+    Set To Dictionary    ${request_data}    &{reasoning_fields}
 
     ${response}=    Post To AIM External Endpoint    ${session_name}    /v1/chat/completions
     ...    json=${request_data}    headers=${headers}    expected_status=${expected_status}
@@ -281,25 +291,58 @@ Get models response from external endpoint
     ...                     headers=${headers}      expected_status=any     timeout=${timeout}
     RETURN                  ${response}
 
+Get AIM Model Metadata
+    [Documentation]    Single source of truth for reading an AIM's catalog model metadata.
+    ...                Returns the status.imageMetadata.model dict from an AIM API response
+    ...                body (title, canonicalName, tags, ...), or {} when absent. aim-engine
+    ...                populates it from the image's com.amd.aim.* labels.
+    [Arguments]    ${aim_data}
+    ${model}=    Evaluate    $aim_data.get('status', {}).get('imageMetadata', {}).get('model', {}) or {}
+    RETURN    ${model}
+
+Get AIM Original Labels
+    [Documentation]    The raw image labels aim-engine recorded, from the same AIM API
+    ...                response body, or {} when absent. Distinct from Get AIM Model
+    ...                Metadata: those are the parsed com.amd.aim.model.* values, these
+    ...                are what the image actually declared — comparing the two is how
+    ...                Chat Support From Tags tells a missing label apart from a
+    ...                malformed one.
+    [Arguments]    ${aim_data}
+    ${labels}=    Evaluate    $aim_data.get('status', {}).get('imageMetadata', {}).get('originalLabels', {}) or {}
+    RETURN    ${labels}
+
 Model Supports Chat
-    [Documentation]    Checks if a model supports chat interface based on metadata tags.
+    [Documentation]    Checks if a model supports chat interface based on its catalog tags.
     ...                Returns ${True} if model supports chat, ${False} otherwise.
-    ...                Uses the org.amd.silogen.model.tags field from AIM metadata labels.
+    ...                Classifies on exactly the platform's own predicate ("chat" in tags, matching
+    ...                _model_tags_match_capability in app/aims/gateway.py) via Chat Support From
+    ...                Tags — a probe that classified more generously would report a chat endpoint
+    ...                green for an AIM the platform never lists as chattable.
+    ...                Reads the tags from status.imageMetadata.model.tags, sourced from the image
+    ...                label com.amd.aim.model.tags, and surfaces the two ways that classification
+    ...                can be wrong for a metadata reason rather than a deliberate one.
     [Arguments]    ${aim_id}
 
-    # Get AIM details to check labels (labels are in metadata for K8s CRD resources)
     ${response}=    Get AIM    ${aim_id}    expected_status=200
     ${aim_data}=    Set Variable    ${response.json()}
+    ${model}=    Get AIM Model Metadata    ${aim_data}
+    ${original_labels}=    Get AIM Original Labels    ${aim_data}
+    ${supports_chat}    ${tags_missing}    ${tags_near_miss}=
+    ...    Chat Support From Tags    ${model}    ${original_labels}
 
-    # Extract tags from metadata.labels
-    ${metadata}=    Get From Dictionary    ${aim_data}    metadata
-    ${labels}=    Get From Dictionary    ${metadata}    labels
-    ${tags}=    Get From Dictionary    ${labels}    org.amd.silogen.model.tags    default=${EMPTY}
+    # Each message is built into a single variable first. Robot's "..." continuation joins
+    # CELLS, not prose, so a message split across two rows becomes two positional arguments
+    # and the level lands in Log's third parameter -- which raises "Invalid log level"
+    # instead of warning, on exactly the cluster states these branches exist to surface.
+    IF    ${tags_missing}
+        VAR    ${diagnosis}    Model ${aim_id} has no com.amd.aim.model.tags label at all — the chat endpoint goes untested because of a metadata gap, not a deliberate non-chat classification
+        Log    ${diagnosis}    WARN
+    ELSE IF    ${tags_near_miss}
+        VAR    ${diagnosis}    Model ${aim_id} carries a tag that means chat only after stripping/lowercasing, so the platform will not list it as chattable: ${model.get('tags', [])}
+        Log    ${diagnosis}    WARN
+    END
 
-    # Check if 'chat' is in the comma-separated tags
-    ${supports_chat}=    Run Keyword And Return Status    Should Contain    ${tags}    chat
-
-    Log    Model ${aim_id} tags: '${tags}' (supports chat: ${supports_chat})    INFO
+    Log    Model ${aim_id} tags: ${model.get('tags', [])} (supports chat: ${supports_chat})    INFO
     RETURN    ${supports_chat}
 
 Run Chat Inference
@@ -324,11 +367,23 @@ Run Chat Inference
     ${user_message}=    Create Dictionary    role=user    content=Say hello and stop
     Append To List    ${messages}    ${user_message}
 
+    # This probe tests endpoint reachability and instruction following, not reasoning. Hold the
+    # reasoning pass back with the control the model's own family honors — enable_thinking is a
+    # Qwen-style chat-template variable that other families silently drop, so sending it to
+    # everything would assert a contract the model never agreed to.
+    #
+    # The budget is ${CHAT_PROBE_MAX_TOKENS} rather than the 64 the reachability probe uses,
+    # because not every family can be silenced: GPT-OSS takes only a reasoning effort level and
+    # DeepSeek-R1 offers no control at all, so both spend output tokens reasoning whatever is
+    # sent. This probe then requires a non-empty final answer (Chat Answer Content), so a budget
+    # consumed by an unsuppressible reasoning pass is a hard failure, not a truncated pass.
+    ${reasoning_fields}    ${supports_suppression}=    Reasoning Controls    ${model_id}
     ${body}=    Create Dictionary
     ...    model=${model_id}
     ...    messages=${messages}
-    ...    max_tokens=20
+    ...    max_tokens=${CHAT_PROBE_MAX_TOKENS}
     ...    temperature=0.7
+    Set To Dictionary    ${body}    &{reasoning_fields}
 
     ${response}=    Post To AIM External Endpoint    ${session_name}    /v1/chat/completions
     ...    headers=${headers}    json=${body}    expected_status=200    timeout=120
@@ -343,14 +398,18 @@ Run Chat Inference
     ${first_choice}=    Get From List    ${choices}    0
     Dictionary Should Contain Key    ${first_choice}    message    msg=Choice should contain message
     ${message}=    Get From Dictionary    ${first_choice}    message
-    Dictionary Should Contain Key    ${message}    content    msg=Message should contain content
 
-    ${content}=    Get From Dictionary    ${message}    content
+    # A family with a real off-switch must prove the control took effect, and no family may leak
+    # its reasoning trace inline into content.
+    Assert Reasoning Suppressed    ${message}    ${supports_suppression}
+
+    # Judge instruction-following on the final answer only: reasoning-only or null content is not
+    # an answer, so it must not satisfy this probe.
+    ${content}=    Chat Answer Content    ${message}
     Log    Chat inference response: ${content}    INFO
 
     # Verify the response contains "hello" (case-insensitive)
-    ${content_lower}=    Convert To Lower Case    ${content}
-    Should Contain    ${content_lower}    hello    msg=Chat model should respond with 'hello' when instructed to say hello
+    Should Contain    ${content.lower()}    hello    msg=Chat model should respond with 'hello' when instructed to say hello
 
     RETURN    ${content}
 

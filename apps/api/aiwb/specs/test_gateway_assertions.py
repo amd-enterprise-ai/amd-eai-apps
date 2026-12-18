@@ -2,16 +2,24 @@
 #
 # SPDX-License-Identifier: MIT
 
-"""Tests for the backend-origin assertion used by the multipart AI Gateway scenario.
+"""Tests for the AI Gateway response assertions: backend origin (multipart scenario), the
+Anthropic message shape (Messages scenario) and the Anthropic model listing (listing scenario).
 
 The scenario it guards runs only on a GPU cluster, so this is the only place the judgment
 can be exercised on demand. Each case below is a response the gateway or a model really
 produces on the header-less inference path.
 """
 
+import re
+from pathlib import Path
+
 import pytest
 import requests
-from GatewayAssertions import response_should_come_from_the_model
+from GatewayAssertions import (
+    response_should_be_an_anthropic_message,
+    response_should_be_an_anthropic_model_list_containing,
+    response_should_come_from_the_model,
+)
 
 
 def _response(status: int, body: str) -> requests.Response:
@@ -115,3 +123,63 @@ def test_the_gateway_catch_all_is_rejected():
     """
     with pytest.raises(AssertionError, match="not JSON"):
         response_should_come_from_the_model(_response(404, "No matching route found"))
+
+
+def test_an_anthropic_message_with_content_passes():
+    response_should_be_an_anthropic_message(
+        _response(200, '{"type":"message","role":"assistant","content":[{"type":"text","text":"hi"}]}')
+    )
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "match"),
+    [
+        # The endpoint picker refusing the request as a legacy completion is plain text at 400.
+        (400, "invalid completions request: must have prompt field", "Expected 200, got 400"),
+        (200, "upstream connect error", "non-JSON"),
+        # An untranslated OpenAI reply means the gateway did not translate back to Anthropic.
+        (200, '{"object":"chat.completion","choices":[{"message":{"content":"hi"}}]}', "Expected an Anthropic"),
+        (200, '[{"type":"message"}]', "Expected an Anthropic"),
+        (200, '{"type":"message","content":[]}', "should carry content"),
+        (200, '{"type":"message"}', "should carry content"),
+    ],
+)
+def test_a_reply_that_is_not_an_anthropic_message_with_content_is_rejected(status, body, match):
+    with pytest.raises(AssertionError, match=match):
+        response_should_be_an_anthropic_message(_response(status, body))
+
+
+def test_the_anthropic_message_request_budgets_room_for_reasoning():
+    """A reasoning model spends its budget thinking; 10 tokens ends the reply with null content."""
+    resource = (Path(__file__).parent / "resources" / "api" / "ai_gateway.resource").read_text()
+    declared = re.search(r"^\$\{ANTHROPIC_MESSAGE_MAX_TOKENS}\s+\$\{(\d+)}", resource, re.M)
+    assert declared and int(declared.group(1)) >= 256
+    block = resource[resource.index("Send Anthropic Message To AI Gateway") :]
+    assert "max_tokens=${ANTHROPIC_MESSAGE_MAX_TOKENS}" in block
+
+
+_ANTHROPIC_LIST = (
+    '{"data":[{"type":"model","id":"m","display_name":"m","created_at":"2026-01-01T00:00:00Z"}],'
+    '"has_more":false,"first_id":"m","last_id":"m"}'
+)
+
+
+@pytest.mark.parametrize("status", [200, 203])
+def test_an_anthropic_model_list_containing_the_model_passes(status):
+    response_should_be_an_anthropic_model_list_containing(_response(status, _ANTHROPIC_LIST), "m")
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "match"),
+    [
+        (401, "missing api key", "Expected 200 or 203"),
+        (203, "upstream connect error", "non-JSON"),
+        # The OpenAI listing an Anthropic client cannot page through, even though it names the model.
+        (203, '{"object":"list","data":[{"id":"m","object":"model"}]}', "data and has_more"),
+        (203, '{"data":[{"id":"m","object":"model"}],"has_more":false}', "type model"),
+        (203, _ANTHROPIC_LIST.replace('"id":"m"', '"id":"other"'), "not in the Anthropic model list"),
+    ],
+)
+def test_a_listing_that_is_not_an_anthropic_list_with_the_model_is_rejected(status, body, match):
+    with pytest.raises(AssertionError, match=match):
+        response_should_be_an_anthropic_model_list_containing(_response(status, body), "m")

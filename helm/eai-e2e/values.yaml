@@ -45,6 +45,45 @@ kgateway:
   keycloak:
     prefixValue: kc
 
+# The startup-dependency-resilience suite takes the identity provider out of reach and
+# restarts the API into that outage. While it runs, authentication is unavailable
+# cluster-wide, so the RBAC it needs is granted only where that is acceptable — a cluster
+# the run owns. Enable together with the suite's own switch
+# (--variable ALLOW_DISRUPTIVE_TESTS:true); enabling one without the other either grants
+# privileges nothing uses, or runs a suite that is Forbidden on its first call.
+disruptiveTests:
+  enabled: false
+  # Namespaces the grants are confined to. They must match the suite's
+  # IDENTITY_PROVIDER_NAMESPACE and AIRM_API_NAMESPACE variables, which the E2E workflows set,
+  # together with this chart's values, from the repository variables of the same names prefixed
+  # E2E_ (default: the values below). The Service and AIWB namespace work the same way.
+  identityProviderNamespace: keycloak
+  apiNamespace: airm
+  # Namespace of the AIWB API, for its fresh-pod startup scenario; must match AIWB_API_NAMESPACE.
+  aiwbApiNamespace: aiwb
+  # The one Service the suite may patch, which must match its IDENTITY_PROVIDER_SERVICE
+  # variable. The grant is confined to this name, so the identity cannot patch any other
+  # Service in that namespace — point both at the same value or the suite gets a Forbidden
+  # naming the Service it was denied.
+  identityProviderService: keycloak
+
 secretStore:
   name: openbao-secret-store
   kind: ClusterSecretStore
+
+# A least-privilege ServiceAccount for the E2E workflows to drive the cluster as, instead of an
+# administrator credential. Applied by a cluster administrator, never by the workflows themselves;
+# see helm/INSTALL.md.
+ciRunner:
+  enabled: false
+  name: e2e-ci-runner
+  # The ConfigMap in `default` holding the cluster's time-sliced schedule, which a run reads before it
+  # takes the cluster lock. Must match the name the lock script and Run One read, which default to this one.
+  slotSchedule: app-dev-slots
+  # Grants in namespaces only some clusters have. Applying a Role into a namespace that does not exist
+  # fails, so turn off each one the cluster lacks: aim-system receives the image pull Secret, and the
+  # health gate checks and repairs SeaweedFS (seaweedfs-instance) and Longhorn (longhorn).
+  optionalNamespaces:
+    aimSystem: true
+    seaweedfs: true
+    longhorn: true

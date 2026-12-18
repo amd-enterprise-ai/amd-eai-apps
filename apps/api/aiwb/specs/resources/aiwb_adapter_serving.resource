@@ -10,6 +10,7 @@ Resource            resources/airm_projects.resource
 Resource            aiwb_adapters.resource
 Resource            aiwb_aims.resource
 Library             AIMModelHelper
+Library             AdapterConflictAssertions
 Library             AutoscalingPayload
 Library             Collections
 Library             String
@@ -62,7 +63,7 @@ An adapter the model can serve exists in the project
     ${aim_id}=    Resolve Cluster Model aimId    ${TEST_AIM_NAME}
     ${suffix}=    Generate Random String    8    [LOWER][NUMBERS]
     VAR    ${name}    e2e-serves-${suffix}
-    VAR    ${display_name}    E2E LoRA adapter
+    VAR    ${display_name}    E2E LoRA adapter ${suffix}
     ${uri}=    Write Adapter Weights To Project Storage    ${namespace}    ${name}
     Track Adapter Weights For Cleanup    ${namespace}    ${uri}
     Apply AIMArtifact CR
@@ -83,7 +84,7 @@ Another adapter the model can serve exists in the project
     ${aim_id}=    Resolve Cluster Model aimId    ${TEST_AIM_NAME}
     ${suffix}=    Generate Random String    8    [LOWER][NUMBERS]
     VAR    ${name}    e2e-replacement-${suffix}
-    VAR    ${display_name}    Replacement LoRA adapter
+    VAR    ${display_name}    Replacement LoRA adapter ${suffix}
     VAR    ${rank}    ${32}
     ${uri}=    Write Adapter Weights To Project Storage    ${namespace}    ${name}
     Track Adapter Weights For Cleanup    ${namespace}    ${uri}
@@ -129,7 +130,7 @@ The model is deployed without adapters and cannot change them
     [Documentation]    Creates a running deployment that may serve the model but cannot accept
     ...    adapters after creation, so attachment choices can explain why it is unavailable.
     The model is deployed without adapters
-    Wait for AIM workload to reach state    Running
+    Wait for AIM workload to be running
 
 The model is deployed with the adapter it can serve and adapters left free to change
     ${adapters}=    Create List    ${TEST_SERVABLE_ADAPTER_NAME}
@@ -141,7 +142,7 @@ The model is deployed with a compatible adapter attached
     ...    lands on hardware that can serve the adapter it is asked to carry.
     ${adapters}=    Create List    ${TEST_SERVABLE_ADAPTER_NAME}
     ${deploy_data}=    Create Dictionary    replicas=${1}    adapters=${adapters}    adapterMode=dynamic
-    ...    profileName=${TEST_ADAPTER_CAPABLE_PROFILE_NAME}
+    ...    profileName=${TEST_ADAPTER_CAPABLE_PROFILE_NAME}    maxLoraRank=${ADAPTER_RANK}
     Deploy The Selected Model With    ${deploy_data}    expected_status=202
 
 The model is deployed with a compatible adapter and a maximum LoRA rank
@@ -156,7 +157,7 @@ The model is deployed with a compatible adapter and a maximum LoRA rank
     ...    profileName=${TEST_ADAPTER_CAPABLE_PROFILE_NAME}
     ...    maxLoraRank=${max_rank}
     Deploy The Selected Model With    ${deploy_data}    expected_status=202
-    Wait for AIM workload to reach state    Running
+    Wait for AIM workload to be running
     VAR    ${TEST_MAX_LORA_RANK}    ${max_rank}    scope=TEST
 
 The model is deployed onto that hardware with no adapters but free to change them
@@ -164,7 +165,7 @@ The model is deployed onto that hardware with no adapters but free to change the
     ...    stay free to change, naming none. The counterpart of the request the incapable hardware
     ...    turns away, so the two differ in nothing but the hardware they point at.
     ${deploy_data}=    Create Dictionary    replicas=${1}    adapterMode=dynamic
-    ...    profileName=${TEST_ADAPTER_CAPABLE_PROFILE_NAME}
+    ...    profileName=${TEST_ADAPTER_CAPABLE_PROFILE_NAME}    maxLoraRank=${ADAPTER_RANK}
     Deploy The Selected Model With    ${deploy_data}
 
 The user attempts to deploy the model with the adapter it cannot serve
@@ -176,8 +177,8 @@ The user attempts to deploy the model onto that hardware with a compatible adapt
     [Documentation]    The adapter is one the model can serve and its weights are in place, so the
     ...    hardware the request points at is the only thing left that can stand in the way.
     ${adapters}=    Create List    ${TEST_SERVABLE_ADAPTER_NAME}
-    ${deploy_data}=    Create Dictionary    replicas=${1}    adapters=${adapters}
-    ...    profileName=${TEST_ADAPTER_INCAPABLE_PROFILE_NAME}
+    ${deploy_data}=    Create Dictionary    replicas=${1}    adapters=${adapters}    adapterMode=dynamic
+    ...    profileName=${TEST_ADAPTER_INCAPABLE_PROFILE_NAME}    maxLoraRank=${ADAPTER_RANK}
     Deploy The Selected Model With    ${deploy_data}
 
 The user attempts to deploy the model onto that hardware with no adapters but free to change them
@@ -185,7 +186,7 @@ The user attempts to deploy the model onto that hardware with no adapters but fr
     ...    change adapters later -- which is settled at this moment and can never be granted
     ...    afterwards, and so has to be answered now rather than once the deployment is running.
     ${deploy_data}=    Create Dictionary    replicas=${1}    adapterMode=dynamic
-    ...    profileName=${TEST_ADAPTER_INCAPABLE_PROFILE_NAME}
+    ...    profileName=${TEST_ADAPTER_INCAPABLE_PROFILE_NAME}    maxLoraRank=${ADAPTER_RANK}
     Deploy The Selected Model With    ${deploy_data}
 
 The user attempts to deploy the model with the adapter whose upload has not finished
@@ -231,7 +232,7 @@ The deployment should become ready and serve the adapter
     ...    rather than rejected. Manifest-only checks elsewhere in this suite cannot catch a serving
     ...    path that is broken in practice; this is the one scenario that puts a real profile on a
     ...    GPU to confirm it.
-    Wait for AIM workload to reach state    Running
+    Wait for AIM workload to be running
     Wait Until Keyword Succeeds    20 min    10 sec
     ...    The adapter should be reported as downloaded
 
@@ -382,7 +383,7 @@ Remove the deployment created by this test
     ...    confirms removal directly, because suite cleanup cannot delete an adapter while a
     ...    deployment still references it and an undeploy the cluster has not finished would leave
     ...    the adapter pinned.
-    Remove AIM deployment if present
+    Remove AIM deployment if present and wait until it is gone
     ${service}=    Get Variable Value    ${TEST_DEPLOYED_SERVICE_NAME}    ${None}
     IF    $service is None
         RETURN
@@ -444,6 +445,33 @@ The user changes the adapters and how the deployment scales at once
     ${scaling}=    The scaling a change asks for
     Change The Adapters Of Deployment    ${TEST_AIM_ID}    ${adapters}    scaling=${scaling}
 
+The user has the deployment open for editing
+    [Documentation]    Takes the deployment as the user sees it at this moment, so a later save can
+    ...    say which view it was made from.
+    ${response}=    Get AIM Service By ID    ${TEST_AIM_ID}    expected_status=200
+    ${generation}=    Deployment Generation    ${response.json()}
+    VAR    ${TEST_VIEWED_GENERATION}    ${generation}    scope=TEST
+
+Someone else has since attached another adapter to the deployment
+    [Documentation]    A second user adds an adapter after the first user opened the deployment, so
+    ...    what the first user is looking at is no longer what the deployment holds.
+    ${namespace}=    Get Project Namespace
+    ${adapters}=    Create List    ${TEST_REPLACEMENT_ADAPTER_NAME}
+    Attach AIM Service Adapters    ${TEST_AIM_ID}    ${adapters}    ${namespace}    expected_status=200
+
+The user saves the adapters they chose from the view they opened
+    [Documentation]    Sends the adapter set the user arrived at together with the view it was based
+    ...    on, which is what an edit made from an earlier look at the deployment does.
+    ${adapters}=    Create List    ${TEST_SERVABLE_ADAPTER_NAME}
+    Change The Adapters Of Deployment    ${TEST_AIM_ID}    ${adapters}
+    ...    expected_generation=${TEST_VIEWED_GENERATION}
+
+The user attaches an adapter to the deployment
+    ${namespace}=    Get Project Namespace
+    ${adapters}=    Create List    ${TEST_SERVABLE_ADAPTER_NAME}
+    ${response}=    Attach AIM Service Adapters    ${TEST_AIM_ID}    ${adapters}    ${namespace}
+    VAR    ${TEST_ADAPTER_CHANGE_RESPONSE}    ${response}    scope=TEST
+
 The user changes only how the deployment scales
     [Documentation]    Asks for a new scaling policy without naming any adapters, to prove that
     ...    whether adapters may change gates adapter changes only, not the request as a whole.
@@ -482,6 +510,17 @@ The change should be refused
     Should Be Equal As Integers    ${TEST_ADAPTER_CHANGE_RESPONSE.status_code}    400
     ...    msg=Expected the adapter change to be refused, got ${TEST_ADAPTER_CHANGE_RESPONSE.status_code}
 
+The change should be refused as out of date
+    Should Be Equal As Integers    ${TEST_ADAPTER_CHANGE_RESPONSE.status_code}    409
+    ...    msg=A change made from an outdated view should be refused as a conflict, got ${TEST_ADAPTER_CHANGE_RESPONSE.status_code}
+
+The refusal should say the deployment was changed since the user opened it
+    [Documentation]    Says that someone else changed the deployment, and which version it is at now,
+    ...    so the user can reload it and decide again instead of being left to guess why a save
+    ...    that looked valid was turned away.
+    Stale Edit Refusal Should Report A Newer Generation
+    ...    ${TEST_ADAPTER_CHANGE_RESPONSE.json()}    ${TEST_VIEWED_GENERATION}
+
 The deployment should not be found
     Should Be Equal As Integers    ${TEST_ADAPTER_CHANGE_RESPONSE.status_code}    404
     ...    msg=A missing deployment should be reported as not found, got ${TEST_ADAPTER_CHANGE_RESPONSE.status_code}
@@ -509,6 +548,20 @@ The deployment should still record the adapter it was already serving
     ...    to one that preserved it.
     ${namespace}=    Get Project Namespace
     ${expected}=    Create List    ${TEST_SERVABLE_ADAPTER_NAME}
+    AIMService CR Should Record Adapters    ${TEST_DEPLOYED_SERVICE_NAME}    ${namespace}    ${expected}
+
+The deployment should record the adapter the other user attached
+    [Documentation]    The refused save must not have disturbed what the other user did: their
+    ...    adapter is still attached, and the one the refused save wanted is not.
+    ${namespace}=    Get Project Namespace
+    ${expected}=    Create List    ${TEST_REPLACEMENT_ADAPTER_NAME}
+    AIMService CR Should Record Adapters    ${TEST_DEPLOYED_SERVICE_NAME}    ${namespace}    ${expected}
+
+The deployment should record both adapters
+    [Documentation]    Whichever of the two attached first, neither is lost: the deployment ends up
+    ...    serving the adapter the other user attached and the one this user attached.
+    ${namespace}=    Get Project Namespace
+    ${expected}=    Create List    ${TEST_REPLACEMENT_ADAPTER_NAME}    ${TEST_SERVABLE_ADAPTER_NAME}
     AIMService CR Should Record Adapters    ${TEST_DEPLOYED_SERVICE_NAME}    ${namespace}    ${expected}
 
 The deployment should record no adapters
@@ -562,10 +615,10 @@ The released adapter should no longer appear in the project list
 Change The Adapters Of Deployment
     [Documentation]    Asks for a new adapter set and keeps the response, which is what every
     ...    outcome in these scenarios is read from.
-    [Arguments]    ${deployment_id}    ${adapters}    ${scaling}=${None}
+    [Arguments]    ${deployment_id}    ${adapters}    ${scaling}=${None}    ${expected_generation}=${None}
     ${namespace}=    Get Project Namespace
     ${response}=    Update AIM Service Adapters    ${deployment_id}    ${adapters}    ${namespace}
-    ...    scaling=${scaling}
+    ...    scaling=${scaling}    expected_generation=${expected_generation}
     VAR    ${TEST_ADAPTER_CHANGE_RESPONSE}    ${response}    scope=TEST
 
 The Adapter Change Refusal Detail

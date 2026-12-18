@@ -137,7 +137,7 @@ export const AllocationSettings: React.FC<Props> = ({
     <Table.Root className="shadow-none p-0">
       <Table.ScrollContainer>
         <Table.Content
-          aria-label={t('settings.form.guaranteedQuota.title') || ''}
+          aria-label={t('settings.form.guaranteedQuota.title')}
           className="table-fixed w-full"
         >
           <Table.Header columns={columns}>

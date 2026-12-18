@@ -45,7 +45,7 @@ def _git(repo: Path, *args: str) -> str:
 
 @pytest.fixture
 def workloads_repo(tmp_path: Path) -> Path:
-    """A git repository standing in for the vendored ai-workloads checkout."""
+    """A git repository standing in for the chart tree `wm init` builds."""
     repo = tmp_path / "ai-workloads"
     (repo / "workloads" / "demo" / "helm").mkdir(parents=True)
     (repo / "workloads" / "demo" / "helm" / "values.yaml").write_text(BASE_VALUES)
@@ -151,7 +151,7 @@ def test_no_patches_available_returns_empty_list() -> None:
 def test_init_exits_non_zero_when_a_patch_fails(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "workloads_manager.core.repository.initialize",
-        lambda force: {"success": True, "commit": "0123456789abcdef"},
+        lambda: {"success": True, "message": "Workloads initialized", "charts": {}},
     )
     monkeypatch.setattr(
         "workloads_manager.core.patches.apply_patches",
@@ -170,7 +170,7 @@ def test_init_exits_non_zero_when_a_patch_fails(monkeypatch: pytest.MonkeyPatch)
 def test_init_exits_zero_when_all_patches_apply(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "workloads_manager.core.repository.initialize",
-        lambda force: {"success": True, "commit": "0123456789abcdef"},
+        lambda: {"success": True, "message": "Workloads initialized", "charts": {}},
     )
     monkeypatch.setattr(
         "workloads_manager.core.patches.apply_patches",
@@ -182,14 +182,14 @@ def test_init_exits_zero_when_all_patches_apply(monkeypatch: pytest.MonkeyPatch)
     assert result.exit_code == 0
 
 
-def test_register_exits_non_zero_when_a_patch_fails_during_auto_clone(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_register_exits_non_zero_when_a_patch_fails_during_auto_fetch(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "workloads_manager.core.repository.check_directories",
         lambda: {"workloads_repo_exists": False, "patches_dir_exists": True},
     )
     monkeypatch.setattr(
         "workloads_manager.core.repository.initialize",
-        lambda force: {"success": True, "commit": "0123456789abcdef"},
+        lambda: {"success": True, "message": "Workloads initialized", "charts": {}},
     )
     monkeypatch.setattr(
         "workloads_manager.core.patches.apply_patches",
@@ -212,24 +212,24 @@ def test_register_exits_non_zero_when_a_patch_fails_during_auto_clone(monkeypatc
     assert "broken" in result.output
 
 
-def test_register_exits_non_zero_when_the_auto_clone_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_register_exits_non_zero_when_the_auto_fetch_fails(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "workloads_manager.core.repository.check_directories",
         lambda: {"workloads_repo_exists": False, "patches_dir_exists": True},
     )
     monkeypatch.setattr(
         "workloads_manager.core.repository.initialize",
-        lambda force: {"success": False, "message": "Failed to clone repository"},
+        lambda: {"success": False, "message": "Failed to fetch charts"},
     )
     monkeypatch.setattr(
         "workloads_manager.core.patches.apply_patches",
-        lambda: pytest.fail("patches must not be applied on top of a failed clone"),
+        lambda: pytest.fail("patches must not be applied on top of a failed fetch"),
     )
 
     result = CliRunner().invoke(cli, ["register", "all", "--yes"])
 
     assert result.exit_code == 1
-    assert "Failed to clone repository" in result.output
+    assert "Failed to fetch charts" in result.output
 
 
 @pytest.mark.parametrize(

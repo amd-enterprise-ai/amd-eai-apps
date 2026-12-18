@@ -11,6 +11,15 @@
 # files, which is all orphan was ever wanted for.
 
 repos:
+  - repo: local
+    hooks:
+      - id: airm-configure-contracts
+        name: AIRM configure contract tests
+        description: Assert AIRM onboarding polls MinIO credentials promptly and stops when they never sync
+        entry: helm/airm/tests/test_configure.py
+        language: python
+        files: ^helm/airm/(charts/airm-api/files/configure\.sh|tests/test_configure\.py)$
+        pass_filenames: false
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v6.0.0
     hooks:
@@ -23,11 +32,17 @@ repos:
     hooks:
       - id: prettier
         args: ["--write", "--config", ".prettierrc"]
-        exclude: ^(apps/ui|docs|helm/.*.yaml|.github/workflows/.*.yml|apps/api/.*/specs/test_workloads|sbom\.json|THIRD-PARTY-NOTICES\.md)
+        exclude: ^(apps/ui|docs|helm/.*.yaml|apps/api/.*/specs/test_workloads|sbom\.json|THIRD-PARTY-NOTICES\.md)
   - repo: https://github.com/pre-commit/mirrors-mypy
     rev: v1.20.0
     hooks:
       - id: mypy
+        # Every skill's eval hooks are `evals/hooks.py`, a path the grading harness requires, and
+        # it loads them by file path rather than importing them. mypy derives a module name from
+        # the path instead, and the skill directory above them is not a package and cannot become
+        # one -- its name has a hyphen in it -- so each file resolves to a top-level `hooks` and
+        # the second skill to grow a hook makes the run fail as a duplicate module.
+        exclude: ^\.agents/skills/[^/]+/evals/hooks\.py$
         additional_dependencies:
           [
             types-redis,

@@ -4,6 +4,7 @@
 
 import pytest
 
+from app.charts.config import FINETUNING_CHART_NAME, MLFLOW_CHART_NAME, VSCODE_CHART_NAME
 from app.charts.models import Chart, ChartFile
 from app.workloads.enums import WorkloadType
 
@@ -108,12 +109,12 @@ async def test_chart_creation_with_all_metadata_fields() -> None:
 
 def test_chart_usage_scope_mlflow_is_namespace_scoped() -> None:
     """MLflow is the only namespace-scoped workspace."""
-    chart = Chart(name="dev-tracking-mlflow", signature={})
+    chart = Chart(name=MLFLOW_CHART_NAME, signature={})
     assert chart.usage_scope.value == "namespace"
 
 
 def test_chart_usage_scope_defaults_to_user() -> None:
     """All other charts default to user scope."""
-    for name in ["dev-workspace-vscode", "some-random-chart", "llm-inference-vllm"]:
+    for name in [VSCODE_CHART_NAME, "some-random-chart", FINETUNING_CHART_NAME]:
         chart = Chart(name=name, signature={})
         assert chart.usage_scope.value == "user"

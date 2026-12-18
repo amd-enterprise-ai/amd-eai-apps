@@ -63,11 +63,25 @@ def _aim_requires_approval(aim_id: str) -> bool:
     return any(aim_id.startswith(prefix) for prefix in _APPROVAL_GATED_PREFIXES)
 
 
-def _ready_open_aims(aims: list) -> Iterator[tuple[str, str]]:
+def _serves_chat(aim: dict) -> bool:
+    """Whether the catalog advertises the model as chat-capable, as the backend classifies it.
+
+    Generic inference scenarios chat with whatever they deploy. A catalog also publishes
+    non-chat images (text-to-video diffusers, speech-to-text) whose small footprint would
+    otherwise win the smallest-model ordering; their predictor cannot serve the scenario and
+    every test built on it fails for a reason unrelated to the behavior under test.
+    """
+    model = ((aim.get("status") or {}).get("imageMetadata") or {}).get("model") or {}
+    return "chat" in (model.get("tags") or [])
+
+
+def _ready_open_aims(aims: list, *, chat_only: bool = True) -> Iterator[tuple[str, str]]:
     for aim in aims:
         status = aim.get("status", {})
         aim_id = status.get("aimId", "")
         resource_name = aim.get("metadata", {}).get("name")
+        if chat_only and not _serves_chat(aim):
+            continue
         if status.get("status") == "Ready" and resource_name and not _aim_requires_approval(aim_id):
             yield aim_id, resource_name
 
@@ -118,8 +132,23 @@ def _auto_deployable_gpu_counts(profiles: list) -> dict[str, int]:
     return {aim_id: gpu_count for aim_id, (gpu_count, _) in _auto_deployable_profiles(profiles).items()}
 
 
+# CPU and memory a model's GPU pod requests, per GPU.
+_MODEL_CPU_MILLICORES_PER_GPU = 4_000
+_MODEL_MEMORY_BYTES_PER_GPU = 32 * 1024**3
+# Small pods that run beside each model in the same queue (an AIM's request router, for one).
+# Each model holds at least one GPU, so a per-GPU allowance covers one companion per model.
+_COMPANION_CPU_MILLICORES_PER_GPU = 500
+_COMPANION_MEMORY_BYTES_PER_GPU = 1024**3
+
+
 def get_model_resource_quota(gpu_count: int | str) -> tuple[int, int, int]:
-    """Return GPU, CPU-millicore, and memory-byte quota for one or more model workloads."""
+    """Return GPU, CPU-millicore, and memory-byte quota for one or more model workloads.
+
+    CPU and memory leave room for the companion pods beside each model. Sized to the GPU pods
+    alone, the queue has to borrow the companions' share from its cohort, and Kueue never
+    reclaims GPUs lent to other projects for a queue that is itself borrowing: the model's GPU
+    pod then stays Pending although its GPU is within the project's quota.
+    """
     if isinstance(gpu_count, str):
         try:
             gpu_count = int(gpu_count)
@@ -127,7 +156,29 @@ def get_model_resource_quota(gpu_count: int | str) -> tuple[int, int, int]:
             raise ValueError(f"Model GPU count must be a positive integer, got {gpu_count!r}") from error
     if not isinstance(gpu_count, int) or isinstance(gpu_count, bool) or gpu_count < 1:
         raise ValueError(f"Model GPU count must be a positive integer, got {gpu_count!r}")
-    return gpu_count, gpu_count * 4_000, gpu_count * 32 * 1024**3
+    cpu_milli_cores = gpu_count * (_MODEL_CPU_MILLICORES_PER_GPU + _COMPANION_CPU_MILLICORES_PER_GPU)
+    memory_bytes = gpu_count * (_MODEL_MEMORY_BYTES_PER_GPU + _COMPANION_MEMORY_BYTES_PER_GPU)
+    return gpu_count, cpu_milli_cores, memory_bytes
+
+
+# CPU and memory the fine-tuning job's GPU pod requests, per GPU (set by the fine-tuning chart;
+# the largest any recipe asks for).
+_FINETUNING_CPU_MILLICORES_PER_GPU = 8_000
+_FINETUNING_MEMORY_BYTES_PER_GPU = 192 * 1024**3
+
+
+def get_finetuning_resource_quota(gpu_count: int | str) -> tuple[int, int, int]:
+    """Return GPU, CPU-millicore, and memory-byte quota for one or more fine-tuning jobs.
+
+    A fine-tuning job asks for far more CPU and memory per GPU than a model does. Sized with the
+    model footprint, the queue has to borrow the difference from its cohort, and Kueue never
+    reclaims GPUs lent to other projects for a queue that is itself borrowing: the job then stays
+    Pending although its GPU is within the project's quota.
+    """
+    gpu_count, _, _ = get_model_resource_quota(gpu_count)
+    cpu_milli_cores = gpu_count * (_FINETUNING_CPU_MILLICORES_PER_GPU + _COMPANION_CPU_MILLICORES_PER_GPU)
+    memory_bytes = gpu_count * (_FINETUNING_MEMORY_BYTES_PER_GPU + _COMPANION_MEMORY_BYTES_PER_GPU)
+    return gpu_count, cpu_milli_cores, memory_bytes
 
 
 def _param_count_billions(canonical_name: str) -> float:
@@ -152,6 +203,15 @@ def _is_gated(canonical_name: str) -> bool:
     if canonical_name.startswith(_OPEN_RELEASES_OF_GATED_FAMILIES):
         return False
     return any(canonical_name.startswith(prefix) for prefix in _GATED_PREFIXES)
+
+
+def get_finetunable_model_hf_token_required(models: list, canonical_name: str) -> bool:
+    """Return the catalog's hfTokenRequired for the model; a missing or non-boolean flag reads as gated, as the API does."""
+    for model in models:
+        if model.get("canonicalName") == canonical_name:
+            flag = model.get("hfTokenRequired")
+            return flag if isinstance(flag, bool) else True
+    raise ValueError(f"{canonical_name!r} is not in the finetunable catalog")
 
 
 def get_smallest_aim_for_runtime_profile_overrides(
@@ -189,6 +249,7 @@ def get_smallest_aim_for_runtime_profile_overrides(
         if (status := aim.get("status", {})).get("status") == "Ready"
         and (aim_id := status.get("aimId", ""))
         and not _aim_requires_approval(aim_id)
+        and _serves_chat(aim)
         and (resource_name := aim.get("metadata", {}).get("name"))
         and ((aim_id, aim.get("spec", {}).get("image")) in compatible_profiles or (aim_id, None) in compatible_profiles)
     ]
@@ -264,6 +325,64 @@ def get_smallest_deployable_aim_with_profile(aims: list, profiles: list) -> tupl
     resource_name = ordered[0]
     profile_name, gpu_count = get_deployable_aim_profile(aims, profiles, resource_name)
     return resource_name, profile_name, gpu_count
+
+
+def _aim_requires_hf_token(aim: dict) -> bool:
+    model = (aim.get("status") or {}).get("imageMetadata", {}).get("model", {})
+    return bool(model.get("hfTokenRequired", model.get("hf_token_required")))
+
+
+def _aim_image(aim: dict) -> str:
+    return aim.get("image_reference") or aim.get("spec", {}).get("image", "")
+
+
+def get_smallest_deployable_aim_within_gpus(
+    aims: list, profiles: list, max_gpus: int | str
+) -> tuple[str, str, str, int]:
+    """Return resource name, image, pinned profile name and GPU count of the smallest AIM fitting max_gpus.
+
+    Eligibility is the resolver's (Ready, schedulable, not manualSelectionOnly, not
+    approval-gated, chat-capable) plus not requiring a HuggingFace token, so an image is only
+    chosen together with a profile ``get_deployable_aim_profile`` will resolve and that deploys
+    without a token. Fails listing every Ready AIM seen, gated or not, with its smallest eligible
+    footprint or why it was excluded (including "not chat-capable"), so a cluster with nothing
+    usable is not mistaken for an empty catalog.
+    """
+    max_gpus = int(max_gpus)
+    usable_aims = [aim for aim in aims if not _aim_requires_hf_token(aim)]
+    try:
+        ordered = _deployable_candidates_in_order(usable_aims, profiles)
+    except ValueError:
+        ordered = []
+    for resource_name in ordered:
+        profile_name, gpu_count = get_deployable_aim_profile(usable_aims, profiles, resource_name)
+        if gpu_count <= max_gpus:
+            aim = next(a for a in usable_aims if a.get("metadata", {}).get("name") == resource_name)
+            return resource_name, _aim_image(aim), profile_name, gpu_count
+
+    auto = _auto_deployable_profiles(profiles)
+    openable = {name for _, name in _ready_open_aims(usable_aims)}
+    seen = []
+    for aim in aims:
+        if (aim.get("status") or {}).get("status") != "Ready":
+            continue
+        name = aim.get("metadata", {}).get("name")
+        aim_id = aim.get("status", {}).get("aimId", "")
+        if _aim_requires_hf_token(aim):
+            note = "needs an HF token"
+        elif not _serves_chat(aim):
+            note = "not chat-capable"
+        elif name not in openable:
+            note = "approval-gated"
+        elif aim_id in auto:
+            note = f"{auto[aim_id][0]} GPU"
+        else:
+            note = "no deployable profile"
+        seen.append(f"{name} ({note})")
+    raise ValueError(
+        f"No Ready AIM has a deployable, ungated profile within {max_gpus} GPU(s). "
+        f"Ready AIMs seen: {', '.join(sorted(seen)) or 'none'}"
+    )
 
 
 def get_smallest_deployable_aim_with_gpu_count(aims: list, profiles: list) -> tuple[str, int]:
@@ -391,6 +510,8 @@ def get_smallest_deployable_aim(aims: list, profiles: list) -> str:
     so a default deploy of such a model fails with ProfileNotFound).
 
     Selection:
+        - exclude models whose catalog tags do not include ``chat`` (text-to-video,
+          speech-to-text) — the callers chat with the deployment
         - exclude models whose family requires HF approval (meta-llama/, google/,
           CohereLabs/, mistralai/) — their weights can't be downloaded on clusters
           where the artifact pod has no HF token
@@ -441,7 +562,7 @@ def _smallest_profile_per_aim_id(
 
 
 def _smallest_open_aim_with_profile(
-    aims: list, best_by_aim_id: dict[str, tuple[int, str]]
+    aims: list, best_by_aim_id: dict[str, tuple[int, str]], *, chat_only: bool = True
 ) -> tuple[str, str, int] | None:
     """Pick the smallest open, Ready AIM that owns one of the given profiles, or None if none does.
 
@@ -450,9 +571,12 @@ def _smallest_open_aim_with_profile(
     count and resource name. Version must not reach the cross-model comparison —
     releases of different models are not comparable, so letting it in means a new
     release of an unrelated model changes which model this returns.
+
+    ``chat_only`` drops models the catalog does not tag ``chat``; pass False only for a
+    caller whose deployment never serves a request.
     """
     newest_by_aim_id: dict[str, str] = {}
-    for aim_id, resource_name in _ready_open_aims(aims):
+    for aim_id, resource_name in _ready_open_aims(aims, chat_only=chat_only):
         if aim_id not in best_by_aim_id:
             continue
         incumbent = newest_by_aim_id.get(aim_id)
@@ -518,7 +642,8 @@ def get_smallest_aim_with_adapter_incapable_profile(aims: list, profiles: list) 
             "runtime here can be asked to refuse them. Publish a profile without the adapters "
             "feature, or the adapter capability refusal cannot be exercised on this cluster."
         )
-    selected = _smallest_open_aim_with_profile(aims, best_by_aim_id)
+    # The deploy is refused before anything serves, so the model never has to chat.
+    selected = _smallest_open_aim_with_profile(aims, best_by_aim_id, chat_only=False)
     if selected is None:
         raise ValueError(
             "No open, Ready AIM has a Ready profile that lacks adapter support (profiles without "
@@ -533,7 +658,8 @@ def get_aim_with_only_unoptimized_profiles(aims: list, profiles: list) -> str:
     if not aims:
         raise ValueError("No AIMs provided")
 
-    for aim_id, resource_name in _ready_open_aims(aims):
+    # The deploy wizard warning is about profiles, not serving, so any model type qualifies.
+    for aim_id, resource_name in _ready_open_aims(aims, chat_only=False):
         ready_profiles = [
             profile
             for profile in profiles
@@ -649,6 +775,35 @@ def get_smallest_finetunable_model_with_gpu_count(models: list) -> tuple[str, in
     if not isinstance(gpu_count, int) or gpu_count < 1:
         raise ValueError(f"Finetunable model {canonical_name!r} has invalid gpuCount: {gpu_count!r}")
     return canonical_name, gpu_count
+
+
+def get_expected_default_batch_size(models: list, canonical_name: str) -> int:
+    """Return the batch size a run trains with when the request leaves batch size out.
+
+    The recipe's own batch size wins when it declares one; otherwise the chart trains with one
+    example per GPU, so the recipe's GPU count is the effective value.
+    """
+    for model in models:
+        if model.get("canonicalName") != canonical_name:
+            continue
+        batch_size = (model.get("hyperparameters") or {}).get("batchSize")
+        if batch_size is not None:
+            return batch_size
+        gpu_count = model.get("gpuCount")
+        if not isinstance(gpu_count, int) or gpu_count < 1:
+            raise ValueError(f"Finetunable model {canonical_name!r} has invalid gpuCount: {gpu_count!r}")
+        return gpu_count
+    raise ValueError(f"Model {canonical_name!r} not found in the finetunable catalog")
+
+
+def get_recipe_lora(models: list, canonical_name: str) -> dict | None:
+    """Return the selected recipe's advertised LoRA settings."""
+    for model in models:
+        if model.get("canonicalName") != canonical_name:
+            continue
+        hyperparameters = model.get("hyperparameters")
+        return hyperparameters.get("lora") if isinstance(hyperparameters, dict) else None
+    raise ValueError(f"Model {canonical_name!r} not found in the finetunable catalog")
 
 
 def get_finetunable_model_training_type(models: list, canonical_name: str) -> str:
@@ -1050,7 +1205,7 @@ def assert_finetuning_catalog_offers(models: list, expected: list) -> None:
         )
 
 
-def _cpu_profiles_by_aim(profiles: list) -> dict[str, tuple[int, str, str]]:
+def _cpu_profiles_by_aim(profiles: list, collector_only: bool = True) -> dict[str, tuple[int, str, str]]:
     """Map aimId -> (acceleratorCount, profileName, acceleratorModel) per AIM.
 
     Restricted to profiles whose acceleratorType is "cpu" AND whose acceleratorModel is one of the
@@ -1059,7 +1214,8 @@ def _cpu_profiles_by_aim(profiles: list) -> dict[str, tuple[int, str, str]]:
     place the AIM on hardware the collector does not cover, making the metrics regression pass or
     fail for the wrong reason. manualSelectionOnly profiles ARE eligible: the caller pins the
     returned profileName at deploy time. A profile is NOT rejected on a falsy acceleratorCount — a
-    CPU profile's count is a core count, not a GPU footprint.
+    CPU profile's count is a core count, not a GPU footprint. ``collector_only=False`` drops the EPYC
+    restriction for scenarios that never touch the metrics collector.
     """
     result: dict[str, tuple[int, str, str]] = {}
     for p in profiles:
@@ -1070,7 +1226,7 @@ def _cpu_profiles_by_aim(profiles: list) -> dict[str, tuple[int, str, str]]:
         if spec.get("acceleratorType") != "cpu":
             continue
         accelerator_model = (spec.get("acceleratorModel") or "").upper()
-        if accelerator_model not in COLLECTOR_SUPPORTED_EPYC_MODELS:
+        if collector_only and accelerator_model not in COLLECTOR_SUPPORTED_EPYC_MODELS:
             continue
         aim_id = spec.get("aimId")
         profile_name = p.get("metadata", {}).get("name")
@@ -1082,7 +1238,9 @@ def _cpu_profiles_by_aim(profiles: list) -> dict[str, tuple[int, str, str]]:
     return result
 
 
-def get_smallest_cpu_servable_aim(aims: list, profiles: list, allow_gated: bool = False) -> tuple[str, str, str]:
+def get_smallest_cpu_servable_aim(
+    aims: list, profiles: list, allow_gated: bool = False, collector_only: bool = True, require_chat: bool = False
+) -> tuple[str, str, str]:
     """Return (metadata.name, profileName, acceleratorModel) for a CPU/EPYC profile.
 
     The returned profileName MUST be pinned in the deploy request: selecting a CPU model is not
@@ -1090,13 +1248,18 @@ def get_smallest_cpu_servable_aim(aims: list, profiles: list, allow_gated: bool 
     auto-resolve the GPU profile. Selection is constrained to spec.acceleratorType == "cpu"
     profiles; manualSelectionOnly ones are eligible precisely because the caller pins them. Set
     ``allow_gated`` only when the project has an HF token: a CPU cluster's only servable model may
-    belong to an HF-approval-gated family (e.g. meta-llama or gemma on an EPYC profile).
+    belong to an HF-approval-gated family (e.g. meta-llama or gemma on an EPYC profile). Set
+    ``require_chat`` for a caller that sends chat completions, so a transcription-only model is skipped.
     """
     if not aims:
         raise ValueError("No AIMs provided")
-    cpu_profiles = _cpu_profiles_by_aim(profiles)
+    cpu_profiles = _cpu_profiles_by_aim(profiles, collector_only)
     if not cpu_profiles:
-        raise ValueError("No collector-supported EPYC profile (acceleratorType=cpu) found")
+        raise ValueError(
+            "No collector-supported EPYC profile (acceleratorType=cpu) found"
+            if collector_only
+            else "No Ready profile with acceleratorType=cpu found"
+        )
     candidates = []
     for aim in aims:
         status = aim.get("status", {})
@@ -1107,6 +1270,8 @@ def get_smallest_cpu_servable_aim(aims: list, profiles: list, allow_gated: bool 
         if not allow_gated and _aim_requires_approval(aim_id):
             continue
         if aim_id not in cpu_profiles:
+            continue
+        if require_chat and "chat" not in (status.get("imageMetadata", {}).get("model", {}).get("tags") or []):
             continue
         count, profile_name, accelerator_model = cpu_profiles[aim_id]
         # Sort by model size first: a CPU profile's acceleratorCount is a core count, not a

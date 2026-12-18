@@ -1,0 +1,7 @@
+{
+  "get --raw /api/v1/namespaces/aiwb/services/aiwb-ui/proxy/api/auth/providers": [
+    0,
+    "{}",
+    ""
+  ]
+}

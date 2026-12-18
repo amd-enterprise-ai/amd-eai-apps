@@ -14,8 +14,11 @@ import { useQuery } from '@tanstack/react-query';
 import { useTranslation } from 'next-i18next';
 
 import AIMConditionsList from '@/components/shared/AIMConditionsList';
+import { DetailsField } from '@/components/shared/DetailsField';
+import { TrainingProvenanceFields } from '@/components/shared/TrainingProvenanceFields';
 import { useProject } from '@/contexts/ProjectContext';
 import { getAdapterArtifact } from '@/lib/app/artifacts';
+import { parseFineTuningProvenance } from '@/lib/app/aims';
 import { translationKeyGenerator } from '@/lib/app/i18n';
 import { AIM_DISPLAY_NAME_ANNOTATION } from '@/types/aims';
 import {
@@ -28,23 +31,6 @@ type Props = {
   isOpen: boolean;
   onOpenChange: (isOpen: boolean) => void;
 };
-
-type DetailsFieldProps = {
-  label: string;
-  children: React.ReactNode;
-  className?: string;
-};
-
-const DetailsField = ({
-  label,
-  children,
-  className = '',
-}: DetailsFieldProps) => (
-  <div className={className}>
-    <p className="font-semibold text-foreground">{label}</p>
-    <div>{children}</div>
-  </div>
-);
 
 // Shared by the readiness chip (Ready/NotReady/Unknown) and the artifact
 // status chip, whose CRD enum also includes Degraded/Failed/Pending/
@@ -88,7 +74,18 @@ export function LoraDetailsModal({ name, isOpen, onOpenChange }: Props) {
   const displayName =
     annotations[AIM_DISPLAY_NAME_ANNOTATION] ?? artifact?.metadata.name ?? name;
   const description = annotations[ARTIFACT_DESCRIPTION_ANNOTATION];
+  const { hyperparameters, datasets } = parseFineTuningProvenance(annotations);
   const conditions = artifact?.status?.conditions ?? [];
+  const provenanceLabels = {
+    hyperparameters: t('details.modal.fields.hyperparameters'),
+    epochs: t('details.modal.fields.epochs'),
+    learningRate: t('details.modal.fields.learningRate'),
+    batchSize: t('details.modal.fields.batchSize'),
+    loraRank: t('details.modal.fields.loraRank'),
+    loraAlpha: t('details.modal.fields.loraAlpha'),
+    loraDropout: t('details.modal.fields.loraDropout'),
+    datasets: t('details.modal.fields.datasets'),
+  };
 
   return (
     <Modal
@@ -190,19 +187,23 @@ export function LoraDetailsModal({ name, isOpen, onOpenChange }: Props) {
                   label={t('details.modal.fields.description')}
                   className="col-span-2"
                 >
-                  <p className="whitespace-pre-wrap break-words">
+                  <p className="whitespace-pre-wrap wrap-break-word">
                     {description}
                   </p>
                 </DetailsField>
               )}
+              <TrainingProvenanceFields
+                hyperparameters={hyperparameters}
+                datasets={datasets}
+                labels={provenanceLabels}
+              />
             </div>
             {conditions.length > 0 && (
-              <div>
-                <p className="mb-2 font-semibold text-foreground">
-                  {t('details.modal.fields.conditions')}
-                </p>
-                <AIMConditionsList conditions={conditions} />
-              </div>
+              <DetailsField label={t('details.modal.fields.conditions')}>
+                <div className="mt-2">
+                  <AIMConditionsList conditions={conditions} />
+                </div>
+              </DetailsField>
             )}
           </div>
         ) : (

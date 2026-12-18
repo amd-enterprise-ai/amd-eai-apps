@@ -83,12 +83,12 @@ class LoraHyperparameters(BaseModel):
 # Values that cannot be read as a finite number are reported as null rather than guessed at: a
 # wrong default silently trains the wrong job for hours.
 class FinetuningHyperparameters(BaseModel):
-    """The values a recipe trains with unless overridden.
+    """Fine-tuning settings declared by a recipe or recorded for a submitted job.
 
     Each field mirrors the same-named field of a fine-tuning job submission. Omitting a field from a
-    submission trains with the recipe's own value, and only an explicitly supplied value overrides
-    it — the same contract `lora` keeps. A value the recipe does not set is reported as null, and
-    submitting without it leaves the chart's own default in charge.
+    submission lets the recipe or chart supply its value, and only an explicitly supplied value
+    overrides it. Recipe discovery reports a value it cannot read as null. Provenance records the
+    effective chart default when the rendered job supplies one.
 
     No field has a default: the server always sends all four, and a default would drop the field
     from the OpenAPI `required` list, generating an optional property in clients for a field that
@@ -97,17 +97,23 @@ class FinetuningHyperparameters(BaseModel):
 
     batch_size: int | None = Field(
         ...,
-        description="Total training batch size across all GPUs, or null when the recipe does not set one.",
+        description="Total training batch size across all GPUs. Recipe discovery reports null when the recipe "
+        "leaves it unspecified. Recorded provenance uses the recipe value or the chart's own default of one "
+        "example per GPU.",
         examples=[2, 8],
     )
     epochs: int | None = Field(
-        ..., description="Number of training epochs, or null when the recipe does not set one.", examples=[1, 3]
+        ...,
+        description="Number of training epochs. Recipe discovery reports the recipe value or the chart's own "
+        "default. Recorded provenance preserves the effective submitted value, or null when neither is readable.",
+        examples=[1, 3],
     )
     learning_rate: float | None = Field(
         ...,
         description="Learning rate multiplier, not an absolute learning rate. It scales the recipe's "
         "own learning rate, so 1.0 means train at the recipe's rate. Matches the `learningRate` field "
-        "of a job submission.",
+        "of a job submission. Recipe discovery reports the recipe value or the chart's own default. "
+        "Recorded provenance preserves the effective submitted value, or null when neither is readable.",
         examples=[1.0, 1.41421],
     )
     lora: LoraHyperparameters | None = Field(

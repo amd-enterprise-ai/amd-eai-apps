@@ -9,6 +9,7 @@ import pytest
 import yaml
 from kubernetes.client import ApiException
 
+from app.charts.config import FINETUNING_CHART_NAME, JUPYTERLAB_CHART_NAME
 from app.workloads.constants import (
     CHART_ID_LABEL,
     DATASET_ID_LABEL,
@@ -91,6 +92,33 @@ def test_generate_display_name() -> None:
     assert display_name == f"workspace-chart-{uuid_prefix}"
 
 
+@pytest.mark.parametrize(
+    ("chart_name", "short_name"),
+    [
+        (FINETUNING_CHART_NAME, "llm-finetune-silogen-engine"),
+        (JUPYTERLAB_CHART_NAME, "dev-workspace-jupyterlab"),
+    ],
+)
+def test_generated_names_leave_out_the_published_chart_prefix(chart_name: str, short_name: str) -> None:
+    mock_workload = MagicMock(spec=Workload)
+    workload_id = uuid4()
+    mock_workload.id = workload_id
+    mock_workload.chart.name = chart_name
+
+    assert generate_workload_name(mock_workload).startswith(f"wb-{short_name}-")
+    assert generate_display_name(mock_workload) == f"{short_name}-{str(workload_id)[:8]}"
+
+
+def test_generated_names_keep_a_prefix_that_is_only_part_of_the_chart_name() -> None:
+    """Only the leading prefix is dropped; the same text later in the name is part of the name."""
+    mock_workload = MagicMock(spec=Workload)
+    mock_workload.id = uuid4()
+    mock_workload.chart.name = "aiworkload-dev-aiworkload-demo"
+
+    assert generate_workload_name(mock_workload).startswith("wb-dev-aiworkload-demo-")
+    assert generate_display_name(mock_workload).startswith("dev-aiworkload-demo-")
+
+
 def test_get_workload_internal_url() -> None:
     """Test internal URL generation for workload."""
     url = get_workload_internal_url("test-workload", "test-namespace")
@@ -126,8 +154,9 @@ spec:
     assert url == "https://cluster.example.com/workloads/abc123"
 
 
-def test_get_workload_host_from_HTTPRoute_manifest_no_httproute() -> None:
-    """Test extracting URL from manifest without HTTPRoute returns None."""
+@pytest.mark.parametrize("route_expected", [True, False])
+def test_get_workload_host_from_HTTPRoute_manifest_no_httproute(route_expected: bool) -> None:
+    """A manifest without an HTTPRoute has no external URL, and is only worth a warning when a route was expected."""
     manifest = """
 apiVersion: v1
 kind: Service
@@ -136,9 +165,13 @@ metadata:
 """
     cluster_host = "https://cluster.example.com"
 
-    url = get_workload_host_from_HTTPRoute_manifest(manifest=manifest, cluster_host=cluster_host)
+    with patch("app.workloads.utils.logger") as logger:
+        url = get_workload_host_from_HTTPRoute_manifest(
+            manifest=manifest, cluster_host=cluster_host, route_expected=route_expected
+        )
 
     assert url is None
+    assert logger.warning.called is route_expected
 
 
 def test_get_workload_host_from_HTTPRoute_manifest_no_path_prefix() -> None:
@@ -157,9 +190,11 @@ spec:
 """
     cluster_host = "https://cluster.example.com"
 
-    url = get_workload_host_from_HTTPRoute_manifest(manifest=manifest, cluster_host=cluster_host)
+    with patch("app.workloads.utils.logger") as logger:
+        url = get_workload_host_from_HTTPRoute_manifest(manifest=manifest, cluster_host=cluster_host)
 
     assert url is None
+    logger.warning.assert_called_once()
 
 
 def test_get_workload_host_from_HTTPRoute_manifest_no_cluster_host() -> None:
@@ -344,6 +379,42 @@ spec:
 
     # Service is not a CRD kind, so should not have chart label
     assert CHART_ID_LABEL not in call_args.kwargs["body"]["metadata"]["labels"]
+
+
+@pytest.mark.asyncio
+async def test_apply_manifest_always_creates_in_the_workloads_namespace() -> None:
+    """The create call names the project namespace even for a kind discovery reports as not namespaced.
+
+    The project role is bound per namespace, so the write must not depend on the document's own
+    metadata or on what discovery says about the kind.
+    """
+    manifest = """
+apiVersion: v1
+kind: Service
+metadata:
+  name: test-service
+spec:
+  ports:
+    - port: 80
+"""
+    workload = MagicMock(spec=Workload)
+    workload.id = uuid4()
+    workload.chart_id = uuid4()
+    workload.type = WorkloadType.INFERENCE
+    workload.display_name = "test-workload"
+    workload.dataset_id = None
+
+    mock_dynamic_client = MagicMock()
+    mock_api_resource = MagicMock()
+    mock_dynamic_client.resources.get.return_value = mock_api_resource
+    mock_api_resource.namespaced = False
+    mock_api_resource.create = MagicMock()
+
+    with patch("app.workloads.utils.get_dynamic_client", spec=get_dynamic_client, return_value=mock_dynamic_client):
+        await apply_manifest(AsyncMock(), manifest, workload, "test-namespace", "test-user@example.com")
+
+    mock_api_resource.create.assert_called_once()
+    assert mock_api_resource.create.call_args.kwargs["namespace"] == "test-namespace"
 
 
 @pytest.mark.asyncio

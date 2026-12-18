@@ -18,6 +18,16 @@ spec:
   selector:
     app: "{{ .Release.Name }}-api"
   type: ClusterIP
+{{- /*
+  Probe defaults live here, not only in values.yaml: `helm upgrade --reuse-values` replaces the
+  chart's values with the previous release's, which have no backend.probes, so values.yaml
+  cannot supply defaults to an existing installation. mergeOverwrite, not merge, so an explicit
+  0 (for example initialDelaySeconds) is kept rather than treated as unset.
+*/ -}}
+{{- $probes := .Values.backend.probes | default dict }}
+{{- $blueprints := .Values.blueprintsExperimental | default dict }}
+{{- $liveness := mergeOverwrite (dict "initialDelaySeconds" 30 "periodSeconds" 10 "timeoutSeconds" 5 "failureThreshold" 3) ($probes.liveness | default dict) }}
+{{- $readiness := mergeOverwrite (dict "initialDelaySeconds" 10 "periodSeconds" 5 "timeoutSeconds" 10 "failureThreshold" 6) ($probes.readiness | default dict) }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -94,6 +104,10 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.postgresql.userSecretName }}
                   key: password
+            # Liquibase fetches its analytics config from config.liquibase.com on
+            # every run. Air-gapped clusters cannot reach it, so the migration hangs.
+            - name: LIQUIBASE_ANALYTICS_ENABLED
+              value: "false"
           image: docker.io/liquibase/liquibase:4.31
           imagePullPolicy: IfNotPresent
           volumeMounts:
@@ -103,7 +117,7 @@ spec:
         - name: charts-registration
           image: "{{ .Values.backend.image.repository }}:{{ .Values.backend.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.backend.image.pullPolicy }}
-          command: ["uv", "run", "register-charts"]
+          command: ["uv", "run", "--no-sync", "register-charts"]
           env:
             - name: DATABASE_HOST
               value: {{ .Values.postgresql.host | quote }}
@@ -193,13 +207,28 @@ spec:
         - name: MINIO_MAX_WAIT
           value: "60"
 
+        # API-key management. With it off the API serves no API-key endpoints and never contacts
+        # OpenBao. openBao.enabled is the older switch for the store alone and still turns
+        # management off, so the UI and the API always agree.
+        - name: API_KEYS_MANAGEMENT_ENABLED
+          value: {{ include "aiwb.apiKeysManagementEnabled" . | quote }}
+        # Whether AIWB publishes models and workspaces through the gateway. Mirrors
+        # aim.routing.enabled, which the AIM runtime config applies to models on the cluster side.
+        - name: AIM_ROUTING_ENABLED
+          value: {{ .Values.aim.routing.enabled | quote }}
+        # Experimental blueprint catalog and deployments. Off, the API serves none of their endpoints.
+        - name: BLUEPRINTS_EXPERIMENTAL_ENABLED
+          value: {{ include "aiwb.blueprintsEnabled" . | quote }}
+        - name: BLUEPRINTS_DOMAIN
+          value: {{ $blueprints.domain | default .Values.appDomain | quote }}
+
         # OpenBao/ESO store — the sole API-key path. OPENBAO_TOKEN is the
         # scoped apikeys-write-policy token materialized by the aiwb-external-secrets chart.
         # Without OpenBao the API gets an empty address and no token, so it builds no client.
         # With OpenBao enabled the token reference is deliberately not optional: a missing
         # Secret means openbaoToken.enabled in the aiwb-external-secrets release disagrees with
         # this value, and the Pod must fail at start rather than run without its key store.
-        {{- if .Values.openBao.enabled }}
+        {{- if eq (include "aiwb.apiKeysManagementEnabled" .) "true" }}
         - name: OPENBAO_ADDR
           value: {{ .Values.openBao.url | quote }}
         - name: OPENBAO_KV_MOUNT
@@ -254,6 +283,15 @@ spec:
         # AIM Configuration
         - name: AIM_CLUSTER_RUNTIME_CONFIG_NAME
           value: {{ .Values.aim.clusterRuntimeConfigName | quote }}
+        {{- $audioRepositories := .Values.backend.audioCapableBaseRepositories | default list }}
+        {{- if .Values.aim.audioBase.enabled }}
+        {{- $audioRepository := .Values.aim.audioBase.image | splitList "@" | first | splitList "/" | last | splitList ":" | first | lower }}
+        {{- $audioRepositories = append $audioRepositories $audioRepository }}
+        {{- end }}
+        {{- if $audioRepositories }}
+        - name: AIM_AUDIO_CAPABLE_BASE_REPOSITORIES
+          value: {{ $audioRepositories | uniq | join "," | quote }}
+        {{- end }}
         - name: AIM_GATEWAY_NAMESPACE
           value: {{ coalesce .Values.kgateway.namespace .Values.gateway.namespace | quote }}
         - name: AIM_GATEWAY_NAME
@@ -262,6 +300,9 @@ spec:
           value: {{ .Values.backend.clusterHost | default (printf "https://workloads.%s" .Values.appDomain) | quote }}
         - name: WORKSPACES_HOST
           value: {{ .Values.backend.workspacesHost | default (printf "https://workspaces.%s" .Values.appDomain) | quote }}
+
+        - name: UVICORN_TIMEOUT_KEEP_ALIVE
+          value: {{ include "aiwb.apiKeepAliveSeconds" . | quote }}
 
         # Metadata prefixes for labels and annotations
         - name: EAI_APPS_METADATA_PREFIX
@@ -273,18 +314,12 @@ spec:
           httpGet:
             path: /v1/health
             port: {{ .Values.backend.service.targetPort }}
-          initialDelaySeconds: 30
-          periodSeconds: 10
-          timeoutSeconds: 5
-          failureThreshold: 3
+          {{- toYaml (pick $liveness "initialDelaySeconds" "periodSeconds" "timeoutSeconds" "failureThreshold") | nindent 10 }}
         readinessProbe:
           httpGet:
             path: /v1/health
             port: {{ .Values.backend.service.targetPort }}
-          initialDelaySeconds: 10
-          periodSeconds: 5
-          timeoutSeconds: 3
-          failureThreshold: 3
+          {{- toYaml (pick $readiness "initialDelaySeconds" "periodSeconds" "timeoutSeconds" "failureThreshold") | nindent 10 }}
         resources:
           {{- toYaml .Values.backend.resources | nindent 10 }}
       volumes:

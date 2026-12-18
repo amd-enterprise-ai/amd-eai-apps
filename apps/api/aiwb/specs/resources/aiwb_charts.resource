@@ -230,3 +230,9 @@ The chart should keep the file in its subdirectory
 Clean Up All Created Charts
     [Documentation]    Clean up all created chart resources using generic pattern
     Generic Clean Up All Created Chart
+
+Chart name for ID
+    [Documentation]    Returns the name of the chart with the given ID.
+    [Arguments]    ${chart_id}
+    ${response}=    Get chart    ${chart_id}    expected_status=200
+    RETURN    ${response.json()}[name]

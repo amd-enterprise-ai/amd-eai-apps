@@ -15,6 +15,7 @@ Documentation       Test templates for AIM catalog testing.
 ...                 - Undeploy: Remove deployment and verify cleanup
 
 Resource            aiwb_aims.resource
+Resource            gpu_quota_headroom.resource
 Resource            aims/api_keys.resource
 Resource            api/aims.resource
 Resource            api/models.resource
@@ -67,14 +68,17 @@ Test Template: Deploy AIM Model
     ...                Args:
     ...                - docker_image: Full docker image reference (e.g., ghcr.io/silogen/aim-foo:0.11.0)
     ...                - requires_hf_token: Boolean indicating if HuggingFace token is required
-    [Arguments]    ${docker_image}    ${requires_hf_token}
+    ...                - profile_name: Optional profile to pin, so the engine cannot pick a larger one
+    [Arguments]    ${docker_image}    ${requires_hf_token}    ${profile_name}=${None}
 
     Log    Deploying AIM: ${docker_image} (HF token required: ${requires_hf_token})    INFO
 
     # GIVEN - Ensure prerequisites (each test is self-contained)
     ${catalog_project}=    Test Name    aim-catalog
     A ready project "${catalog_project}" with user access exists
-    Project quota is set to    gpu_count=${MAX_GPU_COUNT}
+    # Through the shared gate: lanes running beside this one can hold the GPUs for a moment.
+    The project is given GPU quota once the cluster can grant it    ${MAX_GPU_COUNT}    ${None}    ${None}
+    The project's GPU quota is in force in its queue    ${MAX_GPU_COUNT}
     IF    ${requires_hf_token}
         HuggingFace token secret exists in namespace
     END
@@ -87,10 +91,10 @@ Test Template: Deploy AIM Model
     ${namespace}=    Get Project Namespace
 
     # Precondition: cluster must publish v1alpha2 AIMClusterProfiles for this aimId.
-    # Pre-PR-#4019 the deploy passed allowUnoptimized=True so aim-engine would fall
-    # back to any profile in the catalog; v1alpha2 dropped that knob, so an
-    # under-provisioned catalog now surfaces as a clean skip with a concrete
-    # remediation instead of an opaque deploy failure.
+    # The v1alpha2 deploy path has no allowUnoptimized fallback to any profile in the
+    # catalog. What replaced it is this precondition: an under-provisioned catalog
+    # surfaces as a clean skip naming the missing profile, instead of an opaque deploy
+    # failure at the point the engine gives up.
     Skip if no cluster profiles for AIM    ${aim_id}
 
     # Prepare deployment configuration. imagePullSecrets lets the kserve predictor pods pull
@@ -100,6 +104,10 @@ Test Template: Deploy AIM Model
     IF    $PULL_SECRET
         ${pull_secrets}=    Create List    ${PULL_SECRET}
         Set To Dictionary    ${deploy_data}    imagePullSecrets=${pull_secrets}
+    END
+
+    IF    $profile_name is not None
+        Set To Dictionary    ${deploy_data}    profileName=${profile_name}
     END
 
     # Add HF token secret if required by this model
@@ -619,6 +627,15 @@ Setup AIM catalog testing
     VAR    @{CREATED_PROJECT_IDS}    scope=SUITE
     VAR    @{TEST_API_KEYS}    scope=SUITE
 
+    # Borrow the donor's quota before the project is created: this lane runs the catalog suite
+    # directly, so the run-level setup would otherwise lower the donor only after project creation.
+    # The same refusal as the run-level setup applies, and must come before the donor is touched.
+    # This suite's own project is deleted at teardown even when KEEP_ADOPTED_PROJECTS keeps the
+    # shared ones: it is created fresh for each catalog pass, so there is nothing to reuse.
+    A donor is refused when the run keeps its projects
+    ${headroom_gpus}=    Evaluate    max(int($QUOTA_HEADROOM_GPU), int($MAX_GPU_COUNT))
+    Free Quota Headroom For Run    ${QUOTA_HEADROOM_PROJECT}    ${QUOTA_HEADROOM_CPU_MILLI}    ${QUOTA_HEADROOM_MEMORY_BYTES}    ${QUOTA_HEADROOM_STORAGE_BYTES}    ${headroom_gpus}
+
     # Create the project for testing
     A ready project "${catalog_project}" with user access exists
 
@@ -689,9 +706,9 @@ Undeploy all tracked AIM catalog services
 Cleanup AIM catalog testing
     [Documentation]    Suite teardown for AIM catalog testing.
     ...                Undeploys every remaining AIM and waits for its API resource and
-    ...                Kubernetes deployment to disappear, then deletes test projects.
-    ...                Cleans up only this suite's adopted catalog project, because standalone
-    ...                execution does not run the parent directory's Suite Teardown.
+    ...                Kubernetes deployment to disappear, then deletes created projects.
+    ...                Deletes only this suite's own adopted catalog project, never the
+    ...                run-scoped list, which its siblings are still using.
 
     Log    Cleaning up AIM catalog testing suite    INFO
     Undeploy all tracked AIM catalog services
@@ -711,9 +728,17 @@ Clean Up Catalog Project
     ...                reported by Robot as a failure of every test in the suite. DELETE has
     ...                already been issued by that point, so "unconfirmed" means the 404 did
     ...                not arrive within the timeout, not that the server refused. The ID is
-    ...                kept in tracking so a directory-level run still drains it — but a
-    ...                standalone run has no directory Suite Teardown, so there the WARN is
-    ...                the only signal and a genuinely failed delete needs external cleanup.
+    ...                kept in tracking, so the run-root Clean Up Adopted Projects still
+    ...                drains it — that teardown is installed on whatever the execution root
+    ...                is, so a standalone run reaches it too. The WARN names the project in
+    ...                case the retry there also fails.
+    ...
+    ...                Note the run-root Clean Up Adopted Projects DOES fail on an unconfirmed
+    ...                deletion. Not a contradiction — ownership differs. This keyword is a child
+    ...                suite's, scoped to the one project it adopted, where failing would report
+    ...                every test in this suite as failed over a leak it does not own. That one
+    ...                owns the whole run-scoped list, so an unremovable project is the run's own
+    ...                result and must be loud.
     ...
     ...                This does NOT generalize — "Undeploy all tracked AIM catalog services"
     ...                deliberately fails on incomplete deletion, since leaked GPU pods are
@@ -728,8 +753,8 @@ Clean Up Catalog Project
     # ${TEST_PROJECT_ID}. Setup takes the snapshot on the line AFTER
     # "A ready project ... exists" returns, so a setup failure inside that keyword - after
     # it created and tracked the project, while waiting for readiness or granting access -
-    # leaves the snapshot unset while the project exists. Standalone runs have no directory
-    # teardown to drain the tracking list, so without this fallback that project leaks.
+    # leaves the snapshot unset while the project exists. Nothing else in this suite would
+    # then delete it, so without this fallback that project outlives the suite.
     #
     # Both names are passed ESCAPED. Get Variable Value accepts either spelling, but its
     # documented contract is that the unescaped form works only when the variable already
@@ -746,10 +771,14 @@ Clean Up Catalog Project
         Log    Failed to delete catalog project ${catalog_project_id}: ${delete_error}    WARN
     END
 
+    # Confirmed means the project is gone AND its namespace and queues stayed absent: a queue the
+    # operator re-creates after the namespace is deleted must keep the project in adopted tracking,
+    # so the run-root Clean Up Adopted Projects settles it and fails loudly instead of running green.
+    @{catalog_ids}=    Create List    ${catalog_project_id}
     ${deletion_confirmed}=    Run Keyword And Return Status
-    ...    Wait Until Project Deleted    ${catalog_project_id}    timeout=1 min
+    ...    Confirm And Settle Project Deletion    ${catalog_ids}
     IF    not ${deletion_confirmed}
-        Log    Catalog project ${catalog_project_id} deletion not confirmed within 1 min; it stays in adopted tracking, which a directory-level run drains from its own Suite Teardown - a standalone run has none, so delete this project manually    WARN
+        Log    Catalog project ${catalog_project_id} deletion not confirmed or left resources behind; it stays in adopted tracking for the run-root Clean Up Adopted Projects teardown to retry - delete it manually if that also fails    WARN
     END
 
     # No early return when the list is absent: an unconfirmed deletion still has to be
@@ -761,6 +790,10 @@ Clean Up Catalog Project
     END
     ${remaining}=    Scoped Cleanup Result    ${adopted}    ${catalog_project_id}    ${deletion_confirmed}
     Set Global Variable    ${ADOPTED_PROJECT_IDS}    ${remaining}
+    # Not a shared fixture: a run that keeps its shared projects must still finish deleting this one.
+    IF    not ${deletion_confirmed}
+        Track Project Pending Deletion    ${catalog_project_id}
+    END
 
 # --- Business-layer keywords for aim_catalog_cleanup.robot ---
 # The regression suite drives "Undeploy all tracked AIM catalog services" directly as its
@@ -768,11 +801,19 @@ Clean Up Catalog Project
 # capture, already-404 setup, API/Kubernetes absence checks) is wrapped here so the test file
 # itself never calls a template, an API-layer keyword, or an inline dict lookup.
 
-A catalog AIM is deployed for cleanup testing
-    [Documentation]    Deploys a real AIM via the catalog deploy template, hiding the template's
-    ...    technical argument shape (image + requires_hf_token) behind a BDD-phrased Given step.
-    [Arguments]    ${docker_image}
-    Test Template: Deploy AIM Model    ${docker_image}    ${False}
+A small Ready catalog AIM is deployed for cleanup testing
+    [Documentation]    Picks the smallest Ready, non-gated catalog AIM and its profile together at
+    ...    runtime (the catalog differs per cluster, so no image name can be assumed) and deploys it via the catalog
+    ...    deploy template, hiding the template's technical argument shape behind a BDD-phrased
+    ...    Given step. Only images that fit ${MAX_GPU_COUNT} GPU(s), the quota the suite set up, are
+    ...    considered, and the profile is pinned at deploy so an image that also supports a larger
+    ...    footprint cannot be deployed on it. Fails listing the Ready images seen when
+    ...    none is usable.
+    ${aims}=    All Ready AIMs
+    ${profiles}=    All inference profiles
+    ${resource_name}    ${docker_image}    ${profile_name}    ${gpu_count}=    Get Smallest Deployable Aim Within Gpus
+    ...    ${aims}    ${profiles}    ${MAX_GPU_COUNT}
+    Test Template: Deploy AIM Model    ${docker_image}    ${False}    ${profile_name}
 
 The catalog AIM's predictor should be running in kubernetes
     [Documentation]    Bounded-polling precondition confirming the controller-created predictor
@@ -781,8 +822,10 @@ The catalog AIM's predictor should be running in kubernetes
     ...    aim-engine's controller to reconcile the predictor Deployment — so a one-shot check run
     ...    immediately afterward races that reconciliation. Without this precondition, a cleanup
     ...    test that never observed the predictor existing cannot prove its later absence means
-    ...    anything was actually cleaned up.
-    Wait Until Keyword Succeeds    2 min    5 sec
+    ...    anything was actually cleaned up. The controller creates the predictor only once the
+    ...    profile cache holds the model weights, and in a namespace that has not cached this
+    ...    model yet that is a full download, so the bound covers a cold cache.
+    Wait Until Keyword Succeeds    10 min    5 sec
     ...    AIM deployment should exist in kubernetes
 
 The deployed catalog AIM's Kubernetes name is captured
@@ -810,7 +853,7 @@ Predictor absence verification should fail while the predictor exists
     ...    this check without ever proving the leak-detection logic itself works. Requires "The
     ...    deployed catalog AIM's Kubernetes name is captured" to have run first.
     Run Keyword And Expect Error
-    ...    *The last error was: Deployment matching ${TEST_AIM_SERVICE_NAME}-*-predictor still exists in namespace *
+    ...    *The last error was: Predictor deployment for AIM ${TEST_AIM_SERVICE_NAME} still exists in namespace *
     ...    The predictor Deployment for the deployed catalog AIM should no longer exist in kubernetes
 
 The deployed catalog AIM should no longer exist in the API

@@ -31,7 +31,7 @@ type ControllerConfig struct {
 	GatewayName      string
 	GatewayNamespace string
 
-	// AIRouteHostname is the Host header value added to every AIGatewayRoute.
+	// AIRouteHostname is the hostname of every AIGatewayRoute.
 	// Required — without it the route matches all hostnames on the shared Gateway.
 	AIRouteHostname string
 	HealthPort      int

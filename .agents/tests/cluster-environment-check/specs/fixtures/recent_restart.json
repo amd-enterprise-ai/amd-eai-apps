@@ -1,0 +1,7 @@
+{
+  "get pods -n airm -o json": [
+    0,
+    "{\"items\": [{\"metadata\": {\"name\": \"airm-api-example\"}, \"status\": {\"phase\": \"Running\", \"containerStatuses\": [{\"name\": \"api\", \"ready\": true, \"restartCount\": 1, \"state\": {\"running\": {}}, \"lastState\": {\"terminated\": {\"reason\": \"Error\", \"exitCode\": 1, \"finishedAt\": \"__FIVE_MINUTES_AGO__\"}}}]}}]}",
+    ""
+  ]
+}

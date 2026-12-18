@@ -64,7 +64,7 @@ router = APIRouter(tags=["API Keys"])
 async def get_api_keys(
     query: QueryParam[ListApiKeysQuery],
     project: str = Depends(ensure_access_to_project),
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_session, scope="function"),
 ) -> ApiKeysList:
     paginated = await list_api_keys_for_namespace(session, project, page=query.page, page_size=query.page_size)
     return ApiKeysList(
@@ -108,7 +108,7 @@ async def create_api_key(
     api_key_in: ApiKeyCreate = Body(description="API key creation data"),
     project: str = Depends(ensure_access_to_project),
     user: str = Depends(get_user_email),
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_session, scope="function"),
     kube_client: KubernetesClient = Depends(get_kube_client),
     openbao_client: OpenBaoClient | None = Depends(get_openbao_client),
 ) -> ApiKeyWithFullKey:
@@ -138,7 +138,7 @@ async def create_api_key(
 async def get_api_key_details(
     api_key_id: UUID = Path(description="The ID of the API key"),
     project: str = Depends(ensure_access_to_project),
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_session, scope="function"),
     kube_client: KubernetesClient = Depends(get_kube_client),
 ) -> ApiKeyDetails:
     return await get_api_key_details_from_store(session, kube_client, project, api_key_id)
@@ -169,7 +169,7 @@ async def update_api_key_bindings(
     api_key_id: UUID = Path(description="The ID of the API key to update"),
     api_key_update: ApiKeyUpdate = Body(description="API key update data"),
     project: str = Depends(ensure_access_to_project),
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_session, scope="function"),
     kube_client: KubernetesClient = Depends(get_kube_client),
     openbao_client: OpenBaoClient | None = Depends(get_openbao_client),
 ) -> ApiKeyDetails:
@@ -199,7 +199,7 @@ async def update_api_key_bindings(
 async def delete_api_key(
     api_key_id: UUID = Path(description="The ID of the API key to delete"),
     project: str = Depends(ensure_access_to_project),
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_session, scope="function"),
     kube_client: KubernetesClient = Depends(get_kube_client),
     openbao_client: OpenBaoClient | None = Depends(get_openbao_client),
 ) -> None:
@@ -226,7 +226,7 @@ async def get_api_key_metrics_endpoint(
     api_key_id: UUID = Path(description="The ID of the API key"),
     time_range: MetricsTimeRange = Depends(),
     project: str = Depends(ensure_access_to_project),
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_session, scope="function"),
     prometheus_client: PrometheusConnect = Depends(get_prometheus_client),
 ) -> ApiKeyMetricsResponse:
     return await get_api_key_usage_metrics(

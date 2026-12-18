@@ -5,7 +5,7 @@
 import { NextRequest } from 'next/server';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { GET } from '@/app/api/projects/[project]/artifacts/route';
+import { GET, POST } from '@/app/api/projects/[project]/artifacts/route';
 
 const mockAuthenticateRoute = vi.fn();
 const mockHandleError = vi.fn();
@@ -38,6 +38,23 @@ describe('GET /api/projects/{project}/artifacts', () => {
     );
 
     await GET(request);
+
+    expect(mockProxyRequest).toHaveBeenCalledWith(
+      request,
+      `${API_SERVICE_URL}/v1/projects/my-project/artifacts`,
+      ACCESS_TOKEN,
+    );
+  });
+});
+
+describe('POST /api/projects/{project}/artifacts', () => {
+  it('proxies adapter creation to the backend', async () => {
+    const request = new NextRequest(
+      'http://localhost:3000/api/projects/my-project/artifacts',
+      { method: 'POST' },
+    );
+
+    await POST(request);
 
     expect(mockProxyRequest).toHaveBeenCalledWith(
       request,

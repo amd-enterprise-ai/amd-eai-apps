@@ -19,6 +19,7 @@ Resource            resources/airm_projects.resource
 Resource            resources/airm_secrets.resource
 
 Suite Teardown      Run Keywords    Clean Up All Created Custom Models    AND    Clean Up All Created Projects
+Test Tags           needs-aim-images    requires-base-image-family
 Test Setup          Open test browser
 Test Teardown       Close test browser
 
@@ -60,13 +61,14 @@ Deploying a custom model with a profile chosen in the drawer serves that profile
     [Documentation]    A user who picks one of the model's profiles in the deploy drawer and
     ...                submits should get a deployment serving that profile rather than the
     ...                model's Default.
-    [Tags]    ui    models    custom-models    deploy    profile    gpu
+    [Tags]    ui    models    custom-models    deploy    profile    requires-gpu    requires-gpu-unallocated:1
     [Teardown]    Clean up custom model deployment if present
 
     Given a ready project with user access exists
     And secret "minio-credentials-fetcher" is assigned to project
     And a ready custom model exists in the project
     And the model has another profile that is ready to serve
+    And the project has quota for the custom model's Default profile
     And user is logged in
     And project "${TEST_PROJECT}[name]" is selected
     And user is on the custom models tab
@@ -79,12 +81,29 @@ Deploying a custom model with a profile chosen in the drawer serves that profile
     And the deployment should serve the profile the user chose in the drawer
     And the deployed model "${deploy_name}" should describe the profile it runs
 
+A custom model deployed from a manifest naming it by its canonical id shows its details
+    [Documentation]    A deployment applied outside the workbench may name its model by the
+    ...                canonical id ("org/model") while pinning one of the model's profiles. The
+    ...                details page must still find the model the deployment serves and show
+    ...                the deployment, rather than reporting it as not found.
+    [Tags]    ui    models    custom-models    deploy    workloads    details
+    [Teardown]    Clean up hand-written deployment if present
+
+    Given a ready project with user access exists
+    And secret "minio-credentials-fetcher" is assigned to project
+    And a ready custom model exists in the project
+    And the custom model is deployed from a manifest that names it by its canonical id
+    And user is logged in
+    And test project is selected
+    When user is on AIM details page
+    Then AIM details should be rendered
+
 A deployed custom model can be chatted with from the chat page
     [Documentation]    A user who has a Ready custom model deployed and running can navigate
     ...                to the chat page for that deployment, send a message, and receive a
     ...                streamed response — confirming the inference endpoint is reachable
     ...                from the UI and the model processes input end-to-end.
-    [Tags]    ui    models    custom-models    deploy    chat    gpu
+    [Tags]    ui    models    custom-models    deploy    chat    requires-gpu    requires-gpu-unallocated:1
     [Teardown]    Clean up custom model deployment if present
 
     Given a ready project with user access exists
@@ -102,12 +121,13 @@ Deploying a custom model from the card and undeploying it from the Deployed Mode
     ...                and find the new deployment on the Deployed Models tab. Undeploying
     ...                it from there should show a confirmation modal, then a success toast,
     ...                and the entry should disappear from the list.
-    [Tags]    ui    models    custom-models    deploy    undeploy    gpu
+    [Tags]    ui    models    custom-models    deploy    undeploy    requires-gpu    requires-gpu-unallocated:1
     [Teardown]    Clean up custom model deployment if present
 
     Given a ready project with user access exists
     And secret "minio-credentials-fetcher" is assigned to project
     And a ready custom model exists in the project
+    And the project has quota for the custom model's Default profile
     And user is logged in
     And project "${TEST_PROJECT}[name]" is selected
     And user is on the custom models tab
@@ -129,7 +149,7 @@ Two deployments of one custom model are named by their distinct profiles in the 
     ...                everywhere a deployment is picked, so they can be told apart. Checks the
     ...                chat model selector, the API key creation deployment picker, and the
     ...                dashboard workloads table, and asserts each profile's label independently.
-    [Tags]    ui    models    custom-models    deploy    profile    chat    api-keys    dashboard    gpu
+    [Tags]    ui    models    custom-models    deploy    profile    chat    api-keys    dashboard    requires-gpu    requires-gpu-total:2    requires-gpu-unallocated:2
     [Teardown]    Clean up custom model deployment if present
 
     Given a ready project with user access exists

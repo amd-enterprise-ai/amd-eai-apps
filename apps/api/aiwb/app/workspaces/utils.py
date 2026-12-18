@@ -62,6 +62,20 @@ def pin_workspace_route_hostname(manifest: str) -> str:
     return yaml.safe_dump_all(docs, sort_keys=False, default_flow_style=False, explicit_start=True)
 
 
+def drop_http_routes(manifest: str) -> str:
+    """Remove HTTPRoute documents from a rendered manifest.
+
+    Used when routing is switched off: the workspace stays reachable at its in-cluster address
+    and nothing publishes it through the gateway. Returns the manifest unchanged when it holds
+    no HTTPRoute.
+    """
+    docs = [doc for doc in yaml.safe_load_all(manifest) if doc is not None]
+    kept = [doc for doc in docs if not (isinstance(doc, dict) and doc.get("kind") == _HTTPROUTE_KIND)]
+    if len(kept) == len(docs):
+        return manifest
+    return yaml.safe_dump_all(kept, sort_keys=False, default_flow_style=False, explicit_start=True)
+
+
 async def check_workspace_availability_per_namespace(
     session: AsyncSession, namespace: str, workspace_type: WorkspaceType, creator_email: str
 ) -> bool:

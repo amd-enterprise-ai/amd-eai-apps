@@ -18,6 +18,7 @@ import { deleteWorkload } from '@/services/app';
 import { ClusterWorkloadsTable } from '@/components/features/clusters';
 
 import wrapper from '@/__tests__/ProviderWrapper';
+import { WorkloadStatus } from '@/types/enums/workloads';
 
 const generateClusterWorkloadsMetrics = (
   n: number,
@@ -292,5 +293,66 @@ describe('ClusterWorkloadsTable', () => {
       expect(vi.mocked(deleteWorkload)).toHaveBeenCalled();
       expect(vi.mocked(deleteWorkload).mock.calls[0][0]).toBe('metric1');
     });
+  });
+
+  it('renders fallback values when created date or project mapping is missing', async () => {
+    vi.mocked(fetchClusterWorkloadsMetrics).mockResolvedValueOnce({
+      data: [
+        {
+          ...generateClusterWorkloadsMetrics(1)[0],
+          createdAt: undefined,
+          projectId: 'missing-project-id',
+        },
+      ],
+      pagination: {
+        total: 1,
+        page: 1,
+        pageSize: 10,
+      },
+    } as any);
+    vi.mocked(getClusterProjects).mockResolvedValueOnce({
+      data: [],
+    } as any);
+
+    await act(() => {
+      render(<ClusterWorkloadsTable clusterId="cluster1" />, { wrapper });
+    });
+
+    await waitFor(() => {
+      expect(screen.getAllByText('-').length).toBeGreaterThan(0);
+    });
+  });
+
+  it('does not show delete action for workloads in deleted state', async () => {
+    vi.mocked(fetchClusterWorkloadsMetrics).mockResolvedValueOnce({
+      data: [
+        {
+          ...generateClusterWorkloadsMetrics(1)[0],
+          status: WorkloadStatus.DELETED,
+        },
+      ],
+      pagination: {
+        total: 1,
+        page: 1,
+        pageSize: 10,
+      },
+    } as any);
+
+    await act(() => {
+      render(<ClusterWorkloadsTable clusterId="cluster1" />, { wrapper });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('Test Workload 1')).toBeInTheDocument();
+    });
+
+    await act(() => {
+      const dropDowns = screen.getAllByLabelText('list.actions.label');
+      fireEvent.click(dropDowns[0]);
+    });
+
+    expect(
+      screen.queryByText('list.workloads.actions.delete.title'),
+    ).not.toBeInTheDocument();
   });
 });

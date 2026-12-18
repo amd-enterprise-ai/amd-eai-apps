@@ -1,0 +1,16 @@
+{
+  "get volumes.longhorn.io -A -o json": {
+    "sequence": [
+      [
+        0,
+        "{\"items\": [{\"metadata\": {\"name\": \"fresh\"}, \"status\": {\"robustness\": \"unknown\", \"state\": \"attached\", \"kubernetesStatus\": {\"namespace\": \"demo\"}}}]}",
+        ""
+      ],
+      [
+        0,
+        "{\"items\": [{\"metadata\": {\"name\": \"fresh\"}, \"status\": {\"robustness\": \"unknown\", \"state\": \"attached\", \"kubernetesStatus\": {\"namespace\": \"demo\"}}}]}",
+        ""
+      ]
+    ]
+  }
+}

@@ -6,6 +6,7 @@ package workloads
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	agent "github.com/silogen/agent/internal/common"
@@ -13,6 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -242,4 +244,20 @@ func TestCleanup_PreservesOtherFinalizers(t *testing.T) {
 	updated, err := dynamicClient.Resource(gvr).Namespace("managed-ns").Get(context.Background(), "test-dep", metav1.GetOptions{})
 	require.NoError(t, err)
 	assert.Equal(t, []string{otherFinalizer}, updated.GetFinalizers())
+}
+
+type failingMapper struct {
+	apimeta.RESTMapper
+}
+
+func (failingMapper) RESTMapping(schema.GroupKind, ...string) (*apimeta.RESTMapping, error) {
+	return nil, errors.New("discovery unavailable")
+}
+
+func TestStripFinalizersInNamespace_DiscoveryFailureIsAnError(t *testing.T) {
+	dynamicClient := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+
+	err := StripFinalizersInNamespace(context.Background(), failingMapper{}, dynamicClient, zap.New(), "managed-ns", false, true)
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "discovery unavailable")
 }

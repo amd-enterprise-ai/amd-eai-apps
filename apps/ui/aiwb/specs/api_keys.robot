@@ -23,7 +23,7 @@ Resource            resources/airm_projects.resource
 Resource            resources/aims/api_keys.resource
 
 Suite Setup         Initialize API Key Suite
-Suite Teardown      Clean Up All Created Projects
+Suite Teardown      Run Keywords    AIM deployments created by this suite are removed    AND    Clean Up All Created Projects
 Test Setup          Open test browser
 Test Teardown       Close test browser
 
@@ -107,10 +107,10 @@ Edit API key drawer shows linked model deployments
     [Documentation]    Verify that the Edit API Key drawer correctly shows the model
     ...                deployments already associated with the key, without requiring
     ...                the user to reopen the drawer.
-    [Tags]    ui    api-keys    edit    gpu
+    [Tags]    ui    api-keys    edit    requires-gpu    needs-aim-images    requires-gpu-unallocated:1
 
     Given a ready project with user access exists
-    And project quota is set to    gpu_count=2    cpu_milli_cores=8000    memory_bytes=68719476736
+    And the project has GPU quota available
     And an AIM model is running with api key
     And user is logged in
     And project "${TEST_PROJECT}[name]" is selected
@@ -118,14 +118,31 @@ Edit API key drawer shows linked model deployments
     When user opens edit drawer for API key "${TEST_API_KEY}[displayName]"
     Then edit drawer should show linked deployment "${TEST_AIM_NAME}"
 
+Edit drawer keeps an API key's access when deployments cannot be read
+    [Documentation]    When the gateway sheds load, the edit drawer must say it could not load
+    ...                model deployments and refuse to save, so the key keeps its access
+    ...                rather than being silently unlinked from every deployment.
+    [Tags]    ui    api-keys    edit    errors    requires-gpu    needs-aim-images    requires-gpu-unallocated:1
+
+    Given a ready project with user access exists
+    And the project has GPU quota available
+    And an AIM model is running with api key
+    And the project's deployments cannot be read
+    And user is logged in
+    And project "${TEST_PROJECT}[name]" is selected
+    And user is on API keys page
+    When user opens edit drawer for API key "${TEST_API_KEY}[displayName]"
+    Then edit drawer should refuse to save because deployments could not be loaded
+    And Api key should be bound to the AIM
+
 Deselecting all model deployments in edit drawer clears API key access
     [Documentation]    Verify that removing every linked model deployment from an API key
     ...                through the edit drawer clears its access, both in the UI and via
     ...                the underlying API bindings.
-    [Tags]    ui    api-keys    edit    gpu
+    [Tags]    ui    api-keys    edit    requires-gpu    needs-aim-images    requires-gpu-unallocated:1
 
     Given a ready project with user access exists
-    And project quota is set to    gpu_count=2    cpu_milli_cores=8000    memory_bytes=68719476736
+    And the project has GPU quota available
     And an AIM model is running with api key
     And user is logged in
     And project "${TEST_PROJECT}[name]" is selected
@@ -141,10 +158,10 @@ Deselecting one of several model deployments in edit drawer keeps the others lin
     [Documentation]    Verify that removing one of several linked model deployments from an
     ...                API key through the edit drawer keeps the remaining deployments linked,
     ...                both in the UI and via the underlying API bindings.
-    [Tags]    ui    api-keys    edit    gpu
+    [Tags]    ui    api-keys    edit    requires-gpu    requires-gpu-total:2    needs-aim-images    requires-gpu-unallocated:2
 
     Given a ready project with user access exists
-    And project quota is set to    gpu_count=2    cpu_milli_cores=8000    memory_bytes=68719476736
+    And the project has GPU quota available
     And an AIM model is running with api key
     And a second AIM model is running
     And the API key is also linked to the second AIM model

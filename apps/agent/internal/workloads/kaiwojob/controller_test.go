@@ -13,6 +13,7 @@ import (
 	agent "github.com/silogen/agent/internal/common"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -34,6 +35,7 @@ func setupReconciler(objs ...client.Object) *Reconciler {
 
 func setupReconcilerWithPublisher(publisher messaging.MessagePublisher, objs ...client.Object) *Reconciler {
 	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
 	_ = kaiwov1alpha1.AddToScheme(scheme)
 
 	fakeClient := fake.NewClientBuilder().

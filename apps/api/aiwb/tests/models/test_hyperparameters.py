@@ -13,6 +13,7 @@ from app.models.hyperparameters import (
     LEARNING_RATE_PATH,
     LORA_PEFT_KEYS,
     merge_helm_values,
+    resolve_effective_hyperparameters,
     resolve_hyperparameters,
 )
 from app.models.schemas import LoraHyperparameters, TrainingType
@@ -203,6 +204,34 @@ def test_resolve_reports_a_null_batch_size_for_the_shipped_chart_layering() -> N
     resolved = resolve_hyperparameters(merge_helm_values([CHART_SIGNATURE, make_recipe()]))
 
     assert resolved.batch_size is None
+
+
+def test_resolve_effective_hyperparameters_uses_the_chart_batch_size_default() -> None:
+    """The chart replaces an unset batch size with finetuningGpus at render time."""
+    values = merge_helm_values([CHART_SIGNATURE, make_recipe()])
+
+    assert resolve_effective_hyperparameters(values).batch_size == 1
+
+
+def test_resolve_effective_hyperparameters_keeps_the_recipe_batch_size() -> None:
+    values = merge_helm_values([CHART_SIGNATURE, make_recipe(batchsize_conf={"total_train_batch_size": 8})])
+
+    assert resolve_effective_hyperparameters(values).batch_size == 8
+
+
+def test_resolve_effective_hyperparameters_keeps_batch_size_null_without_gpu_count() -> None:
+    values = merge_helm_values(
+        [
+            CHART_SIGNATURE,
+            {
+                "finetuning_config": {
+                    "batchsize_conf": {"total_train_batch_size": None},
+                },
+            },
+        ]
+    )
+
+    assert resolve_effective_hyperparameters(values).batch_size is None
 
 
 def test_resolve_falls_back_to_the_chart_signature_for_values_a_recipe_omits() -> None:

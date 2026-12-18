@@ -65,7 +65,7 @@ Create team member API session
     ${base_url}=    Service API Endpoint    airm
 
     ${token}=    Get Team Member Api Token
-    ${username}=    Get Team Member Username
+    ${username}=    APICredentials.Get Team Member Username
     Log    Creating team member API session for ${username}    INFO
 
     &{headers}=    Create Dictionary
@@ -188,7 +188,7 @@ Add team member to project
     ...    afterwards so its JWT picks up the new group membership claim.
     [Arguments]    ${project_id}
 
-    ${tm_username}=    Get Team Member Username
+    ${tm_username}=    APICredentials.Get Team Member Username
     Log    Adding team member ${tm_username} to project ${project_id}    INFO
 
     # Find the team member user ID from the admin users list

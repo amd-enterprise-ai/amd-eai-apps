@@ -28,6 +28,8 @@ import { DropdownActionItem, DropdownItemHint } from './types';
 interface ActionsDropdownProps {
   actions: DropdownActionItem[];
   isDisabled?: boolean;
+  /** Lets a caller load a menu's content only once it is opened. */
+  onOpenChange?: (isOpen: boolean) => void;
   children?: ReactNode;
 }
 
@@ -87,6 +89,7 @@ const renderItem =
         <DropdownSection
           key={action.key}
           title={action.label}
+          showDivider={action.showDivider}
           data-testid={`section-${action.key}`}
         >
           {(action.actions ?? []).map(renderItem(ctx))}
@@ -122,6 +125,7 @@ const renderItem =
       <DropdownItem
         key={action.key}
         {...itemProps}
+        endContent={action.endContent}
         showDivider={action.showDivider}
       >
         {action.label}
@@ -138,6 +142,7 @@ const renderItem =
 export const ActionsDropdown = ({
   actions,
   isDisabled,
+  onOpenChange,
   children,
 }: ActionsDropdownProps) => {
   const { t } = useTranslation('sharedComponents');
@@ -170,7 +175,7 @@ export const ActionsDropdown = ({
     />
   );
   return (
-    <Dropdown isDisabled={isDisabled}>
+    <Dropdown isDisabled={isDisabled} onOpenChange={onOpenChange}>
       <DropdownTrigger>{children ?? defaultTrigger}</DropdownTrigger>
       {hints.length > 0 ? (
         <Tooltip content={<HintList hints={hints} />}>{menu}</Tooltip>

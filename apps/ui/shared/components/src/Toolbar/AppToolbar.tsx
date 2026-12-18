@@ -21,8 +21,10 @@ import { UserMenu } from '../Navigation/UserMenu';
 interface AppBarProps {
   pageBreadcrumb?: PageBreadcrumbs;
   endContent?: React.ReactNode;
+  /** Rendered between the documentation button and the user menu. */
+  actionsContent?: React.ReactNode;
   additionalMenuItems?: CollectionElement<object>;
-  documentationHref?: string;
+  documentationHref: string;
   isMobileMenuOpen: boolean;
   onMobileMenuOpenChange: () => void;
 }
@@ -30,6 +32,7 @@ interface AppBarProps {
 export const AppBar: React.FC<AppBarProps> = ({
   pageBreadcrumb,
   endContent,
+  actionsContent,
   additionalMenuItems,
   documentationHref,
   isMobileMenuOpen,
@@ -96,17 +99,16 @@ export const AppBar: React.FC<AppBarProps> = ({
       <div className="flex gap-3 md:gap-6 items-center">
         {endContent && <div>{endContent}</div>}
 
-        {documentationHref && (
-          <Button
-            isExternal
-            variant="outline"
-            size="sm"
-            href={documentationHref}
-            endContent={<IconExternalLink size="14" stroke="2" />}
-          >
-            {tShared('links.documentation')}
-          </Button>
-        )}
+        <Button
+          isExternal
+          variant="outline"
+          size="sm"
+          href={documentationHref}
+          endContent={<IconExternalLink size="14" stroke="2" />}
+        >
+          {tShared('links.documentation')}
+        </Button>
+        {actionsContent}
         <UserMenu additionalMenuItems={additionalMenuItems} />
       </div>
     </div>

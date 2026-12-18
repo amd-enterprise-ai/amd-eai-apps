@@ -4,26 +4,44 @@
 
 """Tests for aims gateway layer - K8s interaction functions."""
 
+import ast
 import asyncio
-from datetime import UTC, datetime
+import inspect
+import json
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
+from aiohttp import ClientConnectorError
 from kubernetes_asyncio.client import ApiException
+from multidict import CIMultiDict
 
-from api_common.exceptions import ConflictException, ExternalServiceError
+import app.aims.gateway
+from api_common.exceptions import (
+    ConflictException,
+    ExternalServiceError,
+    InconsistentStateException,
+    ValidationException,
+)
 from app.aims.constants import (
     AIM_COND_HTTP_ROUTE_READY,
     AIM_COND_INFERENCE_SERVICE_READY,
+    AIM_MODEL_PLURAL,
+    AIM_SERVICE_PLURAL,
     FINE_TUNED_LABEL,
     NAMESPACE_AIM_MODEL_LABEL,
 )
-from app.aims.crds import AIMModelResource, ResolvedRef
+from app.aims.crds import AIMModelResource, AIMServiceResource, ResolvedRef
 from app.aims.enums import AIMModelStatus, AIMServiceStatus
 from app.aims.gateway import (
+    _LIST_RETRY_JITTER_SECONDS,
+    _create_aim_service_object,
     _get_aims_by_name,
     _get_httproutes_for_aim_services,
+    _k8s_failure,
     aim_service_has_capability,
     create_aim_model,
     create_aim_profile_set,
@@ -38,11 +56,13 @@ from app.aims.gateway import (
     get_aim_by_name,
     get_aim_cluster_profile_by_name,
     get_aim_model,
+    get_aim_model_with_resource_version,
     get_aim_profile_by_name,
     get_aim_profile_set_by_name,
     get_aim_service_by_id,
     list_aim_artifact_source_uris,
     list_aim_artifacts_by_label_selector,
+    list_aim_cluster_models,
     list_aim_cluster_profiles_by_aim_ids,
     list_aim_models,
     list_aim_profile_sets_for_model,
@@ -56,8 +76,11 @@ from app.aims.gateway import (
     patch_aim_profile_set,
     patch_aim_service_spec,
 )
-from app.aims.schemas import AIMDeployRequest
+from app.aims.schemas import AIMDeployRequest, AIMServiceResponse
+from app.custom_models.constants import CAPABILITY_ANNOTATION, SOURCE_TAGS_ANNOTATION
 from app.inference.enums import InferenceCapability
+from app.workloads.constants import MODEL_SOURCE_TYPE_LABEL
+from app.workloads.enums import ModelSourceType
 from tests.factory import (
     make_aim_cluster_model,
     make_aim_cluster_profile,
@@ -92,6 +115,46 @@ def _pods_result(*pods: MagicMock) -> MagicMock:
     result = MagicMock()
     result.items = list(pods)
     return result
+
+
+_FROZEN_JITTER = 0.125
+
+
+@pytest.fixture
+def frozen_jitter() -> Iterator[None]:
+    """Freeze the retry's jitter so a wait can be asserted exactly.
+
+    Jitter turns every wait into a range, and a range hides changes to the schedule inside it: a
+    base delay moved from 0.5 to 0.6 still lands in [0.5, 0.75), so an assertion on the window
+    catches that regression only when the random draw happens to be small. Freezing the random
+    component restores exact equality here, and the spread is proved separately by
+    ``test_list_aims_does_not_retry_in_lockstep_when_the_server_names_a_delay``, which does not
+    use this fixture.
+    """
+    with patch("app.aims.gateway.random.uniform", return_value=_FROZEN_JITTER):
+        yield
+
+
+def _assert_waits(sleep: AsyncMock, *bases: float) -> None:
+    """Assert the exact waits taken, given the frozen jitter of the ``frozen_jitter`` fixture."""
+    delays = [call.args[0] for call in sleep.await_args_list]
+    assert delays == [base + _FROZEN_JITTER for base in bases]
+
+
+def _retry_after_response(value: object) -> MagicMock:
+    """A shed-load HTTP response carrying the API server's Retry-After hint.
+
+    Headers are a ``CIMultiDict``, matching the ``CIMultiDictProxy`` the real client puts on
+    ``ApiException.headers``. A plain dict would be case-sensitive, so a test could only ever
+    send the exact spelling the code happens to read — and HTTP/2 lowercases every field name,
+    which is the spelling a real API server sends.
+    """
+    resp = MagicMock()
+    resp.status = 429
+    resp.reason = "Too Many Requests"
+    resp.data = b""
+    resp.getheaders.return_value = CIMultiDict({"Retry-After": str(value)})
+    return resp
 
 
 @pytest.fixture
@@ -140,11 +203,366 @@ async def test_list_aims_with_status_filter(kube_client: MagicMock) -> None:
 
 
 @pytest.mark.asyncio
-async def test_list_aims_crd_not_found(kube_client: MagicMock) -> None:
-    """Test returns empty when CRD not found."""
-    with patch("app.aims.gateway.get_resource_version", return_value=None):
+async def test_list_aims_propagates_api_errors(kube_client: MagicMock) -> None:
+    """A catalog that cannot be read must not be reported as a catalog with no models.
+
+    The two are indistinguishable to every caller, so swallowing the failure as an empty list
+    answers 200 with an empty catalog and sends the reader looking for missing models instead of
+    the failed read.
+    """
+    kube_client.custom_objects.list_cluster_custom_object.side_effect = ApiException(
+        status=403,
+        reason="Forbidden",
+    )
+
+    with pytest.raises(ExternalServiceError, match="Forbidden"):
+        await list_aims(kube_client)
+
+
+@pytest.mark.asyncio
+async def test_list_aims_propagates_a_404_rather_than_reporting_no_models(kube_client: MagicMock) -> None:
+    """A 404 is a fault on any cluster running AIWB, not a cluster that simply has no models.
+
+    It is tempting to read a LIST 404 as "this resource type is not served, so there are none",
+    the way the single-object getters treat a definite 404. It does not hold here. The AIWB chart
+    always creates an `AIMClusterRuntimeConfig`, so `helm install aiwb` fails unless the AIM CRDs
+    exist (helm/INSTALL.md): a cluster running this code always has them. These calls are also
+    pinned to one API version, so a 404 can mean the CRD serves a different version - a skewed or
+    partially upgraded install, whose catalog is unknown rather than empty.
+
+    Answering `[]` would tell a user with a broken or skewed AIM install that they have no models.
+    """
+    kube_client.custom_objects.list_cluster_custom_object.side_effect = ApiException(
+        status=404,
+        reason="Not Found",
+    )
+
+    with pytest.raises(ExternalServiceError, match="Not Found"):
+        await list_aims(kube_client)
+
+
+@pytest.mark.asyncio
+async def test_list_aims_skips_unparsable_items(kube_client: MagicMock) -> None:
+    """One malformed catalog entry must not hide every other model."""
+    aim = make_aim_cluster_model(name="good")
+    kube_client.custom_objects.list_cluster_custom_object.return_value = {
+        "items": [{"metadata": None}, aim.model_dump(by_alias=True)]
+    }
+
+    result = await list_aims(kube_client)
+
+    assert [a.metadata.name for a in result] == ["good"]
+
+
+@pytest.mark.asyncio
+async def test_list_aims_retries_while_the_api_server_sheds_load(kube_client: MagicMock) -> None:
+    """A 429 is the API server asking us to come back, so the catalog is still served.
+
+    Under API Priority and Fairness a cluster-scoped catalog LIST is among the first requests
+    shed, and a momentary queue reached users as a 502 or an empty catalog.
+    """
+    aim = make_aim_cluster_model(name="llama3-8b")
+    kube_client.custom_objects.list_cluster_custom_object.side_effect = [
+        ApiException(status=429, reason="Too Many Requests"),
+        {"items": [aim.model_dump(by_alias=True)]},
+    ]
+
+    with patch("app.aims.gateway.asyncio.sleep", new=AsyncMock()) as sleep:
         result = await list_aims(kube_client)
-    assert result == []
+
+    assert [a.metadata.name for a in result] == ["llama3-8b"]
+    sleep.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_list_aims_honours_retry_after(kube_client: MagicMock, frozen_jitter: None) -> None:
+    """The API server's own Retry-After is obeyed rather than a guessed backoff."""
+    aim = make_aim_cluster_model()
+    kube_client.custom_objects.list_cluster_custom_object.side_effect = [
+        ApiException(status=429, reason="Too Many Requests", http_resp=_retry_after_response(3)),
+        {"items": [aim.model_dump(by_alias=True)]},
+    ]
+
+    with patch("app.aims.gateway.asyncio.sleep", new=AsyncMock()) as sleep:
+        await list_aims(kube_client)
+
+    _assert_waits(sleep, 3.0)
+
+
+@pytest.mark.asyncio
+async def test_list_aims_never_waits_a_negative_time(kube_client: MagicMock) -> None:
+    """A negative Retry-After must not become a negative sleep.
+
+    The API server is trusted but not infallible, and a negative sleep is a silent no-wait that
+    hammers a cluster already shedding load.
+    """
+    aim = make_aim_cluster_model()
+    response = _retry_after_response(0)
+    response.getheaders.return_value = CIMultiDict({"Retry-After": "-5"})
+    kube_client.custom_objects.list_cluster_custom_object.side_effect = [
+        ApiException(status=429, reason="Too Many Requests", http_resp=response),
+        {"items": [aim.model_dump(by_alias=True)]},
+    ]
+
+    with patch("app.aims.gateway.asyncio.sleep", new=AsyncMock()) as sleep:
+        await list_aims(kube_client)
+
+    sleep.assert_awaited_once()
+    assert sleep.await_args_list[0].args[0] >= 0
+
+
+@pytest.mark.asyncio
+async def test_list_aims_honours_an_immediate_retry_after(kube_client: MagicMock, frozen_jitter: None) -> None:
+    """Retry-After: 0 means "come straight back", not "say nothing" — so it is obeyed, not replaced."""
+    aim = make_aim_cluster_model()
+    kube_client.custom_objects.list_cluster_custom_object.side_effect = [
+        ApiException(status=429, reason="Too Many Requests", http_resp=_retry_after_response(0)),
+        {"items": [aim.model_dump(by_alias=True)]},
+    ]
+
+    with patch("app.aims.gateway.asyncio.sleep", new=AsyncMock()) as sleep:
+        await list_aims(kube_client)
+
+    _assert_waits(sleep, 0.0)
+
+
+@pytest.mark.asyncio
+async def test_list_aims_caps_an_outsized_retry_after(kube_client: MagicMock) -> None:
+    """A huge Retry-After must not hold a request handler open past any client's patience."""
+    aim = make_aim_cluster_model()
+    kube_client.custom_objects.list_cluster_custom_object.side_effect = [
+        ApiException(status=429, reason="Too Many Requests", http_resp=_retry_after_response(3600)),
+        {"items": [aim.model_dump(by_alias=True)]},
+    ]
+
+    with patch("app.aims.gateway.asyncio.sleep", new=AsyncMock()) as sleep:
+        await list_aims(kube_client)
+
+    sleep.assert_awaited_once()
+    assert sleep.await_args_list[0].args[0] <= 5
+
+
+@pytest.mark.asyncio
+async def test_list_aims_reports_a_transport_failure_as_an_external_service_error(
+    kube_client: MagicMock,
+) -> None:
+    """A dropped connection is a failed catalog read, not an unexplained 500.
+
+    Transport faults never reach ApiException, so without this they escape the gateway layer raw
+    and the caller cannot tell a broken cluster read from a bug in AIWB.
+    """
+    kube_client.custom_objects.list_cluster_custom_object.side_effect = OSError("connection reset")
+
+    with pytest.raises(ExternalServiceError, match="connection reset"):
+        await list_aims(kube_client)
+
+
+@pytest.mark.asyncio
+async def test_list_aim_cluster_models_retries_while_the_api_server_sheds_load(kube_client: MagicMock) -> None:
+    """The raw catalog reader is the same shed-prone LIST and must survive it too.
+
+    Its callers in the custom-model and cluster services pass raise_on_error=True, so without the
+    retry a momentary 429 fails a user-facing request on a cluster that is merely busy.
+    """
+    kube_client.custom_objects.list_cluster_custom_object.side_effect = [
+        ApiException(status=429, reason="Too Many Requests"),
+        {"items": [{"metadata": {"name": "llama"}}]},
+    ]
+
+    with patch("app.aims.gateway.asyncio.sleep", new=AsyncMock()):
+        result = await list_aim_cluster_models(kube_client, raise_on_error=True)
+
+    assert [item["metadata"]["name"] for item in result] == ["llama"]
+
+
+@pytest.mark.asyncio
+async def test_list_aim_cluster_models_still_honours_raise_on_error(kube_client: MagicMock) -> None:
+    """Retrying must not quietly convert a persistent failure into the empty-list default.
+
+    The raised type is `ExternalServiceError`, not the raw `ApiException`: a bare re-raise reaches
+    a handler registered for the synchronous kubernetes client's exception class, not this
+    asynchronous one, so it falls through to the catch-all and surfaces as an opaque 500 instead
+    of the documented 502.
+    """
+    kube_client.custom_objects.list_cluster_custom_object.side_effect = ApiException(
+        status=429,
+        reason="Too Many Requests",
+    )
+
+    with patch("app.aims.gateway.asyncio.sleep", new=AsyncMock()):
+        with pytest.raises(ExternalServiceError):
+            await list_aim_cluster_models(kube_client, raise_on_error=True)
+
+        assert await list_aim_cluster_models(kube_client) == []
+
+
+@pytest.mark.asyncio
+async def test_list_aims_gives_up_on_a_persistently_shedding_api_server(kube_client: MagicMock) -> None:
+    """Retrying is bounded: a cluster that keeps shedding is reported, not waited on forever.
+
+    The attempt count is asserted, not just the eventual failure. With the 5s per-wait clamp an
+    accidentally raised bound would ship green and hold a request open for as long as it takes.
+    """
+    kube_client.custom_objects.list_cluster_custom_object.side_effect = ApiException(
+        status=429,
+        reason="Too Many Requests",
+    )
+
+    with patch("app.aims.gateway.asyncio.sleep", new=AsyncMock()):
+        with pytest.raises(ExternalServiceError, match="Too Many Requests"):
+            await list_aims(kube_client)
+
+    assert kube_client.custom_objects.list_cluster_custom_object.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_list_aims_backs_off_exponentially_when_the_server_names_no_delay(
+    kube_client: MagicMock,
+    frozen_jitter: None,
+) -> None:
+    """Without Retry-After the waits grow, rather than hammering at a fixed interval.
+
+    Pins the base delay and the doubling together: a cluster shedding load is helped by backing
+    off and hurt by a constant retry rate, and neither half is visible from the eventual result.
+    """
+    aim = make_aim_cluster_model()
+    kube_client.custom_objects.list_cluster_custom_object.side_effect = [
+        ApiException(status=429, reason="Too Many Requests"),
+        ApiException(status=429, reason="Too Many Requests"),
+        {"items": [aim.model_dump(by_alias=True)]},
+    ]
+
+    with patch("app.aims.gateway.asyncio.sleep", new=AsyncMock()) as sleep:
+        await list_aims(kube_client)
+
+    _assert_waits(sleep, 0.5, 1.0)
+
+
+@pytest.mark.asyncio
+async def test_list_aims_does_not_retry_in_lockstep_when_the_server_names_a_delay(
+    kube_client: MagicMock,
+) -> None:
+    """Concurrent readers handed the same Retry-After must not all retry at the same instant.
+
+    The profile listings fan out one LIST per AIM, so a single shed response reaches every call
+    in the fan-out with an identical delay. Without jitter they resume together and re-create the
+    burst the server asked them to stop. The window assertions elsewhere would all still pass
+    with the jitter fixed at zero; only spread proves it is there.
+    """
+    aim = make_aim_cluster_model()
+    delays = []
+    for _ in range(20):
+        kube_client.custom_objects.list_cluster_custom_object.side_effect = [
+            ApiException(status=429, reason="Too Many Requests", http_resp=_retry_after_response(3)),
+            {"items": [aim.model_dump(by_alias=True)]},
+        ]
+        with patch("app.aims.gateway.asyncio.sleep", new=AsyncMock()) as sleep:
+            await list_aims(kube_client)
+        delays.append(sleep.await_args_list[0].args[0])
+
+    assert len(set(delays)) > 1, f"every retry waited exactly {delays[0]}s"
+    assert all(3.0 <= d < 3.0 + _LIST_RETRY_JITTER_SECONDS for d in delays)
+
+
+@pytest.mark.asyncio
+async def test_list_aims_honours_an_http_date_retry_after(kube_client: MagicMock, frozen_jitter: None) -> None:
+    """RFC 9110 allows Retry-After as an HTTP-date, and the API server may send that form.
+
+    Read as delay-seconds only, a date silently fell through to backoff — obeying a guess while
+    the server had named a time.
+
+    The clock is frozen rather than bounded by a window. An HTTP-date carries whole seconds, so
+    formatting one from ``now`` truncates up to a microsecond short of the intended offset and a
+    real-clock window has to absorb that: measured over 200 runs, a window bounded at 2.0 cleared
+    it by 112 microseconds in the worst case. Freezing makes the expected wait exact, so the
+    assertion pins the parse instead of tolerating it.
+    """
+    aim = make_aim_cluster_model()
+    frozen_now = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
+    response = _retry_after_response(0)
+    response.getheaders.return_value = CIMultiDict(
+        # Lowercased, as HTTP/2 requires and a real API server sends.
+        {"retry-after": format_datetime(frozen_now + timedelta(seconds=3), usegmt=True)}
+    )
+    kube_client.custom_objects.list_cluster_custom_object.side_effect = [
+        ApiException(status=429, reason="Too Many Requests", http_resp=response),
+        {"items": [aim.model_dump(by_alias=True)]},
+    ]
+
+    with (
+        patch("app.aims.gateway.datetime") as frozen_clock,
+        patch("app.aims.gateway.asyncio.sleep", new=AsyncMock()) as sleep,
+    ):
+        frozen_clock.now.return_value = frozen_now
+        await list_aims(kube_client)
+
+    # The server named a time three seconds out, so that is the wait. Backoff on a first attempt
+    # is 0.5s and cannot land in this window, which is what makes it a test of the date parse
+    # rather than of the clock.
+    _assert_waits(sleep, 3.0)
+
+
+@pytest.mark.asyncio
+async def test_list_aims_does_not_swallow_an_unexpected_parse_failure(kube_client: MagicMock) -> None:
+    """Only a parse failure is skipped. Anything else is a bug, and bugs must not look like data.
+
+    The per-item guard narrowed to ValidationError precisely so an unexpected error surfaces
+    instead of quietly shrinking the catalog by one model.
+    """
+    aim = make_aim_cluster_model()
+    kube_client.custom_objects.list_cluster_custom_object.return_value = {"items": [aim.model_dump(by_alias=True)]}
+
+    with patch.object(AIMModelResource, "model_validate", side_effect=RuntimeError("boom")):
+        with pytest.raises(RuntimeError, match="boom"):
+            await list_aims(kube_client)
+
+
+@pytest.mark.asyncio
+async def test_list_aims_does_not_retry_a_permanent_refusal(kube_client: MagicMock) -> None:
+    """A 403 will not improve by asking again, so it is surfaced immediately."""
+    kube_client.custom_objects.list_cluster_custom_object.side_effect = ApiException(
+        status=403,
+        reason="Forbidden",
+    )
+
+    with pytest.raises(ExternalServiceError):
+        await list_aims(kube_client)
+
+    assert kube_client.custom_objects.list_cluster_custom_object.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_list_aim_cluster_profiles_retries_while_the_api_server_sheds_load(kube_client: MagicMock) -> None:
+    """The profile listing is shed by the same mechanism and recovers the same way.
+
+    This is the read that surfaced as "Failed to list AIMClusterProfiles: Too Many Requests"
+    behind a 502.
+    """
+    profile = make_aim_cluster_profile()
+    kube_client.custom_objects.list_cluster_custom_object.side_effect = [
+        ApiException(status=429, reason="Too Many Requests"),
+        {"items": [profile.model_dump(by_alias=True)]},
+    ]
+
+    with patch("app.aims.gateway.asyncio.sleep", new=AsyncMock()):
+        result = await list_aim_cluster_profiles_by_aim_ids(kube_client)
+
+    assert len(result) == 1
+
+
+@pytest.mark.asyncio
+async def test_list_aim_profiles_retries_while_the_api_server_sheds_load(kube_client: MagicMock) -> None:
+    """The namespace-scoped profile listing is shed by the same mechanism."""
+    profile = make_aim_cluster_profile()
+    kube_client.custom_objects.list_namespaced_custom_object.side_effect = [
+        ApiException(status=503, reason="Service Unavailable"),
+        {"items": [profile.model_dump(by_alias=True)]},
+    ]
+
+    with patch("app.aims.gateway.asyncio.sleep", new=AsyncMock()):
+        result = await list_aim_profiles_by_aim_ids(kube_client, namespace="ns")
+
+    assert len(result) == 1
 
 
 @pytest.mark.asyncio
@@ -213,6 +631,38 @@ async def test_get_aim_service_by_id(kube_client: MagicMock) -> None:
     result = await get_aim_service_by_id(kube_client, "test-ns", wid)
 
     assert result is not None
+
+
+@pytest.mark.parametrize(
+    ("routing_enabled", "expected_endpoints"),
+    [
+        (True, {}),
+        (False, {"internal": "http://wb-aim-1-isvc-predictor.test-ns.svc.cluster.local"}),
+    ],
+)
+@pytest.mark.asyncio
+async def test_get_aim_service_by_id_without_a_route_is_reachable_only_when_routing_is_off(
+    kube_client: MagicMock, routing_enabled: bool, expected_endpoints: dict[str, str]
+) -> None:
+    """With routing off no route will ever exist, so a ready InferenceService is all the address there is."""
+    wid = uuid4()
+    svc = make_aim_service_k8s(
+        name="wb-aim-1",
+        namespace="test-ns",
+        workload_id=wid,
+        conditions=[{"type": AIM_COND_INFERENCE_SERVICE_READY, "status": "True"}],
+    )
+    kube_client.custom_objects.list_namespaced_custom_object.return_value = {"items": [svc.model_dump(by_alias=True)]}
+
+    with (
+        patch("app.aims.constants.AIM_ROUTING_ENABLED", routing_enabled),
+        patch("app.aims.gateway._get_httproutes_for_aim_services", AsyncMock(return_value={})),
+        patch("app.aims.gateway._get_isvc_names", AsyncMock(return_value={"wb-aim-1": "wb-aim-1-isvc"})),
+    ):
+        result = await get_aim_service_by_id(kube_client, "test-ns", wid)
+        endpoints = AIMServiceResponse.model_validate(result, from_attributes=True).endpoints
+
+    assert endpoints == expected_endpoints
 
 
 @pytest.mark.asyncio
@@ -327,6 +777,30 @@ async def test_patch_aim_service_spec_merge_patches_by_name(kube_client: MagicMo
 
 
 @pytest.mark.asyncio
+async def test_patch_aim_service_spec_can_be_conditional_on_a_resource_version(kube_client: MagicMock) -> None:
+    """The resourceVersion rides in the merge patch's metadata, which is how the API server is told to
+    refuse the write if the object has moved on since it was read."""
+    svc = make_aim_service_k8s(name="wb-aim-target")
+    kube_client.custom_objects.patch_namespaced_custom_object.return_value = svc.model_dump(by_alias=True)
+
+    await patch_aim_service_spec(kube_client, "ns", "wb-aim-target", {"adapters": None}, resource_version="1234")
+
+    call_kwargs = kube_client.custom_objects.patch_namespaced_custom_object.call_args.kwargs
+    assert call_kwargs["body"] == {"metadata": {"resourceVersion": "1234"}, "spec": {"adapters": None}}
+    assert call_kwargs["_content_type"] == "application/merge-patch+json"
+
+
+@pytest.mark.asyncio
+async def test_patch_aim_service_spec_reraises_a_stale_version_as_a_conflict(kube_client: MagicMock) -> None:
+    kube_client.custom_objects.patch_namespaced_custom_object.side_effect = ApiException(status=409, reason="Conflict")
+
+    with pytest.raises(ApiException) as exc_info:
+        await patch_aim_service_spec(kube_client, "ns", "wb-aim-target", {"adapters": []}, resource_version="1234")
+
+    assert exc_info.value.status == 409
+
+
+@pytest.mark.asyncio
 async def test_patch_aim_service_spec_reraises_the_api_rejection(kube_client: MagicMock) -> None:
     """The API server's own status is what tells a caller whether a CEL rule or a conflict fired,
     so it is left intact instead of being flattened into a gateway error."""
@@ -355,6 +829,40 @@ def test_aim_service_has_capability_chat_true() -> None:
     result = aim_service_has_capability(svc, aims_by_name, InferenceCapability.CHAT)
 
     assert result is True
+
+
+def test_aim_service_has_capability_chat_without_a_route_depends_on_routing() -> None:
+    """A route can only be waited for when routing is on; off, a ready endpoint is enough to chat."""
+    svc = make_aim_service_k8s(
+        status=AIMServiceStatus.RUNNING,
+        model_ref="llama",
+        conditions=[{"type": AIM_COND_INFERENCE_SERVICE_READY, "status": "True"}],
+    )
+    aims_by_name = {"llama": make_aim_cluster_model(name="llama", tags=["chat"])}
+
+    with patch("app.aims.constants.AIM_ROUTING_ENABLED", True):
+        assert aim_service_has_capability(svc, aims_by_name, InferenceCapability.CHAT) is False
+    with patch("app.aims.constants.AIM_ROUTING_ENABLED", False):
+        assert aim_service_has_capability(svc, aims_by_name, InferenceCapability.CHAT) is True
+
+
+@pytest.mark.asyncio
+async def test_list_aim_services_derives_the_in_cluster_address_without_a_route(kube_client: MagicMock) -> None:
+    """Only the InferenceService name can yield an address when routing is off and no route exists."""
+    svc = make_aim_service_k8s(
+        name="wb-aim-1", conditions=[{"type": AIM_COND_INFERENCE_SERVICE_READY, "status": "True"}]
+    )
+    kube_client.custom_objects.list_namespaced_custom_object.return_value = {"items": [svc.model_dump(by_alias=True)]}
+
+    with (
+        patch("app.aims.constants.AIM_ROUTING_ENABLED", False),
+        patch("app.aims.gateway._get_httproutes_for_aim_services", AsyncMock(return_value={})),
+        patch("app.aims.gateway._get_isvc_names", AsyncMock(return_value={"wb-aim-1": "wb-aim-1-isvc"})),
+    ):
+        result = await list_aim_services(kube_client, "test-ns")
+
+    assert result[0].inference_service_name == "wb-aim-1-isvc"
+    assert result[0].httproute is None
 
 
 def test_aim_service_has_capability_chat_false_missing_conditions() -> None:
@@ -458,25 +966,6 @@ def test_aim_service_has_capability_chat_degraded_but_healthy() -> None:
     assert result is True
 
 
-def test_aim_service_has_capability_chat_namespace_model_label() -> None:
-    """Namespace AIMModel services are chat-capable without catalog lookup."""
-    conditions = [
-        {"type": AIM_COND_INFERENCE_SERVICE_READY, "status": "True"},
-        {"type": AIM_COND_HTTP_ROUTE_READY, "status": "True"},
-    ]
-    svc = make_aim_service_k8s(
-        status=AIMServiceStatus.RUNNING,
-        model_ref="custom-model",
-        conditions=conditions,
-    )
-    svc.metadata.labels[NAMESPACE_AIM_MODEL_LABEL] = "true"
-    aims_by_name: dict[str, AIMModelResource] = {}
-
-    result = aim_service_has_capability(svc, aims_by_name, InferenceCapability.CHAT)
-
-    assert result is True
-
-
 def test_aim_service_has_capability_transcription_true() -> None:
     """A catalog model tagged for speech-to-text is transcription-capable."""
     conditions = [
@@ -509,23 +998,68 @@ def test_aim_service_has_capability_distinguishes_chat_and_transcription() -> No
     assert aim_service_has_capability(whisper_svc, aims_by_name, InferenceCapability.CHAT) is False
 
 
-def test_aim_service_has_capability_namespace_model_is_chat_only() -> None:
-    """Namespace (custom-onboarded) models are chat by label, not transcription.
+_SERVING_READY = [
+    {"type": AIM_COND_INFERENCE_SERVICE_READY, "status": "True"},
+    {"type": AIM_COND_HTTP_ROUTE_READY, "status": "True"},
+]
 
-    They have no cluster-scoped AIMClusterModel to read a capability tag from, so
-    only chat is inferred here; transcription classification for these is handled
-    from their own source tags separately.
-    """
-    conditions = [
-        {"type": AIM_COND_INFERENCE_SERVICE_READY, "status": "True"},
-        {"type": AIM_COND_HTTP_ROUTE_READY, "status": "True"},
-    ]
-    svc = make_aim_service_k8s(status=AIMServiceStatus.RUNNING, model_ref="custom-whisper", conditions=conditions)
+
+@pytest.mark.parametrize(
+    ("tags", "expected"),
+    [
+        (["chat"], InferenceCapability.CHAT),
+        (["transcription"], InferenceCapability.TRANSCRIPTION),
+        (["speech-to-text"], InferenceCapability.TRANSCRIPTION),
+        (["automatic-speech-recognition"], InferenceCapability.TRANSCRIPTION),
+        (["diffusion"], InferenceCapability.DIFFUSION),
+        (["text-to-video"], InferenceCapability.DIFFUSION),
+        (["text-to-video", "diffusion"], InferenceCapability.DIFFUSION),
+    ],
+)
+def test_aim_service_has_capability_matches_only_the_advertised_capability(
+    tags: list[str], expected: InferenceCapability
+) -> None:
+    """A catalog model tagged for one capability is listed under it and under no other."""
+    svc = make_aim_service_k8s(status=AIMServiceStatus.RUNNING, model_ref="model", conditions=_SERVING_READY)
+    aims_by_name = {"model": make_aim_cluster_model(name="model", tags=tags)}
+
+    for capability in InferenceCapability:
+        assert aim_service_has_capability(svc, aims_by_name, capability) is (capability is expected), capability
+
+
+def _custom_model_service(model_ref: str) -> AIMServiceResource:
+    """A serving-ready deployment of a custom-onboarded (namespace) model."""
+    svc = make_aim_service_k8s(status=AIMServiceStatus.RUNNING, model_ref=model_ref, conditions=_SERVING_READY)
     svc.metadata.labels[NAMESPACE_AIM_MODEL_LABEL] = "true"
-    aims_by_name: dict[str, AIMModelResource] = {}
+    return svc
 
-    assert aim_service_has_capability(svc, aims_by_name, InferenceCapability.CHAT) is True
-    assert aim_service_has_capability(svc, aims_by_name, InferenceCapability.TRANSCRIPTION) is False
+
+def test_aim_service_has_capability_custom_speech_model_is_transcription() -> None:
+    """A custom model classified as speech-to-text is transcription, and not chat."""
+    svc = _custom_model_service("custom-whisper")
+    capabilities = {"custom-whisper": InferenceCapability.TRANSCRIPTION}
+
+    assert aim_service_has_capability(svc, {}, InferenceCapability.TRANSCRIPTION, capabilities) is True
+    assert aim_service_has_capability(svc, {}, InferenceCapability.CHAT, capabilities) is False
+    assert aim_service_has_capability(svc, {}, InferenceCapability.DIFFUSION, capabilities) is False
+
+
+def test_aim_service_has_capability_custom_chat_model_is_chat() -> None:
+    svc = _custom_model_service("custom-llama")
+    capabilities = {"custom-llama": InferenceCapability.CHAT}
+
+    assert aim_service_has_capability(svc, {}, InferenceCapability.CHAT, capabilities) is True
+    assert aim_service_has_capability(svc, {}, InferenceCapability.TRANSCRIPTION, capabilities) is False
+    assert aim_service_has_capability(svc, {}, InferenceCapability.DIFFUSION, capabilities) is False
+
+
+def test_aim_service_has_capability_custom_model_missing_is_excluded() -> None:
+    """A deleted or unlisted custom model could be speech-to-text, so it is not guessed to be chat."""
+    svc = _custom_model_service("custom-deleted")
+
+    assert aim_service_has_capability(svc, {}, InferenceCapability.CHAT, {}) is False
+    assert aim_service_has_capability(svc, {}, InferenceCapability.TRANSCRIPTION, {}) is False
+    assert aim_service_has_capability(svc, {}, InferenceCapability.DIFFUSION, {}) is False
 
 
 def test_aim_service_has_capability_fine_tuned_model_is_chat_only() -> None:
@@ -544,6 +1078,18 @@ def test_aim_service_has_capability_fine_tuned_model_is_chat_only() -> None:
 
     assert aim_service_has_capability(svc, aims_by_name, InferenceCapability.CHAT) is True
     assert aim_service_has_capability(svc, aims_by_name, InferenceCapability.TRANSCRIPTION) is False
+    assert aim_service_has_capability(svc, aims_by_name, InferenceCapability.DIFFUSION) is False
+
+
+def test_aim_service_has_capability_fine_tuned_deployment_with_namespace_label_is_chat() -> None:
+    """Fine-tuned deployments also carry the namespace-model label; they stay chat and are not
+    looked up among the custom models."""
+    svc = _custom_model_service("tuned-llama")
+    svc.metadata.labels[FINE_TUNED_LABEL] = "true"
+
+    assert aim_service_has_capability(svc, {}, InferenceCapability.CHAT, {}) is True
+    assert aim_service_has_capability(svc, {}, InferenceCapability.TRANSCRIPTION, {}) is False
+    assert aim_service_has_capability(svc, {}, InferenceCapability.DIFFUSION, {}) is False
 
 
 def test_aim_service_has_capability_false_until_serving_ready() -> None:
@@ -567,17 +1113,19 @@ def test_aim_service_has_capability_model_with_both_tags_matches_both() -> None:
     assert aim_service_has_capability(svc, aims_by_name, InferenceCapability.TRANSCRIPTION) is True
 
 
-def test_aim_service_has_capability_model_matching_neither_is_false() -> None:
-    """A model with no chat/transcription tag matches no capability filter."""
+@pytest.mark.parametrize("tags", [["image-text-to-text"], ["text-to-image"]])
+def test_aim_service_has_capability_model_matching_neither_is_false(tags: list[str]) -> None:
+    """A model with no chat, transcription, or diffusion tag matches no capability filter."""
     conditions = [
         {"type": AIM_COND_INFERENCE_SERVICE_READY, "status": "True"},
         {"type": AIM_COND_HTTP_ROUTE_READY, "status": "True"},
     ]
     svc = make_aim_service_k8s(status=AIMServiceStatus.RUNNING, model_ref="vision", conditions=conditions)
-    aims_by_name = {"vision": make_aim_cluster_model(name="vision", tags=["image-text-to-text"])}
+    aims_by_name = {"vision": make_aim_cluster_model(name="vision", tags=tags)}
 
     assert aim_service_has_capability(svc, aims_by_name, InferenceCapability.CHAT) is False
     assert aim_service_has_capability(svc, aims_by_name, InferenceCapability.TRANSCRIPTION) is False
+    assert aim_service_has_capability(svc, aims_by_name, InferenceCapability.DIFFUSION) is False
 
 
 @pytest.mark.parametrize("tag", ["transcription", "speech-to-text", "automatic-speech-recognition"])
@@ -621,6 +1169,26 @@ async def test_list_aim_services_capability_filter_excludes_by_capability_not_re
 
 
 @pytest.mark.asyncio
+async def test_profile_fan_out_wraps_a_transport_fault(kube_client: MagicMock) -> None:
+    """A connection that never reached the API server must answer like any other failed read.
+
+    The fan-out's own error handling is written around ApiException, which only exists once the
+    server has answered. A refused connection or a dropped socket produces an aiohttp error
+    instead, and an unwrapped one reaches the catch-all as an opaque 500 — the exact shape the
+    typed listings refuse, on the same catalog, for the same reason.
+    """
+    fault = ClientConnectorError(connection_key=MagicMock(), os_error=OSError("connection refused"))
+    kube_client.custom_objects.list_cluster_custom_object.side_effect = fault
+    kube_client.custom_objects.list_namespaced_custom_object.side_effect = fault
+
+    with pytest.raises(ExternalServiceError):
+        await list_aim_cluster_profiles_by_aim_ids(kube_client, ["aim-1"])
+
+    with pytest.raises(ExternalServiceError):
+        await list_aim_profiles_by_aim_ids(kube_client, "ns", ["aim-1"])
+
+
+@pytest.mark.asyncio
 async def test_list_aim_cluster_profiles_by_aim_ids(kube_client: MagicMock) -> None:
     """Test listing AIMClusterProfiles."""
     t = make_aim_cluster_profile()
@@ -629,16 +1197,6 @@ async def test_list_aim_cluster_profiles_by_aim_ids(kube_client: MagicMock) -> N
     result = await list_aim_cluster_profiles_by_aim_ids(kube_client)
 
     assert len(result) == 1
-
-
-@pytest.mark.asyncio
-async def test_list_aims_handles_exception(kube_client: MagicMock) -> None:
-    """Test list_aims returns empty on exception."""
-    kube_client.custom_objects.list_cluster_custom_object.side_effect = Exception("API error")
-
-    result = await list_aims(kube_client)
-
-    assert result == []
 
 
 @pytest.mark.asyncio
@@ -652,13 +1210,50 @@ async def test_get_aim_by_name_handles_non_404_exception(kube_client: MagicMock)
 
 
 @pytest.mark.asyncio
-async def test_list_aim_services_handles_exception(kube_client: MagicMock) -> None:
-    """Test list_aim_services returns empty on exception."""
+async def test_list_aim_services_propagates_a_failed_read(kube_client: MagicMock) -> None:
+    """A namespace whose services cannot be listed must not look like a namespace with none.
+
+    The syncer marks every database service missing from this listing Deleted, so an empty list
+    returned for a failed read retires live deployments on paper.
+    """
     kube_client.custom_objects.list_namespaced_custom_object.side_effect = Exception("API error")
 
-    result = await list_aim_services(kube_client, "ns")
+    with pytest.raises(ExternalServiceError, match="API error"):
+        await list_aim_services(kube_client, "ns")
 
-    assert result == []
+
+@pytest.mark.asyncio
+async def test_list_aim_services_propagates_an_unreadable_catalog(kube_client: MagicMock) -> None:
+    """The capability filter reads the AIM catalog; a failed catalog read must surface here too.
+
+    Otherwise a refused catalog read is reported as an empty catalog one level up, on exactly
+    the chat and transcription listings a user sees.
+    """
+    svc = make_aim_service_k8s(status=AIMServiceStatus.RUNNING, model_ref="llama")
+    kube_client.custom_objects.list_namespaced_custom_object.return_value = {"items": [svc.model_dump(by_alias=True)]}
+    kube_client.custom_objects.list_cluster_custom_object.side_effect = ApiException(status=403, reason="Forbidden")
+
+    with patch("app.aims.gateway.get_resource_version", return_value="v1alpha1"):
+        with pytest.raises(ExternalServiceError, match="Forbidden"):
+            await list_aim_services(kube_client, "ns", capability=InferenceCapability.CHAT)
+
+
+@pytest.mark.asyncio
+async def test_list_aim_services_survives_a_failed_crd_discovery(kube_client: MagicMock) -> None:
+    """HTTPRoute and InferenceService joins are enrichment: losing them must not lose the services.
+
+    The CRD version lookup those joins depend on is a discovery call that can fail on its own, so
+    it belongs inside each join's degrade-to-empty guard. Left outside, it escaped as an
+    unexplained error and took the whole listing with it.
+    """
+    svc = make_aim_service_k8s(status=AIMServiceStatus.RUNNING)
+    kube_client.custom_objects.list_namespaced_custom_object.return_value = {"items": [svc.model_dump(by_alias=True)]}
+
+    with patch("app.aims.gateway.get_resource_version", side_effect=RuntimeError("discovery unavailable")):
+        result = await list_aim_services(kube_client, "ns")
+
+    assert len(result) == 1
+    assert result[0].httproute is None
 
 
 @pytest.mark.asyncio
@@ -797,6 +1392,99 @@ async def test_list_aim_services_with_chattable_filter(kube_client: MagicMock) -
     assert len(result) == 1
 
 
+def _custom_aim_model(name: str, tags: list[str], capability: str | None = None) -> dict:
+    """Raw custom-onboarded AIMModel list item carrying its source tags and, optionally,
+    the capability recorded at onboarding."""
+    annotations = {SOURCE_TAGS_ANNOTATION: json.dumps(tags)}
+    if capability is not None:
+        annotations[CAPABILITY_ANNOTATION] = capability
+    return AIMModelResource.model_validate(
+        {
+            "metadata": {
+                "name": name,
+                "namespace": "test-ns",
+                "labels": {MODEL_SOURCE_TYPE_LABEL: ModelSourceType.CUSTOM},
+                "annotations": annotations,
+            }
+        }
+    ).model_dump(by_alias=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("capability", "expected_names"),
+    [
+        (InferenceCapability.TRANSCRIPTION, ["svc-whisper"]),
+        (InferenceCapability.CHAT, ["svc-llama"]),
+    ],
+)
+async def test_list_aim_services_classifies_custom_models_from_their_source_tags(
+    kube_client: MagicMock, capability: InferenceCapability, expected_names: list[str]
+) -> None:
+    """A custom speech-to-text deployment is listed as transcription and kept out of chat."""
+    whisper = _custom_model_service("whisper-custom")
+    whisper.metadata.name = "svc-whisper"
+    llama = _custom_model_service("llama-custom")
+    llama.metadata.name = "svc-llama"
+    items_by_plural = {
+        AIM_SERVICE_PLURAL: [whisper.model_dump(by_alias=True), llama.model_dump(by_alias=True)],
+        AIM_MODEL_PLURAL: [
+            _custom_aim_model("whisper-custom", ["whisper", "automatic-speech-recognition"]),
+            _custom_aim_model("llama-custom", ["text-generation"]),
+        ],
+    }
+    kube_client.custom_objects.list_namespaced_custom_object.side_effect = lambda **kwargs: {
+        "items": items_by_plural.get(kwargs["plural"], [])
+    }
+    kube_client.custom_objects.list_cluster_custom_object.return_value = {"items": []}
+
+    with patch("app.aims.gateway.get_resource_version", return_value="v1alpha1"):
+        result = await list_aim_services(kube_client, "test-ns", capability=capability)
+
+    assert [svc.metadata.name for svc in result] == expected_names
+
+
+@pytest.mark.asyncio
+async def test_list_aim_services_classifies_custom_models_by_their_recorded_capability(kube_client: MagicMock) -> None:
+    """Tags stay editable after onboarding without revisiting the runtime, so a Whisper
+    model whose tags were edited to look like chat is still listed as transcription."""
+    whisper = _custom_model_service("whisper-custom")
+    whisper.metadata.name = "svc-whisper"
+    items_by_plural = {
+        AIM_SERVICE_PLURAL: [whisper.model_dump(by_alias=True)],
+        AIM_MODEL_PLURAL: [_custom_aim_model("whisper-custom", ["text-generation"], capability="transcription")],
+    }
+    kube_client.custom_objects.list_namespaced_custom_object.side_effect = lambda **kwargs: {
+        "items": items_by_plural.get(kwargs["plural"], [])
+    }
+    kube_client.custom_objects.list_cluster_custom_object.return_value = {"items": []}
+
+    with patch("app.aims.gateway.get_resource_version", return_value="v1alpha1"):
+        transcription = await list_aim_services(kube_client, "test-ns", capability=InferenceCapability.TRANSCRIPTION)
+        chat = await list_aim_services(kube_client, "test-ns", capability=InferenceCapability.CHAT)
+
+    assert [svc.metadata.name for svc in transcription] == ["svc-whisper"]
+    assert chat == []
+
+
+@pytest.mark.asyncio
+async def test_list_aim_services_skips_custom_model_lookup_without_custom_deployments(
+    kube_client: MagicMock,
+) -> None:
+    """Reading the namespace's custom models costs a LIST, so only do it when one is deployed."""
+    svc = make_aim_service_k8s(status=AIMServiceStatus.RUNNING, model_ref="llama", conditions=_SERVING_READY)
+    kube_client.custom_objects.list_namespaced_custom_object.return_value = {"items": [svc.model_dump(by_alias=True)]}
+    kube_client.custom_objects.list_cluster_custom_object.return_value = {"items": []}
+
+    with (
+        patch("app.aims.gateway.get_resource_version", return_value="v1alpha1"),
+        patch("app.aims.gateway._get_custom_model_capabilities", new=AsyncMock(return_value={})) as mock_custom,
+    ):
+        await list_aim_services(kube_client, "test-ns", capability=InferenceCapability.CHAT)
+
+    mock_custom.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_list_aim_services_chattable_filters_out_non_chattable(kube_client: MagicMock) -> None:
     """Test chattable filter excludes non-chattable services."""
@@ -804,7 +1492,11 @@ async def test_list_aim_services_chattable_filters_out_non_chattable(kube_client
     kube_client.custom_objects.list_namespaced_custom_object.return_value = {"items": [svc.model_dump(by_alias=True)]}
     kube_client.custom_objects.list_cluster_custom_object.return_value = {"items": []}
 
-    result = await list_aim_services(kube_client, "test-ns", capability=InferenceCapability.CHAT)
+    # See test_list_aim_services for why the HTTPRoute/KServe path needs a patched version
+    # resolver. Without it the listing raised before reaching the filter, and the empty result
+    # this asserts came from the failure rather than from the exclusion under test.
+    with patch("app.aims.gateway.get_resource_version", return_value="v1alpha1"):
+        result = await list_aim_services(kube_client, "test-ns", capability=InferenceCapability.CHAT)
 
     assert len(result) == 0
 
@@ -1100,13 +1792,86 @@ async def test_list_aim_service_replicas_skips_pods_without_name(kube_client: Ma
 
 
 @pytest.mark.asyncio
-async def test_list_aim_service_replicas_handles_exception(kube_client: MagicMock) -> None:
-    """Returns an empty list when the k8s API call fails."""
+async def test_list_aim_service_replicas_propagates_a_failed_pod_list(kube_client: MagicMock) -> None:
+    """A pod list that failed must not be reported as a deployment with no replicas.
+
+    The caller renders these as the deployment's running replicas, so an empty list on failure
+    says the deployment has none — indistinguishable from a deployment that is genuinely down,
+    and wrong in the one case where the user most needs to trust the reading.
+    """
     kube_client.core_v1.list_namespaced_pod.side_effect = Exception("API error")
 
-    result = await list_aim_service_replicas(kube_client, "test-ns", uuid4())
+    with pytest.raises(ExternalServiceError):
+        await list_aim_service_replicas(kube_client, "test-ns", uuid4())
 
-    assert result == []
+
+@pytest.mark.asyncio
+async def test_list_aim_models_propagates_a_failed_list(kube_client: MagicMock) -> None:
+    """A failed AIMModel list must not be reported as a namespace with no fine-tuned models.
+
+    The namespaced listing propagates a failed read for the same reason the cluster-scoped one
+    does.
+    """
+    kube_client.custom_objects.list_namespaced_custom_object.side_effect = Exception("API error")
+
+    with pytest.raises(ExternalServiceError):
+        await list_aim_models(kube_client, "test-ns")
+
+
+@pytest.mark.asyncio
+async def test_list_aim_service_replicas_does_not_expose_the_api_response_body(kube_client: MagicMock) -> None:
+    kube_client.core_v1.list_namespaced_pod.side_effect = ApiException(
+        status=403, reason="Forbidden", http_resp=MagicMock(data="secret-body", reason="Forbidden", status=403)
+    )
+
+    with pytest.raises(ExternalServiceError) as raised:
+        await list_aim_service_replicas(kube_client, "test-ns", uuid4())
+
+    assert "Forbidden" in str(raised.value)
+    assert "secret-body" not in str(raised.value)
+
+
+@pytest.mark.asyncio
+async def test_list_aim_models_does_not_expose_the_api_response_body(kube_client: MagicMock) -> None:
+    kube_client.custom_objects.list_namespaced_custom_object.side_effect = ApiException(
+        status=403, reason="Forbidden", http_resp=MagicMock(data="secret-body", reason="Forbidden", status=403)
+    )
+
+    with pytest.raises(ExternalServiceError) as raised:
+        await list_aim_models(kube_client, "test-ns")
+
+    assert "Forbidden" in str(raised.value)
+    assert "secret-body" not in str(raised.value)
+
+
+@pytest.mark.asyncio
+async def test_list_aim_models_does_not_swallow_an_unexpected_parse_failure(kube_client: MagicMock) -> None:
+    """Only a parse failure is skipped. Anything else is a bug, and bugs must not look like data.
+
+    Raised rather than skipped, so an unexpected error cannot quietly shrink a namespace's
+    fine-tuned catalog by one model. It surfaces as ExternalServiceError rather than the original
+    exception because this listing's outer guard wraps everything it does not return — unlike the
+    cluster-scoped sibling, which lets the original through. Either way the request fails loudly;
+    the difference is only which status the client sees.
+    """
+    aim = make_aim_cluster_model()
+    kube_client.custom_objects.list_namespaced_custom_object.return_value = {"items": [aim.model_dump(by_alias=True)]}
+
+    with patch.object(AIMModelResource, "model_validate", side_effect=RuntimeError("boom")):
+        with pytest.raises(ExternalServiceError, match="boom"):
+            await list_aim_models(kube_client, "test-ns")
+
+
+@pytest.mark.asyncio
+async def test_list_aim_models_strict_raises_on_an_unreadable_model(kube_client: MagicMock) -> None:
+    """A strict listing backs decisions taken from a model's absence, so it cannot skip one it fails to read."""
+    kube_client.custom_objects.list_namespaced_custom_object.return_value = {
+        "items": [_aim_model_manifest(name="readable"), {"metadata": {"name": "broken"}, "spec": {"profiles": "x"}}]
+    }
+
+    assert [m.metadata.name for m in await list_aim_models(kube_client, "test-ns")] == ["readable"]
+    with pytest.raises(InconsistentStateException, match="broken"):
+        await list_aim_models(kube_client, "test-ns", strict=True)
 
 
 # --- get_aim_model ---
@@ -1144,6 +1909,28 @@ async def test_get_aim_model_non_404_exception(kube_client: MagicMock) -> None:
 
     with pytest.raises(ApiException):
         await get_aim_model(kube_client, "test-ns", "ft-model")
+
+
+@pytest.mark.asyncio
+async def test_get_aim_model_with_resource_version_returns_the_version_read(kube_client: MagicMock) -> None:
+    kube_client.custom_objects.get_namespaced_custom_object.return_value = {
+        "metadata": {"name": "aim-base", "namespace": "test-ns", "resourceVersion": "42"},
+        "spec": {"image": "img:1"},
+    }
+
+    found = await get_aim_model_with_resource_version(kube_client, "test-ns", "aim-base")
+
+    assert found is not None
+    model, resource_version = found
+    assert model.metadata.name == "aim-base"
+    assert resource_version == "42"
+
+
+@pytest.mark.asyncio
+async def test_get_aim_model_with_resource_version_404(kube_client: MagicMock) -> None:
+    kube_client.custom_objects.get_namespaced_custom_object.side_effect = ApiException(status=404)
+
+    assert await get_aim_model_with_resource_version(kube_client, "test-ns", "missing") is None
 
 
 # --- list_aim_services_for_model ---
@@ -1357,6 +2144,50 @@ async def test_patch_aim_model_wraps_api_exception_as_external_service_error(
     with pytest.raises(ExternalServiceError, match="Failed to patch AIMModel 'my-aim-model'") as exc_info:
         await patch_aim_model(kube_client, "test-ns", "my-aim-model", {"metadata": {}})
     assert exc_info.value.__cause__ is api_error
+
+
+@pytest.mark.asyncio
+async def test_patch_aim_model_with_resource_version_applies_only_to_that_version(kube_client: MagicMock) -> None:
+    kube_client.custom_objects.patch_namespaced_custom_object.return_value = _aim_model_manifest(name="my-aim-model")
+
+    await patch_aim_model(
+        kube_client,
+        "test-ns",
+        "my-aim-model",
+        {"spec": {"image": "img:2"}, "metadata": {"labels": {"a": "b"}}},
+        resource_version="42",
+    )
+
+    assert kube_client.custom_objects.patch_namespaced_custom_object.call_args.kwargs["body"] == {
+        "spec": {"image": "img:2"},
+        "metadata": {"labels": {"a": "b"}, "resourceVersion": "42"},
+    }
+
+
+@pytest.mark.asyncio
+async def test_patch_aim_model_reports_a_changed_resource_version_as_a_retryable_conflict(
+    kube_client: MagicMock,
+) -> None:
+    kube_client.custom_objects.patch_namespaced_custom_object.side_effect = ApiException(status=409)
+
+    with pytest.raises(ConflictException, match="changed while this request was updating it"):
+        await patch_aim_model(kube_client, "test-ns", "my-aim-model", {"spec": {}}, resource_version="42")
+
+
+@pytest.mark.asyncio
+async def test_patch_aim_model_with_resource_version_keeps_other_failures_upstream(kube_client: MagicMock) -> None:
+    kube_client.custom_objects.patch_namespaced_custom_object.side_effect = ApiException(status=500)
+
+    with pytest.raises(ExternalServiceError, match="Failed to patch AIMModel 'my-aim-model'"):
+        await patch_aim_model(kube_client, "test-ns", "my-aim-model", {"spec": {}}, resource_version="42")
+
+
+@pytest.mark.asyncio
+async def test_patch_aim_model_without_resource_version_keeps_a_409_upstream(kube_client: MagicMock) -> None:
+    kube_client.custom_objects.patch_namespaced_custom_object.side_effect = ApiException(status=409)
+
+    with pytest.raises(ExternalServiceError):
+        await patch_aim_model(kube_client, "test-ns", "my-aim-model", {"spec": {}})
 
 
 @pytest.mark.asyncio
@@ -1908,3 +2739,264 @@ async def test_delete_aim_profile_wraps_non_404_errors(kube_client: MagicMock) -
 
     with pytest.raises(ExternalServiceError, match="Failed to delete AIMProfile 'stale-profile'"):
         await delete_aim_profile(kube_client, "test-ns", "stale-profile")
+
+
+@pytest.mark.asyncio
+async def test_list_aim_models_retries_while_the_api_server_sheds_load(kube_client: MagicMock) -> None:
+    """The namespace-scoped AIMModel listing is shed the same way and recovers the same way."""
+    kube_client.custom_objects.list_namespaced_custom_object.side_effect = [
+        ApiException(status=429, reason="Too Many Requests"),
+        {"items": [make_aim_cluster_model(name="tuned").model_dump(by_alias=True)]},
+    ]
+
+    with patch("app.aims.gateway.asyncio.sleep", new=AsyncMock()):
+        result = await list_aim_models(kube_client, "ns")
+
+    assert [m.metadata.name for m in result] == ["tuned"]
+
+
+@pytest.mark.asyncio
+async def test_list_aim_service_replicas_retries_while_the_api_server_sheds_load(
+    kube_client: MagicMock,
+) -> None:
+    """The pod listing goes through the same retry, proving it is not limited to custom objects.
+
+    Core-API LISTs return typed objects rather than dicts, so this is the path that would break
+    if the shared helper were narrowed back to dict results.
+    """
+    kube_client.core_v1.list_namespaced_pod.side_effect = [
+        ApiException(status=503, reason="Service Unavailable"),
+        _pods_result(_make_pod(name="pod-a")),
+    ]
+    kube_client._api_client.sanitize_for_serialization.side_effect = lambda pod: {
+        "metadata": {"name": pod.metadata.name}
+    }
+
+    with patch("app.aims.gateway.asyncio.sleep", new=AsyncMock()):
+        result = await list_aim_service_replicas(kube_client, "ns", uuid4())
+
+    assert [r["metadata"]["name"] for r in result] == ["pod-a"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("header", ["nan", "inf", "-inf"])
+async def test_list_aims_ignores_a_non_finite_retry_after(
+    kube_client: MagicMock, frozen_jitter: None, header: str
+) -> None:
+    """A non-finite delay must not escape the one code path built for resilience.
+
+    `float()` accepts all three spellings. NaN is the dangerous one: every NaN comparison is
+    False, so the clamp returns it untouched and `asyncio.sleep(nan)` raises ValueError — not an
+    ApiException, so it escapes `_list_with_retry` and turns a retryable 429 into an unhandled
+    500. Infinities would clamp, but a server naming an infinite wait has said nothing usable, so
+    they take the same route rather than becoming a silent 5-second stall. Parametrized so the
+    comment beside the guard cannot drift from what the guard does.
+    """
+    aim = make_aim_cluster_model()
+    kube_client.custom_objects.list_cluster_custom_object.side_effect = [
+        ApiException(status=429, reason="Too Many Requests", http_resp=_retry_after_response(header)),
+        {"items": [aim.model_dump(by_alias=True)]},
+    ]
+
+    with patch("app.aims.gateway.asyncio.sleep", new=AsyncMock()) as sleep:
+        await list_aims(kube_client)
+
+    # Falls back to ordinary backoff rather than passing NaN on to sleep().
+    _assert_waits(sleep, 0.5)
+
+
+@pytest.mark.asyncio
+async def test_list_aim_services_retries_while_the_api_server_sheds_load(kube_client: MagicMock) -> None:
+    """The AIMService listing is shed like any other, and this is the one that drives deletion.
+
+    Its own contract says a shed LIST must not read as an empty namespace, because the syncer
+    marks every service missing from it Deleted: without the retry, shedding deletes live
+    services.
+    """
+    svc = make_aim_service_k8s(status=AIMServiceStatus.RUNNING)
+    kube_client.custom_objects.list_namespaced_custom_object.side_effect = [
+        ApiException(status=429, reason="Too Many Requests"),
+        {"items": [svc.model_dump(by_alias=True)]},
+    ]
+
+    with (
+        patch("app.aims.gateway.get_resource_version", return_value="v1alpha1"),
+        patch("app.aims.gateway.asyncio.sleep", new=AsyncMock()),
+    ):
+        result = await list_aim_services(kube_client, "ns")
+
+    assert len(result) == 1
+
+
+@pytest.mark.asyncio
+async def test_list_aim_services_does_not_swallow_an_unexpected_parse_failure(
+    kube_client: MagicMock,
+) -> None:
+    """The sibling of the list_aims narrowing, pinned the same way.
+
+    Only a parse failure is skipped; an unexpected error is a bug and must not shrink a
+    namespace's service list by one entry while looking like data.
+    """
+    svc = make_aim_service_k8s(status=AIMServiceStatus.RUNNING)
+    kube_client.custom_objects.list_namespaced_custom_object.return_value = {"items": [svc.model_dump(by_alias=True)]}
+
+    with patch("app.aims.gateway.get_resource_version", return_value="v1alpha1"):
+        with patch.object(AIMServiceResource, "model_validate", side_effect=RuntimeError("boom")):
+            with pytest.raises(RuntimeError, match="boom"):
+                await list_aim_services(kube_client, "ns")
+
+
+@pytest.mark.asyncio
+async def test_list_aims_honours_a_retry_after_with_an_unknown_zone(
+    kube_client: MagicMock, frozen_jitter: None
+) -> None:
+    """RFC 9110 permits `-0000`, and `parsedate_to_datetime` returns a NAIVE datetime for it.
+
+    Subtracting a naive datetime from an aware one raises TypeError, which is not caught in
+    `_retry_after_seconds`, so it would escape the retry path entirely — the same class of
+    failure as the NaN case. The only other HTTP-date test builds its header with
+    `usegmt=True`, which always emits `GMT` and therefore an aware datetime, so it cannot reach
+    this branch.
+    """
+    aim = make_aim_cluster_model()
+    frozen_now = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
+    stamp = (frozen_now + timedelta(seconds=3)).strftime("%a, %d %b %Y %H:%M:%S -0000")
+    response = _retry_after_response(0)
+    response.getheaders.return_value = CIMultiDict({"retry-after": stamp})
+    kube_client.custom_objects.list_cluster_custom_object.side_effect = [
+        ApiException(status=429, reason="Too Many Requests", http_resp=response),
+        {"items": [aim.model_dump(by_alias=True)]},
+    ]
+
+    with (
+        patch("app.aims.gateway.datetime") as frozen_clock,
+        patch("app.aims.gateway.asyncio.sleep", new=AsyncMock()) as sleep,
+    ):
+        frozen_clock.now.return_value = frozen_now
+        await list_aims(kube_client)
+
+    _assert_waits(sleep, 3.0)
+
+
+def test_k8s_failure_reports_api_reason_without_traceback() -> None:
+    """An API refusal is surfaced by its reason, logged as an error, and never as a traceback."""
+    error = ApiException(status=403, reason="Forbidden")
+
+    with patch("app.aims.gateway.logger") as log:
+        failure = _k8s_failure(error, "Failed to do X")
+
+    assert isinstance(failure, ExternalServiceError)
+    assert "Failed to do X: Forbidden" in str(failure)
+    log.error.assert_called_once()
+    log.exception.assert_not_called()
+
+
+def test_k8s_failure_reports_transport_fault_with_traceback() -> None:
+    """A non-API fault (connection reset, timeout) is surfaced by its message and logged with a traceback."""
+    with patch("app.aims.gateway.logger") as log:
+        failure = _k8s_failure(ConnectionResetError("connection reset"), "Failed to do X")
+
+    assert isinstance(failure, ExternalServiceError)
+    assert "Failed to do X: connection reset" in str(failure)
+    log.exception.assert_called_once()
+    log.error.assert_not_called()
+
+
+def test_every_failure_raised_from_a_gateway_handler_comes_from_the_shared_helper() -> None:
+    """A handler may re-raise bare, raise ConflictException, or raise the helper's result (directly or via a variable assigned from it); nothing else.
+
+    Covers both constructing ExternalServiceError by hand (which would bypass the shared logging) and
+    raising some other exception type from a handler.
+    """
+    tree = ast.parse(inspect.getsource(app.aims.gateway))
+    offenders = set()
+    for function in ast.walk(tree):
+        if not isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef) or function.name == "_k8s_failure":
+            continue
+        # A name rebound anywhere else in the function (plain, augmented, walrus, loop or except
+        # target) can no longer be trusted to hold the helper's result at the raise.
+        store_count: dict[str, int] = {}
+        helper_assigned_count: dict[str, int] = {}
+        for node in ast.walk(function):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                store_count[node.id] = store_count.get(node.id, 0) + 1
+            if (
+                isinstance(node, ast.Assign)
+                and isinstance(node.value, ast.Call)
+                and isinstance(node.value.func, ast.Name)
+                and node.value.func.id == "_k8s_failure"
+            ):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        helper_assigned_count[target.id] = helper_assigned_count.get(target.id, 0) + 1
+        helper_results = {n for n, count in helper_assigned_count.items() if store_count[n] == count}
+        for node in ast.walk(function):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "ExternalServiceError"
+            ):
+                offenders.add((function.name, node.lineno))
+            if not isinstance(node, ast.ExceptHandler):
+                continue
+            for raised in (n for n in ast.walk(node) if isinstance(n, ast.Raise) and n.exc is not None):
+                exc = raised.exc
+                allowed = (
+                    isinstance(exc, ast.Name)
+                    and exc.id in helper_results
+                    or isinstance(exc, ast.Call)
+                    and isinstance(exc.func, ast.Name)
+                    and exc.func.id in {"_k8s_failure", "ConflictException"}
+                )
+                if not allowed:
+                    offenders.add((function.name, raised.lineno))
+
+    assert offenders == set()
+
+
+def test_k8s_failure_log_context_reaches_the_log_but_not_the_client_message() -> None:
+    with patch("app.aims.gateway.logger") as log:
+        failure = _k8s_failure(
+            ApiException(status=500, reason="Boom"), "Failed to get X 'a'", log_context="in namespace ns"
+        )
+
+    assert "ns" not in str(failure)
+    assert "in namespace ns" in log.error.call_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_non_strict_profile_set_listing_logs_unparsable_item_and_skips_it(kube_client: MagicMock) -> None:
+    kube_client.custom_objects.list_namespaced_custom_object.return_value = {"items": [{"metadata": {}}]}
+
+    with patch("app.aims.gateway.logger") as log:
+        result = await list_aim_profile_sets_for_model(kube_client, "ns")
+
+    assert result == []
+    log.error.assert_called_once()
+    log.exception.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_an_api_server_rejection_of_a_new_aim_service_is_a_validation_error_with_the_reason() -> None:
+    """Free-form profile fields can make the manifest invalid; that is the caller's input, not a server fault."""
+    client = MagicMock()
+    client.custom_objects.create_namespaced_custom_object = AsyncMock(
+        side_effect=ApiException(status=422, reason="Unprocessable", http_resp=None)
+    )
+    client.custom_objects.create_namespaced_custom_object.side_effect.body = (
+        '{"message": "spec.resources.requests: Invalid value"}'
+    )
+
+    with pytest.raises(ValidationException, match="spec.resources.requests: Invalid value"):
+        await _create_aim_service_object(client, "ns", {})
+
+
+@pytest.mark.asyncio
+async def test_other_failures_creating_an_aim_service_stay_external_service_errors() -> None:
+    client = MagicMock()
+    client.custom_objects.create_namespaced_custom_object = AsyncMock(
+        side_effect=ApiException(status=500, reason="Internal Server Error")
+    )
+
+    with pytest.raises(ExternalServiceError, match="Failed to create the AIMService"):
+        await _create_aim_service_object(client, "ns", {})

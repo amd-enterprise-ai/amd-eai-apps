@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from api_common.exceptions import ConflictException
 from api_common.models import set_updated_fields
 
+from ..projects.models import Project
 from .enums import QuotaStatus
 from .models import Quota
 from .schemas import QuotaCreate, QuotaUpdate
@@ -56,6 +57,15 @@ async def create_quota(
         raise e
 
 
+async def lock_quota_project(session: AsyncSession, quota: Quota) -> None:
+    """Take the owning project's row lock before the quota row is written.
+
+    Project finalization holds the project lock and then deletes the quota through the cascade. A writer that
+    locked the quota first and then asked for the project would wait on it in the opposite order and deadlock.
+    """
+    await session.execute(select(Project.id).where(Project.id == quota.project_id).with_for_update(of=Project))
+
+
 async def update_quota_status(
     session: AsyncSession,
     quota: Quota,
@@ -64,6 +74,7 @@ async def update_quota_status(
     updater: str,
     updated_at: datetime | None = None,
 ) -> Quota:
+    await lock_quota_project(session, quota)
     # status_reason is authoritative: None clears it. A quota that recovers must stop
     # reporting the failure it recovered from, since project status text is built from
     # whatever reason is stored regardless of the status it accompanies.
@@ -83,6 +94,7 @@ async def update_quota(
     updater: str,
     updated_at: datetime | None = None,
 ) -> Quota:
+    await lock_quota_project(session, quota)
     for key, value in edits.model_dump().items():
         setattr(quota, key, value)
     return await update_quota_status(session, quota, status, status_reason, updater, updated_at)

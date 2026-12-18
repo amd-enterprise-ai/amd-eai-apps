@@ -9,11 +9,14 @@ import {
   screen,
   waitFor,
 } from '@testing-library/react';
+import { getServerSession } from 'next-auth';
+import { serverSideTranslations } from 'next-i18next/serverSideTranslations';
 
 import router from 'next/router';
 
 import { deleteCluster, fetchClusters } from '@/services/app';
 import { useAccessControl } from '@/hooks/useAccessControl';
+import { getClusters, getWorkloadsStats } from '@/services/server';
 
 import { gigabytesToBytes } from '@amdenterpriseai/utils/app';
 
@@ -22,7 +25,7 @@ import { ClustersResponse } from '@/types/clusters';
 import { ClusterStatus } from '@/types/enums/cluster-status';
 import { WorkloadsStats } from '@/types/workloads';
 
-import ClusterPage from '@/pages/clusters';
+import ClusterPage, { getServerSideProps } from '@/pages/clusters';
 
 import wrapper from '@/__tests__/ProviderWrapper';
 import '@testing-library/jest-dom';
@@ -108,9 +111,30 @@ vi.mock('@/services/app', async (importOriginal) => ({
   fetchOrganization: vi.fn().mockResolvedValue({ idpLinked: false }),
 }));
 
+vi.mock('next-auth', () => ({
+  getServerSession: vi.fn(),
+}));
+
+vi.mock('next-i18next/serverSideTranslations', () => ({
+  serverSideTranslations: vi.fn(),
+}));
+
+vi.mock('@/services/server', () => ({
+  getClusters: vi.fn(),
+  getWorkloadsStats: vi.fn(),
+}));
+
 describe('clusters', () => {
   beforeEach(() => {
     vi.mocked(useAccessControl).mockReturnValue(adminAccessControl);
+    vi.mocked(getServerSession).mockResolvedValue({
+      accessToken: 'token-clusters',
+    } as any);
+    vi.mocked(serverSideTranslations).mockResolvedValue({
+      i18n: true,
+    } as any);
+    vi.mocked(getClusters).mockResolvedValue(mockClustersResponse as any);
+    vi.mocked(getWorkloadsStats).mockResolvedValue(mockWorkloadsStats as any);
   });
 
   it('should not crash the page', async () => {
@@ -177,6 +201,85 @@ describe('clusters', () => {
       expect(screen.queryByText('Name 3')).not.toBeInTheDocument();
       expect(screen.queryByText('Name 4')).not.toBeInTheDocument();
       expect(screen.queryByText('Name 5')).not.toBeInTheDocument();
+    });
+  });
+
+  it('should filter the list of clusters based on status', async () => {
+    const mockClusters = generateMockClusters(4, ClusterStatus.HEALTHY);
+    mockClusters[1].status = ClusterStatus.UNHEALTHY;
+    mockClusters[3].status = ClusterStatus.UNHEALTHY;
+
+    await act(async () => {
+      render(
+        <ClusterPage
+          clusters={{ ...mockClustersResponse, data: mockClusters }}
+          workloadsStats={mockWorkloadsStats}
+        />,
+        { wrapper },
+      );
+    });
+
+    const statusSelect = screen.getByRole('button', {
+      name: /list\.filter\.status/,
+    });
+    await fireEvent.click(statusSelect);
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole('option', {
+          name: `status.${ClusterStatus.HEALTHY}`,
+        }),
+      ).toBeInTheDocument();
+    });
+
+    const healthyOption = screen.getByRole('option', {
+      name: `status.${ClusterStatus.HEALTHY}`,
+    });
+    await fireEvent.click(healthyOption);
+
+    await waitFor(() => {
+      expect(screen.getByText('Name 1')).toBeInTheDocument();
+      expect(screen.getByText('Name 3')).toBeInTheDocument();
+      expect(screen.queryByText('Name 2')).not.toBeInTheDocument();
+      expect(screen.queryByText('Name 4')).not.toBeInTheDocument();
+    });
+  });
+
+  it('should show all clusters when status filter is selected then cleared', async () => {
+    const mockClusters = generateMockClusters(4, ClusterStatus.HEALTHY);
+    mockClusters[1].status = ClusterStatus.UNHEALTHY;
+    mockClusters[3].status = ClusterStatus.UNHEALTHY;
+
+    await act(async () => {
+      render(
+        <ClusterPage
+          clusters={{ ...mockClustersResponse, data: mockClusters }}
+          workloadsStats={mockWorkloadsStats}
+        />,
+        { wrapper },
+      );
+    });
+
+    const statusSelect = screen.getByRole('button', {
+      name: /list\.filter\.status/,
+    });
+    await fireEvent.click(statusSelect);
+    const healthyOption = await screen.findByRole('option', {
+      name: `status.${ClusterStatus.HEALTHY}`,
+    });
+    await fireEvent.click(healthyOption);
+
+    const clearFiltersButton = screen.getByRole('button', {
+      name: /actions\.clearFilters/,
+    });
+    await act(async () => {
+      fireEvent.click(clearFiltersButton);
+    });
+
+    await waitFor(() => {
+      mockClusters.forEach((cluster) => {
+        expect(screen.getByText(cluster.name)).toBeInTheDocument();
+      });
     });
   });
 
@@ -520,5 +623,30 @@ describe('clusters', () => {
     });
 
     expect(screen.queryByText('list.pending.title')).toBeInTheDocument();
+  });
+
+  describe('getServerSideProps', () => {
+    it('returns clusters and workloads stats as props', async () => {
+      const result = await getServerSideProps({
+        req: {},
+        res: {},
+        locale: 'en',
+      } as any);
+
+      expect(getClusters).toHaveBeenCalledWith('token-clusters');
+      expect(getWorkloadsStats).toHaveBeenCalledWith('token-clusters');
+      expect(serverSideTranslations).toHaveBeenCalledWith('en', [
+        'common',
+        'sharedComponents',
+        'clusters',
+      ]);
+      expect(result).toEqual({
+        props: {
+          i18n: true,
+          clusters: mockClustersResponse,
+          workloadsStats: mockWorkloadsStats,
+        },
+      });
+    });
   });
 });

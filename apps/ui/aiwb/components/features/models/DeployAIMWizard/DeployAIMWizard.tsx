@@ -20,6 +20,7 @@ import {
 } from '@/lib/app/aims/adapterCompatibility';
 import {
   ADVANCED_PARAM_AUTOMATIC,
+  ADVANCED_PROFILE_CUSTOM,
   filterProfilesByAdvancedParams,
 } from '@/lib/app/aims/filterProfilesByAdvancedParams';
 import { filterProfilesBySourceModel } from '@/lib/app/aims/filterProfilesBySourceModel';
@@ -67,6 +68,7 @@ import {
 import {
   getMetricsStatusMap,
   PERFORMANCE_MODE_ADVANCED,
+  resolveAvailablePerformanceMode,
   type AdvancedProfileOptions,
   type DeployAIMFormValues,
 } from './types';
@@ -146,6 +148,11 @@ const AdvancedSelectionRevalidation = ({
     ];
     for (const [field, options] of offered) {
       const value = form.getValues(field);
+      // Deliberately kept on a version switch: a file is not an option the version could withdraw.
+      // The backend resolves the file's base profile within the requested version: it picks one by
+      // the file's metadata, or refuses with a message naming `metadata.base_profile` when the file
+      // pins a base the version does not publish.
+      if (value === ADVANCED_PROFILE_CUSTOM) continue;
       // Automatic pins nothing, so there is nothing that can go stale.
       if (!value || value === ADVANCED_PARAM_AUTOMATIC) continue;
       if (!options.includes(String(value))) {
@@ -155,6 +162,40 @@ const AdvancedSelectionRevalidation = ({
       }
     }
   }, [form, profilesLoading, advancedProfileOptions]);
+
+  return null;
+};
+
+/**
+ * The form opens on latency before any profile has loaded, and a version need
+ * not publish a latency profile — nor keep publishing whichever metric the user
+ * picked on another version. Left alone, the radio is disabled yet still
+ * selected, and submit requests a metric no ready profile can serve, so the
+ * deployment only fails once it is created.
+ */
+const PerformanceModeRevalidation = ({
+  form,
+  metricsStatusMap,
+  profilesLoading,
+  hasReadyProfiles,
+}: {
+  form: UseFormReturn<DeployAIMFormValues>;
+  metricsStatusMap: Record<string, boolean>;
+  profilesLoading: boolean;
+  hasReadyProfiles: boolean;
+}) => {
+  const performanceMode = form.watch('performanceMode');
+  const availableMode = resolveAvailablePerformanceMode(
+    performanceMode,
+    metricsStatusMap,
+  );
+  useEffect(() => {
+    // Without ready profiles every mode is disabled and the wizard cannot
+    // leave the Model step, so there is no available mode to move to.
+    if (profilesLoading || !hasReadyProfiles) return;
+    if (availableMode === performanceMode) return;
+    form.setValue('performanceMode', availableMode, { shouldValidate: true });
+  }, [form, profilesLoading, hasReadyProfiles, performanceMode, availableMode]);
 
   return null;
 };
@@ -237,6 +278,16 @@ export const selectCandidateAdapterProfiles = (
 };
 
 /**
+ * Whether the deployment runs an uploaded profile file. The browser cannot read what such a file
+ * enables, so the profile side of the adapter checks is left to the backend.
+ */
+const usesCustomProfile = (
+  data: Pick<DeployAIMFormValues, 'performanceMode' | 'profileName'>,
+): boolean =>
+  data.performanceMode === PERFORMANCE_MODE_ADVANCED &&
+  data.profileName === ADVANCED_PROFILE_CUSTOM;
+
+/**
  * Servable adapters, plus any still-selected adapter those profiles can no
  * longer load. Dropping that selection here is how a deploy loses an adapter
  * nobody noticed going away; the row stays so it can be cleared.
@@ -248,13 +299,16 @@ export const selectCandidateAdapterProfiles = (
  */
 const adaptersForPicker = (
   adapters: LoraAdapter[],
-  candidateProfiles: AIMClusterProfile[],
+  candidateProfiles: AIMClusterProfile[] | undefined,
   selectedNames: string[],
 ): LoraAdapter[] => {
-  const profileSpecs = candidateProfiles.map((profile) => profile.spec);
+  const profileSpecs = candidateProfiles?.map((profile) => profile.spec);
   const selected = new Set(selectedNames);
   return adapters.flatMap((adapter) => {
-    const servable = canProfilesServeAdapter({ adapter, profileSpecs });
+    // Without candidate profiles (a custom file) compatibility is the backend's call.
+    const servable = profileSpecs
+      ? canProfilesServeAdapter({ adapter, profileSpecs })
+      : true;
     const ready = adapter.readiness === 'Ready';
     const offered = ready && servable;
     const retained = !offered && selected.has(adapter.name);
@@ -448,9 +502,13 @@ export const DeployAIMWizard = ({
         // pinned profile is validated here; leaving profile selection on
         // "Automatic" defers the choice to the engine, and the advanced-profile
         // options are already restricted to adapter-capable profiles whenever
-        // personalization is enabled, so automatic resolution is safe.
+        // personalization is enabled, so automatic resolution is safe. A custom profile file is
+        // not checked here because the browser cannot read what the file enables; the backend
+        // checks the requested adapters against the profile the file produces.
         const explicitProfileName =
-          data.profileName && data.profileName !== ADVANCED_PARAM_AUTOMATIC
+          data.profileName &&
+          data.profileName !== ADVANCED_PARAM_AUTOMATIC &&
+          data.profileName !== ADVANCED_PROFILE_CUSTOM
             ? data.profileName
             : undefined;
         if (
@@ -478,11 +536,13 @@ export const DeployAIMWizard = ({
           },
         );
         if (supportsAdapters && data.personalizationEnabled) {
-          const profileSpecs = selectCandidateAdapterProfiles(
-            adapterCapableProfiles,
-            data,
-            effectivePrecision,
-          ).map((profile) => profile.spec);
+          const profileSpecs = usesCustomProfile(data)
+            ? undefined
+            : selectCandidateAdapterProfiles(
+                adapterCapableProfiles,
+                data,
+                effectivePrecision,
+              ).map((profile) => profile.spec);
           const byName = new Map(
             adapters.map((adapter) => [adapter.name, adapter]),
           );
@@ -491,7 +551,10 @@ export const DeployAIMWizard = ({
           for (const name of data.adapters ?? []) {
             const adapter = byName.get(name);
             if (!adapter) continue;
-            if (!canProfilesServeAdapter({ adapter, profileSpecs })) {
+            if (
+              profileSpecs &&
+              !canProfilesServeAdapter({ adapter, profileSpecs })
+            ) {
               unservable.push(name);
             } else if (adapter.readiness !== 'Ready') {
               notReady.push(name);
@@ -531,12 +594,21 @@ export const DeployAIMWizard = ({
           !!value && value !== ADVANCED_PARAM_AUTOMATIC;
         if (effectivePrecision) payload.precision = effectivePrecision;
         if (isExplicit(data.gpuModel)) payload.gpuModel = data.gpuModel;
-        if (isExplicit(data.gpuCount)) {
+        const isCustomProfile = usesCustomProfile(data);
+        // The YAML states its own accelerator count, and the backend refuses a separate one beside it.
+        if (isExplicit(data.gpuCount) && !isCustomProfile) {
           const count = Number(data.gpuCount);
           if (!Number.isNaN(count) && count >= 1) payload.gpuCount = count;
         }
-        if (isExplicit(data.profileName))
+        // The custom row is a placeholder, not a catalog profile; it stays in the form after the user
+        // switches to a performance metric, where it must not be sent as a profile name.
+        if (
+          isExplicit(data.profileName) &&
+          data.profileName !== ADVANCED_PROFILE_CUSTOM
+        )
           payload.profileName = data.profileName;
+        // The Performance step refuses the custom row until a file is attached.
+        if (isCustomProfile) payload.profileYaml = data.profileYaml;
         if (data.autoscalingEnabled) {
           payload.minReplicas = data.minReplicas;
           payload.maxReplicas = data.maxReplicas;
@@ -621,18 +693,20 @@ export const DeployAIMWizard = ({
         // sibling profile can load back off the list.
         const pickerAdapters = adaptersForPicker(
           adapters,
-          selectCandidateAdapterProfiles(
-            adapterCapableProfiles,
-            values,
-            resolveEffectivePrecision(
-              values,
-              aggregatedAim.aggregated.preferredPrecision,
-              {
-                all: advancedProfileOptions.precisions,
-                adapterCapable: adapterAdvancedProfileOptions.precisions,
-              },
-            ),
-          ),
+          usesCustomProfile(values)
+            ? undefined
+            : selectCandidateAdapterProfiles(
+                adapterCapableProfiles,
+                values,
+                resolveEffectivePrecision(
+                  values,
+                  aggregatedAim.aggregated.preferredPrecision,
+                  {
+                    all: advancedProfileOptions.precisions,
+                    adapterCapable: adapterAdvancedProfileOptions.precisions,
+                  },
+                ),
+              ),
           values.adapters ?? [],
         );
         return (
@@ -645,6 +719,12 @@ export const DeployAIMWizard = ({
               form={form}
               advancedProfileOptions={advancedProfileOptions}
               profilesLoading={profilesLoading}
+            />
+            <PerformanceModeRevalidation
+              form={form}
+              metricsStatusMap={metricsStatusMap}
+              profilesLoading={profilesLoading}
+              hasReadyProfiles={readyProfiles.length > 0}
             />
             <Wizard
               title={t('deployAIM.title')}

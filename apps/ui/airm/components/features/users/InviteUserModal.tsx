@@ -111,8 +111,8 @@ const InviteUserModal: React.FC<Props> = ({
       z.object({
         email: z
           .string()
-          .nonempty(t('modal.addUser.form.email.validation.required') || '')
-          .email(t('modal.addUser.form.email.validation.format') || '')
+          .nonempty(t('modal.addUser.form.email.validation.required'))
+          .email(t('modal.addUser.form.email.validation.format'))
           .refine(
             (value) => {
               if (
@@ -127,7 +127,7 @@ const InviteUserModal: React.FC<Props> = ({
               return true;
             },
             {
-              message: t('modal.addUser.form.email.validation.unique') || '',
+              message: t('modal.addUser.form.email.validation.unique'),
             },
           ),
         projectIds: z
@@ -136,24 +136,20 @@ const InviteUserModal: React.FC<Props> = ({
           .transform((val) => (val ? val.split(',') : [])),
         roles: z
           .string()
-          .nonempty(t('modal.addUser.form.roles.validation.required') || ''),
+          .nonempty(t('modal.addUser.form.roles.validation.required')),
         tempPassword: z
           .union([
             z
               .string()
-              .min(
-                8,
-                t('modal.addUser.form.tempPassword.validation.minLength') || '',
-              )
+              .min(8, t('modal.addUser.form.tempPassword.validation.minLength'))
               .max(
                 256,
-                t('modal.addUser.form.tempPassword.validation.maxLength') || '',
+                t('modal.addUser.form.tempPassword.validation.maxLength'),
               )
               .refine((val) => val === val.trim(), {
-                message:
-                  t(
-                    'modal.addUser.form.tempPassword.validation.noLeadingTrailingSpaces',
-                  ) || '',
+                message: t(
+                  'modal.addUser.form.tempPassword.validation.noLeadingTrailingSpaces',
+                ),
               }),
             z.literal(''), // allow empty string = "no temp password"
           ])

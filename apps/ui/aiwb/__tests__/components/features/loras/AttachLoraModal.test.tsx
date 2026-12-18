@@ -23,6 +23,7 @@ import { profileKey } from '@/lib/app/aims/profileKey';
 import { resolveDeploymentAimId } from '@/lib/app/deployment-model';
 import {
   attachAdapterToDeployment,
+  DeploymentChangedError,
   invalidateAdapterQueries,
   listInferenceDeployments,
 } from '@/lib/app/inference';
@@ -185,6 +186,7 @@ vi.mock('@/lib/app/inference', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/app/inference')>();
   return {
     attachAdapterToDeployment: vi.fn(),
+    DeploymentChangedError: actual.DeploymentChangedError,
     invalidateAdapterQueries: vi.fn(actual.invalidateAdapterQueries),
     listInferenceDeployments: vi.fn(),
   };
@@ -646,6 +648,31 @@ describe('AttachLoraModal', () => {
       expect(mockToast.error).toHaveBeenCalledWith(
         'attachLora.notifications.error',
       );
+    });
+    expect(onOpenChange).not.toHaveBeenCalledWith(false);
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+  });
+
+  it('shows the API message and keeps the modal open when the deployment kept changing', async () => {
+    const message =
+      'The deployment kept changing while the update was being applied; try again';
+    vi.mocked(attachAdapterToDeployment).mockRejectedValue(
+      new DeploymentChangedError(message, 4),
+    );
+    const onOpenChange = vi.fn();
+    await renderModal([deployment({ name: 'compatible-deployment' })], {
+      onOpenChange,
+    });
+
+    fireEvent.click(
+      screen.getByRole('option', { name: /compatible-deployment/ }),
+    );
+    fireEvent.click(
+      screen.getByRole('button', { name: 'attachLora.actions.attach' }),
+    );
+
+    await waitFor(() => {
+      expect(mockToast.error).toHaveBeenCalledWith(message);
     });
     expect(onOpenChange).not.toHaveBeenCalledWith(false);
     expect(screen.getByRole('dialog')).toBeInTheDocument();

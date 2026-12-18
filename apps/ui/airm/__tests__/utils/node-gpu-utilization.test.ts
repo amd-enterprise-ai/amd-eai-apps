@@ -211,6 +211,25 @@ describe('normalizeNodeGpuUtilizationResponse', () => {
     expect(result.gpuDevices[0].metric.values).toHaveLength(1);
   });
 
+  it('defaults metric values to empty array when metric.values is undefined', () => {
+    const raw: NodeGpuUtilizationRawResponse = {
+      gpuDevices: [
+        {
+          gpuUuid: 'uuid-3',
+          gpuId: '2',
+          hostname: 'node-3',
+          metric: {
+            seriesLabel: 'gpuActivityPct',
+            values: undefined as any,
+          },
+        },
+      ],
+    };
+
+    const result = normalizeNodeGpuUtilizationResponse(raw);
+    expect(result.gpuDevices[0].metric.values).toEqual([]);
+  });
+
   it('provides empty metric when device has no metric field', () => {
     const raw: NodeGpuUtilizationRawResponse = {
       gpuDevices: [

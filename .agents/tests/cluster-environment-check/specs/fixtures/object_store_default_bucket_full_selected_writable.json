@@ -1,0 +1,7 @@
+{
+  "exec -n seaweedfs-instance seaweed-master-0 -- sh -c echo volume.list | weed shell": [
+    0,
+    "Topology volumeSizeLimit:1000 MB\n    Disk hdd(volume:2/2 active:2 free:0 remote:0) id:0\n  volume id:1  size:1048576000  collection:\"default-bucket\"  file_count:9  version:3\n  volume id:2  size:100  collection:\"selected-bucket\"  file_count:1  version:3",
+    ""
+  ]
+}

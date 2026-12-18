@@ -5,11 +5,13 @@
 """Contract tests for deterministic AIM catalog teardown."""
 
 import io
+import json
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
 import pytest
+import robot
 from robot.api import get_model
 from robot.parsing.model.blocks import For, If, Keyword, Try
 from robot.parsing.model.statements import KeywordCall, SuiteTeardown
@@ -210,8 +212,8 @@ def test_catalog_suite_binds_its_teardown_to_the_full_cleanup_wrapper(suite_name
 def test_teardown_cleans_up_the_catalog_project_after_created_projects() -> None:
     """The suite teardown actually invokes the scoped catalog-project cleanup.
 
-    Without this, deleting the call leaves every other test green while a standalone
-    catalog run silently leaks its adopted project - the whole point of the keyword.
+    Without this, deleting the call leaves every other test green while a catalog run
+    silently leaks its adopted project - the whole point of the keyword.
     """
     wrapper = _keyword("Cleanup AIM catalog testing")
     names = [_normalize(call.keyword) for call in wrapper.body if isinstance(call, KeywordCall)]
@@ -293,8 +295,8 @@ def test_teardown_targets_the_suite_scoped_catalog_project() -> None:
     taken on the line AFTER "A ready project ... exists" returns, so a setup failure
     inside that keyword - once the project is created and tracked, while waiting for
     readiness or granting access - leaves the snapshot unset while the project exists.
-    A standalone run has no directory teardown to drain the tracking list, so without
-    the fallback that project leaks.
+    Nothing else in this suite would then delete it, so without the fallback that
+    project outlives the suite.
     """
     setup_calls = [
         statement
@@ -338,4 +340,243 @@ def test_deletion_confirmation_comes_from_the_atomic_wait() -> None:
 
     assert len(producers) == 1, "${deletion_confirmed} must be assigned exactly once"
     assert _normalize(producers[0].keyword) == _normalize("Run Keyword And Return Status")
-    assert _normalize("Wait Until Project Deleted") in [_normalize(a) for a in producers[0].args]
+    # The atomic keyword must confirm the deletion AND settle the project's namespace and queues, so a
+    # queue re-created after the delete keeps the project tracked for the run-root teardown.
+    assert _normalize("Confirm And Settle Project Deletion") in [_normalize(a) for a in producers[0].args]
+
+
+def test_catalog_project_tracking_is_dropped_only_after_settlement() -> None:
+    """The scoped removal happens after, and only if, the atomic confirm-and-settle succeeded."""
+    names = [_normalize(call.keyword) for call in _catalog_project_cleanup_calls()]
+
+    assert names.index(_normalize("Run Keyword And Return Status")) < names.index(_normalize("Scoped Cleanup Result"))
+
+
+def _run_catalog_cleanup(tmp_path: Path, settles: bool) -> str:
+    """Run the real Clean Up Catalog Project keyword against stubbed project API and settlement."""
+    keyword = _keyword("Clean Up Catalog Project")
+    source = "".join(RESOURCE.read_text().splitlines(keepends=True)[keyword.lineno - 1 : keyword.end_lineno])
+    ids_file = tmp_path / "ids.txt"
+    suite = tmp_path / "catalog.robot"
+    suite.write_text(
+        "*** Settings ***\n"
+        "Library    Collections\n"
+        "Library    OperatingSystem\n"
+        f"Library    {Path(__file__).parent / 'libraries' / 'CatalogProjectCleanup.py'}\n"
+        f"Suite Teardown    Create File    {ids_file}    ${{ADOPTED_PROJECT_IDS}}\n\n"
+        "*** Test Cases ***\n"
+        "Catalog teardown\n"
+        "    VAR    @{ADOPTED_PROJECT_IDS}    sibling    catalog-id    scope=GLOBAL\n"
+        "    VAR    ${CATALOG_PROJECT_ID}    catalog-id    scope=SUITE\n"
+        "    Clean Up Catalog Project\n\n"
+        "*** Keywords ***\n"
+        "Delete project\n"
+        "    [Arguments]    ${project_id}    ${expected_status}=any\n"
+        "    No Operation\n\n"
+        "Confirm And Settle Project Deletion\n"
+        "    [Arguments]    ${project_ids}\n"
+        f"    {'No Operation' if settles else 'Fail    ClusterQueue catalog exists'}\n\n"
+        "Track Project Pending Deletion\n"
+        "    [Arguments]    ${project_id}\n"
+        f"    Append To File    {tmp_path / 'pending.txt'}    ${{project_id}}\n\n"
+        f"{source}\n"
+    )
+    exit_code = robot.run(str(suite), output="NONE", log="NONE", report="NONE", stdout=None, stderr=None)
+    assert exit_code in (0, 1), f"robot could not run the suite (exit {exit_code})"
+    return ids_file.read_text()
+
+
+def test_catalog_teardown_keeps_the_project_tracked_when_a_queue_is_left_behind(tmp_path: Path) -> None:
+    """A recreated catalog queue must leave the project in adopted tracking for the run-root settlement."""
+    assert _run_catalog_cleanup(tmp_path, settles=False) == "['sibling', 'catalog-id']"
+    # Pending deletion, not a kept fixture: a run that keeps its shared projects still finishes it.
+    assert (tmp_path / "pending.txt").read_text() == "catalog-id"
+
+
+def test_catalog_teardown_drops_only_its_own_project_once_settled(tmp_path: Path) -> None:
+    assert _run_catalog_cleanup(tmp_path, settles=True) == "['sibling']"
+    assert not (tmp_path / "pending.txt").exists()
+
+
+def test_cleanup_deploy_picks_image_and_pinned_profile_together_within_the_quota() -> None:
+    """The image and its profile come from one capped resolver call, and the profile is pinned at deploy."""
+    calls = _collect_calls(_keyword("A small Ready catalog AIM is deployed for cleanup testing").body)
+    names = [_normalize(call.keyword) for call in calls]
+
+    pick = next(call for call in calls if _normalize(call.keyword) == "getsmallestdeployableaimwithingpus")
+    assert pick.args[-1] == "${MAX_GPU_COUNT}"
+    assert pick.assign[1] == "${docker_image}"
+    assert pick.assign[2] == "${profile_name}"
+    assert "evaluate" not in names
+    deploy = next(call for call in calls if _normalize(call.keyword) == "testtemplate:deployaimmodel")
+    assert deploy.args[-1] == "${profile_name}"
+    assert "picksmallreadyaim" not in names
+
+
+def _keyword_source(name: str) -> str:
+    keyword = _keyword(name)
+    return "".join(RESOURCE.read_text().splitlines(keepends=True)[keyword.lineno - 1 : keyword.end_lineno])
+
+
+_FIXTURE_LIBRARY = """
+import json
+from pathlib import Path
+
+AIMS = [
+    {
+        "metadata": {"name": "model-8b"},
+        "status": {"aimId": "example/Model-8B", "status": "Ready", "imageMetadata": {"model": {"tags": ["chat"]}}},
+        "spec": {"image": "registry.example.com/model-8b:1.0.0", "aimId": "example/Model-8B"},
+    }
+]
+
+
+def _profile(count, name):
+    return {
+        "metadata": {"name": name},
+        "spec": {"aimId": "example/Model-8B", "acceleratorCount": count, "manualSelectionOnly": False},
+        "status": {"status": "Ready", "matchingNodes": 1},
+    }
+
+
+def all_ready_aims():
+    return AIMS
+
+
+def all_inference_profiles():
+    return [_profile(4, "model-8b-4gpu"), _profile(1, "model-8b-1gpu")]
+
+
+def find_aim(image):
+    return next(a for a in AIMS if a["spec"]["image"] == image)
+
+
+class _Response:
+    def __init__(self, status_code, body):
+        self.status_code = status_code
+        self._body = body
+
+    def json(self):
+        return self._body
+
+
+def post_deploy(model, deploy_data, out_file):
+    Path(out_file).write_text(json.dumps({"model": model, **deploy_data}, sort_keys=True))
+    return _Response(202, {"id": "svc-id"})
+
+
+def service_by_id(service_id):
+    return _Response(200, {"metadata": {"name": "svc-name"}})
+"""
+
+
+def test_cleanup_step_deploys_the_one_gpu_profile_of_an_image_that_also_supports_four(tmp_path: Path) -> None:
+    """Runs the real Given keyword and deploy template: the posted payload must pin the 1 GPU profile."""
+    payload_file = tmp_path / "payload.json"
+    (tmp_path / "FixtureLib.py").write_text(_FIXTURE_LIBRARY)
+    suite = tmp_path / "deploy.robot"
+    suite.write_text(
+        "*** Settings ***\n"
+        "Library    Collections\n"
+        f"Library    {Path(__file__).parent / 'libraries' / 'ModelCatalog.py'}\n"
+        "Library    FixtureLib.py\n\n"
+        "*** Variables ***\n"
+        "${MAX_GPU_COUNT}    1\n"
+        "${PULL_SECRET}    ${EMPTY}\n"
+        "@{DEPLOYED_AIMS_LIST}    @{EMPTY}\n"
+        "&{DEPLOYED_AIM_NAMES}    &{EMPTY}\n\n"
+        "*** Test Cases ***\n"
+        "Deploy\n"
+        "    A small Ready catalog AIM is deployed for cleanup testing\n\n"
+        "*** Keywords ***\n"
+        "All Ready AIMs\n"
+        "    ${aims}=    All Ready Aims Fixture\n"
+        "    RETURN    ${aims}\n\n"
+        "All Ready Aims Fixture\n"
+        "    ${aims}=    FixtureLib.All Ready Aims\n"
+        "    RETURN    ${aims}\n\n"
+        "All inference profiles\n"
+        "    ${profiles}=    FixtureLib.All Inference Profiles\n"
+        "    RETURN    ${profiles}\n\n"
+        "Test Name\n"
+        "    [Arguments]    ${name}\n"
+        "    RETURN    ${name}\n\n"
+        'A ready project "${name}" with user access exists\n'
+        "    No Operation\n\n"
+        "The project is given GPU quota once the cluster can grant it\n"
+        "    [Arguments]    ${gpu_count}    ${cpu_milli_cores}    ${memory_bytes}\n"
+        "    No Operation\n\n"
+        "The project's GPU quota is in force in its queue\n"
+        "    [Arguments]    ${gpu_count}\n"
+        "    No Operation\n\n"
+        "Find AIM record by image name\n"
+        "    [Arguments]    ${image}\n"
+        "    ${aim}=    FixtureLib.Find Aim    ${image}\n"
+        "    RETURN    ${aim}\n\n"
+        "Skip if no cluster profiles for AIM\n"
+        "    [Arguments]    ${aim_id}\n"
+        "    No Operation\n\n"
+        "Get Project Namespace\n"
+        "    RETURN    ns\n\n"
+        "Deploy AIM\n"
+        "    [Arguments]    ${model}    ${deploy_data}    ${namespace}    ${expected_status}=any\n"
+        f"    ${{response}}=    FixtureLib.Post Deploy    ${{model}}    ${{deploy_data}}    {payload_file}\n"
+        "    RETURN    ${response}\n\n"
+        "Get AIM Service By ID\n"
+        "    [Arguments]    ${service_id}    ${expected_status}=200\n"
+        "    ${response}=    FixtureLib.Service By Id    ${service_id}\n"
+        "    RETURN    ${response}\n\n"
+        "Api key exists for user\n"
+        "    No Operation\n\n"
+        "Api key is assigned to AIMS model\n"
+        "    No Operation\n\n"
+        f"{_keyword_source('A small Ready catalog AIM is deployed for cleanup testing')}\n"
+        f"{_keyword_source('Test Template: Deploy AIM Model')}\n"
+    )
+    output = tmp_path / "output.xml"
+    exit_code = robot.run(
+        str(suite), output=str(output), log="NONE", report="NONE", stdout=None, stderr=None, pythonpath=[str(tmp_path)]
+    )
+
+    assert exit_code == 0, output.read_text()[-2000:] if output.exists() else f"robot exit {exit_code}"
+    payload = json.loads(payload_file.read_text())
+    assert payload["model"] == "model-8b"
+    assert payload["profileName"] == "model-8b-1gpu"
+
+
+def test_catalog_keywords_resolve_every_keyword_they_call_through_their_own_imports(tmp_path: Path) -> None:
+    """Dry-runs the real resource, imports included, so a call to a keyword the resource cannot
+    reach fails here rather than on a cluster."""
+    specs = Path(__file__).parent
+    repo = specs.parents[3]
+    suite = tmp_path / "resolve.robot"
+    suite.write_text(
+        "*** Settings ***\n"
+        f"Resource    {RESOURCE}\n"
+        # Suites using aim_catalog.resource import this library themselves; see aim_catalog_cleanup.robot.
+        "Library    AimCatalogGenerator\n\n"
+        "*** Test Cases ***\n"
+        "Resolve\n"
+        "    Test Template: Deploy AIM Model    registry.example.com/model:1.0.0    ${False}\n"
+        "    A small Ready catalog AIM is deployed for cleanup testing\n"
+    )
+    output = tmp_path / "output.xml"
+    pythonpath = [
+        specs,
+        repo / "testing",
+        repo / "testing" / "libraries",
+        repo / "apps" / "api" / "airm" / "specs",
+        specs / "libraries",
+        repo / "apps" / "api" / "airm" / "specs" / "libraries",
+    ]
+    exit_code = robot.run(
+        str(suite),
+        dryrun=True,
+        output=str(output),
+        log="NONE",
+        report="NONE",
+        stdout=io.StringIO(),
+        stderr=io.StringIO(),
+        pythonpath=[str(path) for path in pythonpath],
+    )
+    assert exit_code == 0, output.read_text()[-3000:]

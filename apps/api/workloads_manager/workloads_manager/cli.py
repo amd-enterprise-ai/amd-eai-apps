@@ -6,7 +6,6 @@
 
 import os
 import sys
-from pathlib import Path
 
 import httpx
 import inquirer
@@ -46,27 +45,28 @@ def cli(debug: bool) -> None:
 
 
 @cli.command()
-@click.option("--force", is_flag=True, help="Force reset of the repository")
 @click.option("--skip-patches", is_flag=True, help="Skip patch application")
-def init(force: bool = False, skip_patches: bool = False) -> None:
-    """Initialize or reset the workloads repository and apply patches.
+def init(skip_patches: bool = False) -> None:
+    """Fetch the pinned workload charts and apply patches.
 
     This will:
-    1. Reset the repository to a clean state
+    1. Rebuild the workloads tree from the chart versions in CHART_VERSIONS.yaml,
+       discarding any local edits
     2. Apply all available patches
     """
-    # Initialize the repository (clone or reset)
-    console.print("Initializing repository...")
-    init_result = repository.initialize(force)
+    console.print("Fetching pinned workload charts...")
+    init_result = repository.initialize()
 
     if not init_result["success"]:
-        # The message quotes PATCHED_VERSION's contents, so it must be escaped: an
+        # The message quotes the pin file's contents, so it must be escaped: an
         # unescaped "[/]" in that file would silently delete part of the very value
         # this diagnostic exists to quote, or raise MarkupError and lose the line.
         console.print(f"[bold red]❌ {escape(init_result['message'])}")
         sys.exit(1)
-    else:
-        console.print(f"✅ Repository initialized to commit {init_result['commit'][:8]}")
+
+    console.print("✅ Workloads initialized:")
+    for workload, version in init_result["charts"].items():
+        console.print(f"  - {workload} {version}")
 
     if skip_patches:
         console.print("\nSkipping patch application...")
@@ -101,34 +101,29 @@ def init(force: bool = False, skip_patches: bool = False) -> None:
 
 @cli.command()
 def update():
-    """Update the workloads repository and reapply patches."""
-    # Check if repo exists
-    workloads_dir = Path(config.WORKLOADS_DIR)
-    if not workloads_dir.exists():
-        click.echo("❌ Workloads repository not found. Run 'wm init' first.")
-        sys.exit(1)
-
-    # Update the repository
-    console.print("Updating workloads repository...")
-    update_result = repository.update_repo()
+    """Move each chart pin to its newest release and reapply patches."""
+    console.print("Checking the registry for newer chart releases...")
+    update_result = repository.update_pins()
 
     if not update_result["success"]:
-        console.print(f"[bold red]❌ {update_result['message']}")
+        console.print(f"[bold red]❌ {escape(update_result['message'])}")
         sys.exit(1)
 
-    # Show commit information
-    if update_result.get("updated", False):
-        old_commit = update_result.get("old_commit", "")[:8]
-        new_commit = update_result.get("commit", "")[:8]
-        console.print(f"[bold green]✅ Updated from {old_commit} to {new_commit}[/]")
+    for chart in update_result["charts"]:
+        workload, old, new = chart["workload"], chart["old"], chart["new"]
+        if old != new:
+            console.print(f"[bold green]✅ {workload}: {old} → {new}[/]")
+        elif not chart["has_release"]:
+            console.print(f"[yellow]⚠️ {workload}: no release published yet, kept at {old}[/]")
+        else:
+            console.print(f"[green]✅ {workload}: already at newest release {old}[/]")
+        if chart["newer_major"]:
+            console.print(
+                f"[yellow]   {workload} {chart['newer_major']} is available. Major versions change the chart's "
+                f"interface, so review it and pin it in {repository.PIN_FILE_NAME} by hand.[/]"
+            )
 
-        # Show commit log if available
-        if update_result.get("commit_log"):
-            console.print("\n[bold]Commits included in this update:[/]")
-            for line in update_result["commit_log"].splitlines():
-                console.print(f"  {line}")
-    else:
-        console.print(f"[green]✅ Repository already up to date at commit {update_result['commit'][:8]}[/]")
+    console.print(escape(update_result["message"]))
 
     # Apply patches
     console.print("\nApplying patches to workloads...")
@@ -207,13 +202,13 @@ def register(workload: str | None, url: str, yes: bool = False) -> None:
     # Check repository and token
     dir_status = repository.check_directories()
     if not dir_status["workloads_repo_exists"]:
-        console.print("[bold red]⚠️ Workloads repository not found. Cloning repo...[/]")
-        init_result = repository.initialize(force=True)
+        console.print("[bold red]⚠️ Workloads not found. Fetching pinned charts...[/]")
+        init_result = repository.initialize()
 
-        # Without this check a failed clone falls through to patching an absent or partial
-        # tree, and the operator sees a patch error instead of the clone error that caused it.
+        # Without this check a failed fetch falls through to patching an absent or partial
+        # tree, and the operator sees a patch error instead of the fetch error that caused it.
         if not init_result["success"]:
-            console.print(f"[bold red]❌ {init_result['message']}[/]")
+            console.print(f"[bold red]❌ {escape(init_result['message'])}[/]")
             sys.exit(1)
 
         results = patches.apply_patches()
@@ -226,7 +221,7 @@ def register(workload: str | None, url: str, yes: bool = False) -> None:
                     console.print(f"  - {result['name']}: {result['message']}")
 
             # A failed patch leaves conflict markers in the vendored chart, so registering it
-            # now would publish unparseable YAML, the exact failure this clone step exists to prevent.
+            # now would publish unparseable YAML, the exact failure this fetch step exists to prevent.
             console.print(
                 "[bold red]The workloads tree is left in a broken state. Fix the patches and re-run 'wm init'.[/]"
             )
@@ -388,14 +383,30 @@ def status():
 
     git_status = repository.get_repo_status()
     if "error" in git_status:
-        console.print(f"\nGit Status: ❌ {git_status['error']}")
+        console.print(f"\nCharts: ❌ {escape(git_status['error'])}")
     else:
-        console.print("\nGit Status:")
-        console.print(f"  Branch: {git_status['branch']}")
-        console.print(f"  Commit: {git_status['commit']}")
-        # Only show the first line of the commit message
-        first_line = git_status["commit_message"].split("\n")[0].strip()
-        console.print(f"  Message: {first_line}")
+        console.print("\n[bold]Charts:[/]")
+        if git_status["pin_error"]:
+            # The message quotes the pin file, so its contents must not be read as markup.
+            console.print(f"  [bold yellow]{escape(git_status['pin_error'])}[/]")
+
+        charts_table = rich.table.Table(show_header=True, header_style="bold")
+        charts_table.add_column("Workload")
+        charts_table.add_column("Pinned")
+        charts_table.add_column("Fetched")
+        charts_table.add_column("Source revision")
+        for chart in git_status["charts"]:
+            pinned, fetched = chart["pinned"], chart["fetched"]
+            fetched_style = "[green]" if pinned and fetched == pinned else "[bold yellow]"
+            charts_table.add_row(
+                escape(chart["workload"]),
+                escape(pinned or "-"),
+                f"{fetched_style}{escape(fetched or '-')}[/]",
+                escape(chart["revision"] or "-"),
+            )
+        console.print(charts_table)
+        if any(chart["pinned"] != chart["fetched"] for chart in git_status["charts"]):
+            console.print("  [bold yellow]The fetched charts do not match the pins. Run 'wm init'.[/]")
 
         # Get changed workloads
         changed_workloads, non_workload_changes = get_changed_workloads()

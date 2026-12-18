@@ -35,12 +35,13 @@ def merge_helm_values(layers: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
 
 
 def resolve_hyperparameters(values: Mapping[str, Any]) -> FinetuningHyperparameters:
-    """Read the defaults a recipe trains with from its fully merged Helm values.
+    """Read the hyperparameters explicitly declared in merged Helm values.
 
     The paths read here must stay aligned with the ones job submission writes, or a recipe's
-    advertised default and the value a caller overrides end up describing different knobs. A value
-    that cannot be read as a finite number is reported as null rather than guessed at: a wrong
-    default silently trains the wrong job for hours.
+    advertised default and the value a caller overrides end up describing different knobs. Chart
+    template defaults are intentionally not applied here: recipe discovery shows an unset field as
+    automatic. A value that cannot be read as a finite number is reported as null rather than
+    guessed at.
     """
     config = values.get("finetuning_config")
     peft = _read(config, *PEFT_KWARGS_PATH)
@@ -61,6 +62,17 @@ def resolve_hyperparameters(values: Mapping[str, Any]) -> FinetuningHyperparamet
             else None
         ),
     )
+
+
+def resolve_effective_hyperparameters(values: Mapping[str, Any]) -> FinetuningHyperparameters:
+    """Read the values a submitted job will use, including the chart's batch-size default."""
+    hyperparameters = resolve_hyperparameters(values)
+    if hyperparameters.batch_size is not None:
+        return hyperparameters
+
+    # The chart renders an unset total_train_batch_size as finetuningGpus. Keep the provenance
+    # annotation aligned with that rendered configuration while recipe discovery preserves "Auto".
+    return hyperparameters.model_copy(update={"batch_size": _as_int(values.get("finetuningGpus"))})
 
 
 def _read(node: Any, *keys: str) -> Any:

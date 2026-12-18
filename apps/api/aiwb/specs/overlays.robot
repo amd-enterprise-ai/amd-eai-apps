@@ -13,7 +13,7 @@ Test Teardown       Clean Up Overlay Test Environment
 *** Test Cases ***
 Create new overlay
     [Documentation]    Verify that a new overlay can be created for an existing chart
-    [Tags]                  overlays                create                  smoke
+    [Tags]                  overlays                create                  smoke    pr-smoke
 
     Given required overlay files exist
     When create overlay request is sent
@@ -40,7 +40,7 @@ List overlays filtered by chart
 
 Get overlay by ID
     [Documentation]    Verify that an overlay can be retrieved by its ID
-    [Tags]                  overlays                get                     smoke
+    [Tags]                  overlays                get                     smoke    pr-smoke
 
     Given an overlay exists
     When get overlay request is sent

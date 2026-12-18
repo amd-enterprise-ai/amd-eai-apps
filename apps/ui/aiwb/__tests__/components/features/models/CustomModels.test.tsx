@@ -63,11 +63,16 @@ vi.mock('@/components/features/models/DeployCustomAIMDrawer', () => ({
   DeployCustomAIMDrawer: ({
     model,
     supportsProfileSelection,
+    capability,
   }: {
     model: { resourceName?: string };
     supportsProfileSelection?: boolean;
+    capability?: string;
   }) => (
-    <div data-testid="deploy-custom-aim-drawer-stub">
+    <div
+      data-testid="deploy-custom-aim-drawer-stub"
+      data-capability={capability}
+    >
       {`${model?.resourceName}/${supportsProfileSelection}`}
     </div>
   ),
@@ -412,6 +417,36 @@ describe('CustomModels (card grid)', () => {
       expect(
         screen.getByTestId('deploy-custom-aim-drawer-stub'),
       ).toHaveTextContent('aim-test/true');
+    });
+  });
+
+  it('deploys with the capability recorded at onboarding, not one read from edited tags', async () => {
+    // The tags were edited to look like chat after onboarding; the model still
+    // runs the transcription runtime it was onboarded with.
+    (customModelsApiMocks.listCustomModels as Mock).mockResolvedValue([
+      buildAggregatedAIM({
+        repository: 'whisper-cr',
+        aggregatedOverrides: {
+          title: 'Whisper',
+          tags: ['text-generation'],
+          capability: 'transcription',
+        },
+      }),
+    ]);
+
+    await act(async () => {
+      render(<CustomModels />, { wrapper });
+    });
+    await waitFor(() => {
+      expect(screen.getByText('Whisper')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByTestId('custom-model-card-deploy'));
+
+    await waitFor(() => {
+      expect(
+        screen.getByTestId('deploy-custom-aim-drawer-stub'),
+      ).toHaveAttribute('data-capability', 'transcription');
     });
   });
 

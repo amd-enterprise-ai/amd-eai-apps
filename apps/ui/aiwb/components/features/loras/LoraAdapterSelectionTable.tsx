@@ -37,6 +37,8 @@ const columns: TableColumns<AdapterTableField> = [
   { key: AdapterTableField.CREATED_AT, sortable: true },
 ];
 
+const NEAR_LIMIT_REMAINING = 5;
+
 type LoraAdapterSelectionTableProps = {
   adapters: LoraAdapter[];
   isLoading: boolean;
@@ -58,6 +60,10 @@ export const LoraAdapterSelectionTable = ({
   // cap (editing a deployment already serving the maximum) warns immediately
   // instead of waiting for the next toggle.
   const limitReached = selectedNames.length >= maxSelectionCount;
+  // The cap is per deployment, not a project total, so it is only shown once
+  // it starts to constrain the selection; shown upfront it reads as "N LoRAs exist".
+  const nearLimit =
+    maxSelectionCount - selectedNames.length <= NEAR_LIMIT_REMAINING;
   const filteredAdapters = useMemo(() => {
     const query = searchQuery.trim().toLocaleLowerCase();
     if (!query) return adapters;
@@ -171,10 +177,12 @@ export const LoraAdapterSelectionTable = ({
       >
         {limitReached
           ? t('selection.limitReached', { count: maxSelectionCount })
-          : t('selection.count', {
-              selected: selectedNames.length,
-              count: maxSelectionCount,
-            })}
+          : nearLimit
+            ? t('selection.nearLimit', {
+                selected: selectedNames.length,
+                count: maxSelectionCount,
+              })
+            : t('selection.count', { selected: selectedNames.length })}
       </p>
     </div>
   );

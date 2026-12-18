@@ -218,6 +218,78 @@ describe('ActionsDropdown', () => {
     });
   });
 
+  describe('Section divider', () => {
+    it('draws a separator after a section that asks for one', async () => {
+      render(
+        <ActionsDropdown
+          actions={[
+            {
+              key: 'group',
+              label: 'Group',
+              isSection: true,
+              showDivider: true,
+              onPress: vi.fn(),
+              actions: [{ key: 'item1', label: 'Item 1', onPress: vi.fn() }],
+            },
+            { key: 'after', label: 'After', onPress: vi.fn() },
+          ]}
+        />,
+      );
+      await openMenu();
+
+      await waitFor(() => {
+        expect(screen.getByText('After')).toBeInTheDocument();
+        expect(screen.getByRole('separator')).toBeInTheDocument();
+      });
+    });
+
+    it('draws no separator when the section does not ask for one', async () => {
+      render(
+        <ActionsDropdown
+          actions={[
+            {
+              key: 'group',
+              label: 'Group',
+              isSection: true,
+              onPress: vi.fn(),
+              actions: [{ key: 'item1', label: 'Item 1', onPress: vi.fn() }],
+            },
+          ]}
+        />,
+      );
+      await openMenu();
+
+      await waitFor(() => {
+        expect(screen.getByText('Item 1')).toBeInTheDocument();
+      });
+      expect(screen.queryByRole('separator')).not.toBeInTheDocument();
+    });
+  });
+
+  describe('End content', () => {
+    it('renders end content after the label of a leaf item', async () => {
+      render(
+        <ActionsDropdown
+          actions={[
+            {
+              key: 'item',
+              label: 'Item',
+              onPress: vi.fn(),
+              endContent: <span data-testid="end-icon" />,
+            },
+          ]}
+        />,
+      );
+      await openMenu();
+
+      await waitFor(() => {
+        expect(screen.getByTestId('item')).toContainElement(
+          screen.getByTestId('end-icon'),
+        );
+      });
+    });
+  });
+
   describe('Submenus', () => {
     it('renders a submenu parent with the submenu affordance', async () => {
       render(
@@ -288,6 +360,29 @@ describe('ActionsDropdown', () => {
           'text-warning',
         );
       });
+    });
+  });
+
+  describe('Open state', () => {
+    const actions = [{ key: 'edit', label: 'Edit', onPress: vi.fn() }];
+
+    it('does not report anything before the menu is used', () => {
+      const onOpenChange = vi.fn();
+      render(<ActionsDropdown actions={actions} onOpenChange={onOpenChange} />);
+
+      expect(onOpenChange).not.toHaveBeenCalled();
+    });
+
+    it('reports when the menu opens and when it closes', async () => {
+      const onOpenChange = vi.fn();
+      render(<ActionsDropdown actions={actions} onOpenChange={onOpenChange} />);
+
+      await openMenu();
+      await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(true));
+      expect(onOpenChange).not.toHaveBeenCalledWith(false);
+
+      fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' });
+      await waitFor(() => expect(onOpenChange).toHaveBeenLastCalledWith(false));
     });
   });
 });

@@ -18,9 +18,11 @@
 import { APIRequestError } from '@amdenterpriseai/utils/app';
 
 import { apiClient, getApiClientErrorMessage } from '@/lib/api-client';
+import type { InferenceCapability } from '@/lib/app/aims';
 import { parseCustomModelDeleteErrorBody } from '@/lib/app/custom-models';
 
 import {
+  type AggregatedAIM,
   FINE_TUNED_LABEL,
   NAMESPACE_AIM_MODEL_LABEL,
   type AIMService,
@@ -139,6 +141,14 @@ const PROFILE_READY_STATE = 'Ready';
 export const isProfileDeployable = (profile: CustomProfileResponse): boolean =>
   Boolean(profile.profile) && profile.status?.state === PROFILE_READY_STATE;
 
+// States a profile passes through on its way to Ready. Failed, Degraded and the like are
+// outcomes: waiting on them would only repeat the same answer.
+const PROFILE_SETTLING_STATES = new Set(['', 'Pending', 'Progressing']);
+
+/** Whether a profile is still on its way to Ready, so its row is expected to change. */
+export const isProfileSettling = (profile: CustomProfileResponse): boolean =>
+  PROFILE_SETTLING_STATES.has(profile.status?.state ?? '');
+
 /**
  * Thrown when a profile write or delete returns 409.
  *
@@ -236,6 +246,38 @@ export function customModelServices(services: AIMService[]): AIMService[] {
       service.metadata.labels?.[NAMESPACE_AIM_MODEL_LABEL] === 'true' &&
       service.metadata.labels?.[FINE_TUNED_LABEL] !== 'true',
   );
+}
+
+/**
+ * What each custom-model deployment among `services` serves, keyed by AIMService
+ * id, as recorded on its model when onboarding chose the runtime.
+ *
+ * The inference API classifies every custom model as chat, so surfaces that
+ * offer chat or label a deployment's capability rely on this to keep
+ * speech-to-text deployments out of chat. A deployment whose model is not in
+ * `customModels` (deleted, or not visible to this user) is left out rather than
+ * guessed, so callers can treat it as unresolved.
+ */
+export function customModelServiceCapabilities(
+  services: AIMService[],
+  customModels: AggregatedAIM[],
+): Map<string, InferenceCapability> {
+  const capabilityByModelName = new Map(
+    customModels.map((model) => [
+      model.repository,
+      model.aggregated.capability,
+    ]),
+  );
+  const byServiceId = new Map<string, InferenceCapability>();
+  for (const service of customModelServices(services)) {
+    const capability = capabilityByModelName.get(
+      service.spec?.model?.name ?? '',
+    );
+    if (service.id && capability) {
+      byServiceId.set(service.id, capability);
+    }
+  }
+  return byServiceId;
 }
 
 /** The AIMModel resource names of the custom models behind a set of deployments. */

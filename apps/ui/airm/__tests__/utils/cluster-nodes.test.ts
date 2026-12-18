@@ -57,6 +57,11 @@ describe('getColorForGpuUuid', () => {
     const map = new Map([['uuid-wrap', palette.length]]);
     expect(getColorForGpuUuid('uuid-wrap', map, palette)).toBe(palette[0]);
   });
+
+  it('falls back to gray when palette is empty', () => {
+    const map = new Map([['uuid-empty', 0]]);
+    expect(getColorForGpuUuid('uuid-empty', map, [])).toBe('gray');
+  });
 });
 
 describe('filterGpuDevicesBySelection', () => {

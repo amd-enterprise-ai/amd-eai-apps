@@ -7,6 +7,9 @@ Documentation       Page object for the AIWB Models / AIM Catalog page.
 ...                 Contains selectors and atomic browser interactions only.
 ...                 Business logic and assertions belong in feature resources.
 
+Library             ../../libraries/E2EResilience.py
+Library             ../../libraries/VersionDefault.py
+
 
 *** Variables ***
 ${MODELS_PATH}                     /models/aim-catalog
@@ -15,13 +18,13 @@ ${FINE_TUNE_MODELS_PATH}           /fine-tuning/models
 ${DEPLOYED_MODELS_PATH}            /models/deployed-models
 ${AIM_CATALOG_SELECTOR}            [data-testid="aim-catalog"]
 ${AIM_CATALOG_LOADING_SELECTOR}    [data-testid="aim-catalog-loading"]
-${AIM_CARD_SELECTOR}               [data-testid="aim-catalog"] .grid > div
+${AIM_CARD_SELECTOR}               [data-testid="aim-catalog"] .grid > [data-slot="card"]
 ${DEPLOYED_MODELS_SELECTOR}        [data-testid="deployed-models"]
-# The wizard's accessible name tracks the "deployAIM.title" translation ("Model Deployment"),
-# not the AIM's name or the legacy "Deploy AIM" copy.
-${DEPLOY_WIZARD_SELECTOR}          role=dialog[name="Model Deployment"]
+# The wizard's accessible name starts with the "deployAIM.title" translation ("Model Deployment")
+# and continues with the subtitle, since both render inside the modal heading.
+${DEPLOY_WIZARD_SELECTOR}          role=dialog[name=/^Model Deployment/]
 ${ACTIONS_MENU_SELECTOR}           [role="menu"]
-${VERSION_SELECTOR}                [aria-label="Version"]
+${VERSION_SELECTOR}                [data-slot="select"]:has([data-slot="label"]:text-is("Container version")) [data-slot="select-trigger"]
 ${METRIC_SELECTOR}                 [data-testid="deployAimPerformanceModeGroup"]
 ${UNSUPPORTED_BANNER_SELECTOR}     [data-testid="unsupported-banner"]
 ${DEPLOY_WIZARD_MODEL_HEADER_SELECTOR}    css=[data-testid="deploy-aim-wizard-model-header"]
@@ -30,40 +33,46 @@ ${SEARCH_FILTER_SELECTOR}          input[placeholder*="Search"]
 ${CATALOG_DESCRIPTION_SELECTOR}    [data-testid="aim-catalog"] > p
 ${REQUEST_MODEL_CARD_SELECTOR}     [data-testid="request-model"]
 ${ACCELERATOR_LABEL_SELECTOR}      [data-testid="aim-card-accelerator-types"]
-${ACCELERATOR_FILTER_TRIGGER}      button[aria-label="Accelerator"]
-${ACCELERATOR_FILTER_MENU}         [role="menu"][aria-label="Accelerator"]
+${ACCELERATOR_FILTER_TRIGGER}      [role="button"][aria-label="Accelerator"]
+${ACCELERATOR_FILTER_MENU}         [role="listbox"][aria-label="Accelerator"]
 ${HAS_DEPLOYMENTS_CHIP_SELECTOR}   [data-testid="aim-card-has-deployments"]
+${AIM_CATALOG_EMPTY_SELECTOR}      [data-testid="aim-catalog-empty"]
 
 # Fine-tune Models tab selectors
 ${FINE_TUNE_MODELS_SELECTOR}          [data-testid="fine-tune-models"]
 ${FINETUNE_BTN_SELECTOR}              css=[data-testid="fine-tune-models-finetune"]
 ${BASE_MODEL_SELECT_SELECTOR}         css=[data-testid="baseModelSelect"]
+# The test id sits on the Select root (a div); only its trigger button reports disabled.
+${BASE_MODEL_SELECT_TRIGGER}          css=[data-testid="baseModelSelect"] [data-slot="select-trigger"]
 ${BASE_MODEL_OPTION_SELECTOR}         css=[role="option"][data-testid^="model-select-"]
 ${BASE_MODEL_EMPTY_MSG}               No fine-tuning recipes available for your cluster hardware
 ${DATASET_SELECTOR_TABLE}             css=[data-testid="dataset-selector"]
-${DATASET_ROW_CHECKBOX_SELECTOR}      css=[data-testid="dataset-selector"] [aria-label^="Select row "]
-${DATASET_SELECT_ALL_SELECTOR}        css=[data-testid="dataset-selector"] [aria-label="Select all"]
+${DATASET_SELECT_ALL_LABEL_SELECTOR}    css=[data-testid="dataset-selector"] label[data-slot="checkbox-content"]:has([aria-label="Select all"])
+# Each row checkbox input is visually hidden inside its label, which takes the click.
+${DATASET_ROW_CHECKBOX_LABEL_SELECTOR}    css=[data-testid="dataset-selector"] label[data-slot="checkbox-content"]:has([aria-label^="Select row "])
 ${DATASET_SIZE_HEADER_SELECTOR}       css=[data-testid="dataset-selector"] th:has-text("Size")
 ${DATASET_SIZE_CELL_SELECTOR}         css=[data-testid="dataset-selector"] tr:has([aria-label^="Select row "]) td:nth-child(3)
 ${FINETUNE_WIZARD_NEXT_BTN}           css=[data-testid="wizard-next"]
 ${FINETUNE_WIZARD_BACK_BTN}           css=[data-testid="wizard-back"]
 ${HYPERPARAMETERS_SUMMARY_SELECTOR}   css=[data-testid="wizard-step-hyperparameters"]
-${CUSTOMIZE_HYPERPARAMETERS_TOGGLE}   css=[data-testid="customize-hyperparameters-toggle"]
+# The HeroUI v3 switch input sits under its thumb, which intercepts pointer events, so
+# the visible control takes the click and the input is only read for its checked state.
+${CUSTOMIZE_HYPERPARAMETERS_TOGGLE}   role=switch[name="Customize hyperparameters"]
+${CUSTOMIZE_HYPERPARAMETERS_CONTROL}    css=[data-testid="customize-hyperparameters-toggle"] [data-slot="switch-control"]
 ${LORA_TYPE_RADIO_SELECTOR}           role=radio[name="LoRA"]
+${LORA_TYPE_LABEL_SELECTOR}           css=[data-testid="fine-tuning-type-selector"] label:has(input[value="lora"])
 ${FINETUNE_TYPE_SELECTOR}             css=[data-testid="fine-tuning-type-selector"]
-# HeroUI's NumberInput renders TWO inputs in the same wrapper: a hidden input
-# carrying name= for form submission, and a type="text" input the user types into
-# (react-aria avoids type="number" so locale formatting works). The visible input
-# has data-slot="input" but no name; selectors must scope through the wrapper to
-# disambiguate batchSize from epochs/learningRate.
-${BATCH_SIZE_WRAPPER_SELECTOR}        css=[data-slot="inner-wrapper"]:has(input[name="batchSize"])
-${BATCH_SIZE_INPUT_SELECTOR}          ${BATCH_SIZE_WRAPPER_SELECTOR} >> css=input[data-slot="input"]
-${BATCH_SIZE_INCREMENT_SELECTOR}      ${BATCH_SIZE_WRAPPER_SELECTOR} >> css=[data-slot="increase-button"]
-${LORA_RANK_INPUT_SELECTOR}           role=spinbutton[name="Rank"]
-${LORA_ALPHA_INPUT_SELECTOR}          role=spinbutton[name="Alpha"]
-${LORA_DROPOUT_INPUT_SELECTOR}        role=spinbutton[name="Dropout"]
-${EPOCHS_INPUT_SELECTOR}              role=spinbutton[name="Number of epochs"]
-${LEARNING_RATE_INPUT_SELECTOR}       role=spinbutton[name="Learning rate multiplier"]
+# HeroUI v3's NumberField renders a text input (role textbox) labelled by its field label and
+# +/- buttons inside the same group. Which button element renders depends on whether the recipe
+# recommends a batch size, so the increment is located by its accessible name, which both share.
+${BATCH_SIZE_FIELD_SELECTOR}          xpath=//label[normalize-space()="Batch size"]/parent::div
+${BATCH_SIZE_INPUT_SELECTOR}          ${BATCH_SIZE_FIELD_SELECTOR} >> css=input[data-slot="number-field-input"]
+${BATCH_SIZE_INCREMENT_SELECTOR}      ${BATCH_SIZE_FIELD_SELECTOR} >> role=button[name="Increase"]
+${LORA_RANK_INPUT_SELECTOR}           role=textbox[name="Rank"]
+${LORA_ALPHA_INPUT_SELECTOR}          role=textbox[name="Alpha"]
+${LORA_DROPOUT_INPUT_SELECTOR}        role=textbox[name="Dropout"]
+${EPOCHS_INPUT_SELECTOR}              role=textbox[name="Number of epochs"]
+${LEARNING_RATE_INPUT_SELECTOR}       role=textbox[name="Learning rate multiplier"]
 ${FINETUNE_DATASET_LIMIT_TOAST_SELECTOR}    css=[data-slot="toast"]:has-text("You can select up to 10 datasets")
 ${FINE_TUNE_MODELS_ROW_ACTION_BTN}    css=button[aria-label="Actions"]
 ${FINE_TUNE_MODELS_FINETUNE_OPTION}   css=[data-testid="finetune"]
@@ -105,6 +114,7 @@ ${CUSTOM_PROFILES_TABLE_SELECTOR}          css=[data-testid="custom-profiles"]
 ${CUSTOM_PROFILES_BACK_SELECTOR}           css=[data-testid="custom-profiles-back"]
 ${CUSTOM_PROFILES_NEW_SELECTOR}            css=[data-testid="custom-profiles-new-profile"]
 ${CUSTOM_PROFILES_ROW_SELECTOR}            css=[data-testid="custom-profiles"] tbody tr
+${CUSTOM_PROFILES_LOAD_ERROR_TEXT}         Failed to load profiles
 ${CUSTOM_PROFILE_DELETE_MENU_ITEM_SELECTOR}    css=[role="menuitem"]:has-text("Delete")
 ${CUSTOM_PROFILE_EDIT_MENU_ITEM_SELECTOR}    css=[role="menuitem"]:has-text("Edit")
 ${CUSTOM_PROFILE_DEPLOY_MENU_ITEM_SELECTOR}    css=[role="menuitem"]:has-text("Deploy with this profile")
@@ -137,6 +147,7 @@ ${CUSTOM_MODEL_CARD_READY_SELECTOR}           css=[data-testid="custom-model-car
 ${CUSTOM_MODEL_CARD_DEPLOY_BUTTON_SELECTOR}   css=[data-testid="custom-model-card-deploy"]
 ${CUSTOM_MODELS_EMPTY_STATE_SELECTOR}         css=[data-testid="custom-models-empty"]
 ${PROJECT_HF_TOKEN_SELECTOR}               css=[data-testid="project-hf-token-selector"]
+${PROJECT_HF_TOKEN_TRIGGER_SELECTOR}       css=[data-testid="project-hf-token-selector"] button
 ${CUSTOM_MODEL_EDIT_LOAD_ERROR_SELECTOR}   css=[data-testid="custom-model-edit-error"]
 
 # Source-family selectors. The wizard's first step picks between a Hugging Face
@@ -163,19 +174,24 @@ ${RUNTIME_CONTAINER_VERSION_SELECTOR}          css=[data-testid="custom-model-im
 ${SELECT_LISTBOX_OPTIONS_SELECTOR}             css=[role="listbox"] [role="option"]
 
 # Catalog deploy wizard — advanced profile overrides.
-${DEPLOY_ADVANCED_TOGGLE_SELECTOR}             css=[data-testid="deployAimPerformanceMode-advanced"]
-${DEPLOY_ADVANCED_PRECISION_SELECTOR}          css=[aria-label="Precision"]
-${DEPLOY_PERSONALIZATION_TOGGLE_SELECTOR}      css=[data-testid="personalization-toggle"]
+${DEPLOY_ADVANCED_TOGGLE_SELECTOR}             css=[data-testid="deployAimPerformanceMode-advanced"] [data-slot="radio-control"]
+${DEPLOY_ADVANCED_PRECISION_SELECTOR}          css=[data-slot="select"]:has([data-slot="label"]:text-is("Precision")) [data-slot="select-trigger"]
+${DEPLOY_PERSONALIZATION_SWITCH_SELECTOR}      css=[data-testid="personalization-toggle"][role="switch"], [data-testid="personalization-toggle"] [role="switch"]
+${DEPLOY_PERSONALIZATION_SWITCH_CONTROL_SELECTOR}    css=[data-testid="personalization-toggle"] [data-slot="switch-control"]
 ${DEPLOY_PERSONALIZATION_MAX_RANK_SELECTOR}    css=[data-testid="deploy-personalization-max-rank"]
 ${DEPLOY_PERSONALIZATION_ADAPTERS_SELECTOR}    css=[data-testid="lora-adapters-selector"]
 ${DEPLOY_PERSONALIZATION_ADAPTERS_READY_SELECTOR}
 ...    css=[data-testid="lora-adapters-selector"][data-loading="false"]
-${DEPLOY_WIZARD_SUBMIT_BUTTON_SELECTOR}        role=button[name="Deploy"]
+# The wizard's last step is completed with "Submit"; the models page behind it has a "Deploy"
+# button on every card, which an unscoped name match would pick instead.
+${DEPLOY_WIZARD_SUBMIT_BUTTON_SELECTOR}        ${DEPLOY_WIZARD_SELECTOR} >> role=button[name="Submit"]
 
 # Deploy AIM wizard — the Next button's accessible name tracks the "actions.next"
 # translation ("Next"); the wizard has no dedicated testid for it.
 ${DEPLOY_WIZARD_NEXT_BUTTON_SELECTOR}          role=button[name="Next"]
-${DEPLOY_WIZARD_UNOPTIMIZED_WARNING_SELECTOR}  text="Unoptimized profile"
+${DEPLOY_WIZARD_PERFORMANCE_MODES_SELECTOR}
+...    css=[data-testid="wizard-step-performance"] [data-testid="deployAimPerformanceModeGroup"]
+${DEPLOY_WIZARD_UNOPTIMIZED_WARNING_SELECTOR}  css=[data-slot="alert-title"]:text-is("Unoptimized profile")
 ${CUSTOM_MODEL_EDIT_LOADING_SELECTOR}      css=[data-testid="custom-model-edit-loading"]
 ${IMPORT_WIZARD_DISPLAY_NAME_SELECTOR}     css=[data-testid="custom-model-import-page"] input[name="displayName"]
 ${IMPORT_WIZARD_DUP_WARNING_SELECTOR}      css=[data-testid="custom-model-import-duplicate-name-warning"]
@@ -188,14 +204,15 @@ ${IMPORT_WIZARD_DUP_WARNING_SELECTOR}      css=[data-testid="custom-model-import
 ${FINE_TUNE_MODELS_TABLE_ROW}           css=${FINE_TUNE_MODELS_SELECTOR} table tbody tr
 ${FINE_TUNE_MODELS_PAGINATION}          css=${FINE_TUNE_MODELS_SELECTOR} [role="navigation"]
 ${FINE_TUNE_MODELS_NEXT_PAGE_BTN}       css=${FINE_TUNE_MODELS_SELECTOR} button[aria-label="next page button"]
-# HF token section — the h4 heading is the stable anchor; the section is only
+# HF token section — the warning alert's title is the stable anchor; the section is only
 # mounted when the selected base model is gated, so its presence/absence
 # proves the gating flag was respected.
-${HF_TOKEN_SECTION_SELECTOR}            css=h4:has-text("Hugging Face Authentication")
-${FINETUNE_CONFIRM_BTN_SELECTOR}        button[aria-label="Start training"]
+${HF_TOKEN_SECTION_SELECTOR}            css=[data-slot="alert-title"]:has-text("Hugging Face authentication")
+${FINETUNE_CONFIRM_BTN_SELECTOR}        css=[data-testid="wizard-next"]
 ${FINETUNE_DISPLAY_NAME_INPUT}          css=input[name="displayName"]
 ${FINETUNE_DESCRIPTION_INPUT}           css=input[name="description"]
 ${FINE_TUNE_MODELS_DETAILS_OPTION}      css=[data-testid="details"]
+${MODEL_DETAILS_MODAL}                   css=[data-testid="model-details-modal"]
 
 # HuggingFaceTokenSelector "Add new" popover — shared across every consumer of
 # ProjectHuggingFaceTokenSelector (finetune wizard, catalog deploy wizard,
@@ -244,11 +261,13 @@ Click deploy button on card
     Click    ${selector}
 
 Click actions menu button on card
-    [Documentation]    Clicks the actions menu (three dots) on a specific AIM card.
-    ...                Waits for the button to become enabled since deployment data loads
-    ...                asynchronously and the button is disabled until deployments are detected.
+    [Documentation]    Clicks the actions menu (three dots) on a specific AIM card of a model that
+    ...                has deployments. Waits for the "Has deployments" chip first: the menu button
+    ...                is enabled as soon as the card renders, but the deployments it lists load
+    ...                asynchronously, so the chip is what shows they were detected.
     [Arguments]    ${aim_name}
 
+    AIM card has deployments chip should be visible    ${aim_name}
     VAR    ${selector}    css=${AIM_CARD_SELECTOR}:has-text("${aim_name}") >> css=button[aria-label="Actions"]
     Wait For Elements State    ${selector}    visible    timeout=15s
     Wait For Elements State    ${selector}    enabled    timeout=30s
@@ -296,6 +315,22 @@ Get version selector text
     Wait For Elements State    ${selector}    visible    timeout=10s
     ${text}=    Get Text    ${selector}
     RETURN    ${text}
+
+Get version selector option texts
+    [Documentation]    Returns the text of every option in the version selector, leaving it closed.
+
+    Click    css=${VERSION_SELECTOR}
+    Wait For Elements State    css=[role="listbox"]    visible    timeout=10s
+    ${texts}=    Get Open Select Option Texts    ${SELECT_LISTBOX_OPTIONS_SELECTOR}
+    Keyboard Key    press    Escape
+    RETURN    ${texts}
+
+Get element count in
+    [Documentation]    Returns how many elements match ${selector} inside ${container}.
+    [Arguments]    ${container}    ${selector}
+
+    ${count}=    Get Element Count    css=${container} ${selector}
+    RETURN    ${count}
 
 Get AIM card count
     [Documentation]    Returns the number of AIM cards displayed in the catalog grid.
@@ -436,7 +471,7 @@ Open accelerator filter
 Select accelerator filter option "${label}"
     [Documentation]    Selects an option (e.g. "GPU" or "CPU") inside the open Accelerator filter.
 
-    VAR    ${selector}    css=${ACCELERATOR_FILTER_MENU} [role="menuitemcheckbox"]:has-text("${label}")
+    VAR    ${selector}    css=${ACCELERATOR_FILTER_MENU} [role="option"]:has-text("${label}")
     Wait For Elements State    ${selector}    visible    timeout=10s
     Click    ${selector}
 
@@ -444,7 +479,7 @@ Close accelerator filter
     [Documentation]    Dismisses the Accelerator dropdown via Escape so subsequent
     ...                catalog cards are not obscured by the open menu.
 
-    Press Keys    None    Escape
+    Keyboard Key    press    Escape
 
 Open status filter
     [Documentation]    Opens the Statuses multi-select filter above the Deployed Models table.
@@ -581,7 +616,7 @@ Click actions menu on custom profile row
     [Documentation]    Opens the row actions menu on the profile row at the given index.
     [Arguments]    ${index}
 
-    Wait For Elements State    ${CUSTOM_PROFILES_ROW_SELECTOR}    visible    timeout=30s
+    Wait For Elements State    ${CUSTOM_PROFILES_ROW_SELECTOR} >> nth=${index}    visible    timeout=30s
     ${buttons}=    Get Elements    ${CUSTOM_PROFILES_ROW_SELECTOR} >> css=button[aria-label="Actions"]
     Should Be True    len($buttons) > ${index}    msg=Expected a profile row at index ${index}
     Click    ${buttons}[${index}]
@@ -786,35 +821,34 @@ Select first training dataset
     [Documentation]    Selects the first available dataset in the Training step.
 
     Wait For Elements State    ${DATASET_SELECTOR_TABLE}    visible    timeout=10s
-    Wait For Elements State    ${DATASET_ROW_CHECKBOX_SELECTOR}    visible    timeout=10s
-    Click    ${DATASET_ROW_CHECKBOX_SELECTOR} >> nth=0
+    Select training dataset by index    0
 
 Select training dataset by index
     [Documentation]    Selects an available dataset by its zero-based row index.
     [Arguments]    ${index}
 
-    VAR    ${selector}    ${DATASET_ROW_CHECKBOX_SELECTOR} >> nth=${index}
+    VAR    ${selector}    ${DATASET_ROW_CHECKBOX_LABEL_SELECTOR} >> nth=${index}
     Wait For Elements State    ${selector}    visible    timeout=10s
     Click    ${selector}
 
 Select all training datasets
     [Documentation]    Selects every dataset available in the Training step.
 
-    Wait For Elements State    ${DATASET_SELECT_ALL_SELECTOR}    visible    timeout=10s
-    Click    ${DATASET_SELECT_ALL_SELECTOR}
+    Wait For Elements State    ${DATASET_SELECT_ALL_LABEL_SELECTOR}    visible    timeout=10s
+    Click    ${DATASET_SELECT_ALL_LABEL_SELECTOR}
 
 Dataset selector should show file sizes
     [Documentation]    Verifies the dataset selector shows a formatted size for available data.
 
     Wait For Elements State    ${DATASET_SIZE_HEADER_SELECTOR}    visible    timeout=10s
-    Wait For Elements State    ${DATASET_SIZE_CELL_SELECTOR}    visible    timeout=10s
+    Wait For Elements State    ${DATASET_SIZE_CELL_SELECTOR} >> nth=0    visible    timeout=10s
     ${size}=    Get Text    ${DATASET_SIZE_CELL_SELECTOR} >> nth=0
     Should Match Regexp    ${size}    ^[0-9]+(?:\\.[0-9]{2})? (?:B|KB|MB|GB|TB|PB)$
 
 Select LoRA fine-tuning type
     [Documentation]    Selects LoRA adapter output in the Training step.
     Wait For Elements State    ${LORA_TYPE_RADIO_SELECTOR}    enabled    timeout=10s
-    Click    ${LORA_TYPE_RADIO_SELECTOR}
+    Click    ${LORA_TYPE_LABEL_SELECTOR}
 
 Get LoRA fine-tuning type enabled state
     [Documentation]    Returns whether the LoRA output option can be chosen in the Training step.
@@ -845,8 +879,9 @@ Get chosen fine-tuning type name
 Enable hyper-parameter customization
     [Documentation]    Enables custom values in the Hyper-parameters step.
 
-    Wait For Elements State    ${CUSTOMIZE_HYPERPARAMETERS_TOGGLE}    visible    timeout=10s
-    Click    ${CUSTOMIZE_HYPERPARAMETERS_TOGGLE}
+    Wait For Elements State    ${CUSTOMIZE_HYPERPARAMETERS_CONTROL}    visible    timeout=10s
+    Click    ${CUSTOMIZE_HYPERPARAMETERS_CONTROL}
+    Wait For Elements State    ${CUSTOMIZE_HYPERPARAMETERS_TOGGLE}    checked    timeout=5s
     Wait For Elements State    ${BATCH_SIZE_INPUT_SELECTOR}    attached    timeout=10s
 
 Get hyperparameter input placeholders
@@ -879,7 +914,8 @@ Fill learning rate
 Get hyperparameters summary text
     [Documentation]    Returns the collapsed hyperparameters summary on the confirmation step.
 
-    Get Text    ${HYPERPARAMETERS_SUMMARY_SELECTOR}
+    ${text}=    Get Text    ${HYPERPARAMETERS_SUMMARY_SELECTOR}
+    RETURN    ${text}
 
 Click batch size increment button
     [Documentation]    Clicks the + stepper button on the batch size NumberInput.
@@ -931,7 +967,7 @@ Click actions menu on first custom model card
     [Documentation]    Opens the actions menu on the first visible custom model card.
     ...                Waits for at least one card and an enabled actions button.
 
-    Wait For Elements State    ${CUSTOM_MODEL_CARD_SELECTOR}    visible    timeout=30s
+    Wait For Elements State    ${CUSTOM_MODEL_CARD_SELECTOR} >> nth=0    visible    timeout=30s
     ${buttons}=    Get Elements    ${CUSTOM_MODEL_CARD_SELECTOR} >> ${CUSTOM_MODEL_CARD_ACTIONS_SELECTOR}
     Should Be True    len($buttons) > 0    msg=Expected at least one custom model card actions button
     Wait For Elements State    ${buttons}[0]    enabled    timeout=10s
@@ -1067,9 +1103,12 @@ Fill import wizard source
 
 Open project Hugging Face token dropdown
     [Documentation]    Opens the Hugging Face token selector on the custom model import source step.
+    ...                Waits for it to become enabled: the selector is disabled until the project
+    ...                namespace is known.
 
     Wait For Elements State    ${PROJECT_HF_TOKEN_SELECTOR}    visible    timeout=15s
-    Click    ${PROJECT_HF_TOKEN_SELECTOR}
+    Wait For Elements State    ${PROJECT_HF_TOKEN_TRIGGER_SELECTOR}    enabled    timeout=30s
+    Click until visible    ${PROJECT_HF_TOKEN_TRIGGER_SELECTOR}    css=[role="listbox"]
 
 Click Hugging Face token option labeled
     [Documentation]    Selects an existing Hugging Face token in the open listbox by its visible label text.
@@ -1077,6 +1116,16 @@ Click Hugging Face token option labeled
 
     Wait For Elements State    css=[role="listbox"]    visible    timeout=15s
     Click    css=[role="listbox"] [role="option"]:has-text("${label}")
+
+Open project Hugging Face token dropdown for a new token
+    [Documentation]    Opens the Hugging Face token selector and waits for its "Add new"
+    ...                affordance rather than the token list: a project with no saved token
+    ...                renders an empty list that never counts as visible, and clicking the
+    ...                trigger again to retry only closes the dropdown that did open.
+
+    Wait For Elements State    ${PROJECT_HF_TOKEN_SELECTOR}    visible    timeout=15s
+    Wait For Elements State    ${PROJECT_HF_TOKEN_TRIGGER_SELECTOR}    enabled    timeout=30s
+    Click until visible    ${PROJECT_HF_TOKEN_TRIGGER_SELECTOR}    ${HF_TOKEN_ADD_NEW_SELECTOR}
 
 Click Hugging Face token add new button
     [Documentation]    Clicks the "Add new" affordance at the bottom of the open Hugging Face
@@ -1099,6 +1148,12 @@ Click Hugging Face token dialog submit button
     Wait For Elements State    ${HF_TOKEN_DIALOG_SUBMIT_SELECTOR}    enabled    timeout=10s
     Click    ${HF_TOKEN_DIALOG_SUBMIT_SELECTOR}
 
+Get selected Hugging Face token label
+    [Documentation]    Returns the text the token selector shows as its chosen token.
+
+    ${label}=    Get Text    ${PROJECT_HF_TOKEN_SELECTOR} [data-slot="select-value"]
+    RETURN    ${label}
+
 Select import wizard source type
     [Documentation]    Picks a source family on the wizard's source step. Accepts the
     ...                family key used by the radio testids: huggingFace or s3.
@@ -1110,11 +1165,13 @@ Select import wizard source type
 Open project S3 configuration dropdown
     [Documentation]    Opens the S3 configuration selector on the custom model import source
     ...                step. Waits for it to become enabled — the selector stays disabled
-    ...                until the project's storages have loaded.
+    ...                until the project's storages have loaded, and a click that lands as they
+    ...                finish loading can leave the list closed, so the click is repeated until
+    ...                the list shows.
 
     Wait For Elements State    ${PROJECT_S3_STORAGE_SELECTOR}    visible    timeout=15s
     Wait For Elements State    ${PROJECT_S3_STORAGE_TRIGGER_SELECTOR}    enabled    timeout=30s
-    Click    ${PROJECT_S3_STORAGE_TRIGGER_SELECTOR}
+    Click until visible    ${PROJECT_S3_STORAGE_TRIGGER_SELECTOR}    css=[role="listbox"]
 
 Click S3 configuration option labeled
     [Documentation]    Selects an existing S3 configuration in the open listbox by its name.
@@ -1144,8 +1201,8 @@ Select S3 configuration dialog secret labeled
     [Arguments]    ${label}
 
     Wait For Elements State    ${S3_STORAGE_DIALOG_SECRET_SELECTOR}    enabled    timeout=30s
-    Click    ${S3_STORAGE_DIALOG_SECRET_SELECTOR}
-    Wait For Elements State    css=[role="listbox"]    visible    timeout=15s
+    # A click that lands while the project's secrets are still loading can leave the list closed.
+    Click until visible    ${S3_STORAGE_DIALOG_SECRET_SELECTOR}    css=[role="listbox"]
     Click    css=[role="listbox"] [role="option"]:has-text("${label}")
 
 Submit S3 configuration create dialog
@@ -1225,6 +1282,14 @@ Fill import wizard display name
     Wait For Elements State    ${IMPORT_WIZARD_DISPLAY_NAME_SELECTOR}    visible    timeout=30s
     Fill Text    ${IMPORT_WIZARD_DISPLAY_NAME_SELECTOR}    ${value}
 
+Get import wizard display name
+    [Documentation]    Returns the value of the information step's display-name input,
+    ...                whether preview-seeded or typed.
+
+    Wait For Elements State    ${IMPORT_WIZARD_DISPLAY_NAME_SELECTOR}    visible    timeout=30s
+    ${value}=    Get Property    ${IMPORT_WIZARD_DISPLAY_NAME_SELECTOR}    value
+    RETURN    ${value}
+
 Import wizard duplicate name warning should be visible
     [Documentation]    Verifies the duplicate display-name warning Alert is shown
     ...                on the information step.
@@ -1285,16 +1350,6 @@ Fill runtime profile environment variables
     Wait For Elements State    ${RUNTIME_ENV_VARS_YAML_SELECTOR}    visible    timeout=15s
     Fill Text    ${RUNTIME_ENV_VARS_YAML_SELECTOR}    ${yaml}
 
-Select runtime profile precision
-    [Documentation]    Picks a precision value in the import/edit wizard runtime step's
-    ...                precision select.
-    [Arguments]    ${precision}
-
-    Wait For Elements State    ${RUNTIME_MODEL_PRECISION_SELECTOR}    visible    timeout=15s
-    Click    ${RUNTIME_MODEL_PRECISION_SELECTOR}
-    Wait For Elements State    css=[role="listbox"]    visible    timeout=10s
-    Click    css=[role="listbox"] [role="option"]:has-text("${precision}")
-
 Select the last offered runtime precision
     [Documentation]    Opens the precision select and picks the last option offered. The
     ...                select lists only precisions reachable from the current
@@ -1303,18 +1358,36 @@ Select the last offered runtime precision
     ...                Returns the chosen precision text for the caller to assert on.
 
     Wait For Elements State    ${RUNTIME_MODEL_PRECISION_SELECTOR}    visible    timeout=15s
-    Click    ${RUNTIME_MODEL_PRECISION_SELECTOR}
-    Wait For Elements State    css=[role="listbox"] [role="option"]    visible    timeout=10s
+    Click until visible    ${RUNTIME_MODEL_PRECISION_SELECTOR}    css=[role="listbox"] [role="option"] >> nth=0
     ${chosen}=    Get Text    css=[role="listbox"] [role="option"] >> nth=-1
     Click    css=[role="listbox"] [role="option"] >> nth=-1
     RETURN    ${chosen}
+
+Open runtime profile precision select
+    [Documentation]    Opens the precision select and returns the text of every option it offers,
+    ...                in order. The select stays open for ``Choose runtime profile precision``.
+
+    Wait For Elements State    ${RUNTIME_MODEL_PRECISION_SELECTOR}    visible    timeout=15s
+    Click until visible    ${RUNTIME_MODEL_PRECISION_SELECTOR}    css=[role="listbox"] [role="option"] >> nth=0
+    ${count}=    Get Element Count    css=[role="listbox"] [role="option"]
+    VAR    @{offered}
+    FOR    ${index}    IN RANGE    ${count}
+        ${text}=    Get Text    css=[role="listbox"] [role="option"] >> nth=${index}
+        Append To List    ${offered}    ${text}
+    END
+    RETURN    ${offered}
+
+Choose runtime profile precision
+    [Documentation]    Clicks the named option of the open precision select.
+    [Arguments]    ${precision}
+
+    Click    css=[role="listbox"] [role="option"]:text-is("${precision}")
 
 Open runtime profile container image selector
     [Documentation]    Opens the runtime step's container-image family dropdown.
 
     Wait For Elements State    ${RUNTIME_CONTAINER_IMAGE_SELECTOR}    visible    timeout=15s
-    Click    ${RUNTIME_CONTAINER_IMAGE_SELECTOR}
-    Wait For Elements State    css=[role="listbox"]    visible    timeout=10s
+    Click until visible    ${RUNTIME_CONTAINER_IMAGE_SELECTOR}    css=[role="listbox"]
 
 Select runtime profile container image family
     [Documentation]    Selects a container-image family in the runtime step.
@@ -1328,8 +1401,7 @@ Open runtime profile container version selector
 
     Wait For Elements State    ${RUNTIME_CONTAINER_VERSION_SELECTOR}    visible    timeout=15s
     Wait For Elements State    ${RUNTIME_CONTAINER_VERSION_SELECTOR}    enabled    timeout=15s
-    Click    ${RUNTIME_CONTAINER_VERSION_SELECTOR}
-    Wait For Elements State    css=[role="listbox"]    visible    timeout=10s
+    Click until visible    ${RUNTIME_CONTAINER_VERSION_SELECTOR}    css=[role="listbox"]
 
 Get open select option count
     [Documentation]    Returns the number of options in the currently open select listbox.
@@ -1348,10 +1420,10 @@ Get open select option text
 
 Get runtime profile selected container version text
     [Documentation]    Returns the currently selected text shown by the runtime
-    ...                container-version select trigger.
+    ...                container-version select trigger, without its field label.
 
     Wait For Elements State    ${RUNTIME_CONTAINER_VERSION_SELECTOR}    visible    timeout=15s
-    ${text}=    Get Text    ${RUNTIME_CONTAINER_VERSION_SELECTOR}
+    ${text}=    Get Text    ${RUNTIME_CONTAINER_VERSION_SELECTOR} [data-slot="select-value"]
     RETURN    ${text}
 
 Submit import wizard runtime step
@@ -1391,8 +1463,7 @@ Select deploy precision override
     [Documentation]    Picks a precision value in the advanced override precision select.
     [Arguments]    ${precision}
 
-    Click    ${DEPLOY_ADVANCED_PRECISION_SELECTOR}
-    Wait For Elements State    css=[role="listbox"]    visible    timeout=10s
+    Click until visible    ${DEPLOY_ADVANCED_PRECISION_SELECTOR}    css=[role="listbox"]
     Click    css=[role="listbox"] [role="option"]:has-text("${precision}")
 
 # =============================================================================
@@ -1405,18 +1476,66 @@ Click deploy wizard next
     Wait For Elements State    ${DEPLOY_WIZARD_NEXT_BUTTON_SELECTOR}    enabled    timeout=15s
     Click    ${DEPLOY_WIZARD_NEXT_BUTTON_SELECTOR}
 
+Deploy wizard performance modes should be visible
+    [Documentation]    Verifies the deploy wizard shows its performance modes.
+    [Arguments]    ${timeout}=15s
+
+    Wait For Elements State    ${DEPLOY_WIZARD_PERFORMANCE_MODES_SELECTOR}    visible    timeout=${timeout}
+
+Return deploy wizard to model step
+    [Documentation]    Reopens the passed model step through its Edit action, which jumps
+    ...                straight there however many steps lie between.
+
+    VAR    ${edit}    ${DEPLOY_WIZARD_MODEL_STEP_SELECTOR} >> role=button[name="Edit"]
+    Wait For Elements State    ${edit}    enabled    timeout=15s
+    Click    ${edit}
+    Wait For Elements State    ${DEPLOY_WIZARD_MODEL_STEP_SELECTOR} >> css=${VERSION_SELECTOR}    visible    timeout=15s
+
+Select deploy wizard version
+    [Documentation]    Picks a container version in the model step by the resource name of the
+    ...                model version, which the options carry as their key. The options list
+    ...                renders in a popover outside the wizard dialog, so it is not scoped to it.
+    [Arguments]    ${model_name}
+
+    VAR    ${trigger}    ${DEPLOY_WIZARD_SELECTOR} >> css=${VERSION_SELECTOR}
+    Wait For Elements State    ${trigger}    visible    timeout=15s
+    Click    ${trigger}
+    VAR    ${listbox}    css=[role="listbox"]
+    VAR    ${option}    ${listbox} [role="option"][data-key="${model_name}"]
+    Wait For Elements State    ${option}    enabled    timeout=10s
+    Click    ${option}
+    Wait For Elements State    ${listbox}    detached    timeout=10s
+
+Get deploy wizard performance mode checked state
+    [Documentation]    Returns whether the given performance mode ("latency", "throughput" or
+    ...                "advanced") is the one chosen in the Target step.
+    [Arguments]    ${mode}
+
+    VAR    ${radio}    css=[data-testid="deployAimPerformanceMode-${mode}"] input[type="radio"]
+    Wait For Elements State    ${radio}    attached    timeout=10s
+    ${checked}=    Get Element States    ${radio}    then    bool(value & checked)
+    RETURN    ${checked}
+
+Get deploy wizard performance mode enabled state
+    [Documentation]    Returns whether the given performance mode can be chosen in the Target step.
+    [Arguments]    ${mode}
+
+    VAR    ${radio}    css=[data-testid="deployAimPerformanceMode-${mode}"] input[type="radio"]
+    Wait For Elements State    ${radio}    attached    timeout=10s
+    ${enabled}=    Get Element States    ${radio}    then    bool(value & enabled)
+    RETURN    ${enabled}
+
 Select deploy wizard image pull secret
     [Documentation]    Picks an option in the model step's image pull secrets dropdown by its
     ...                visible label, then closes the dropdown. The options list renders in a
     ...                popover outside the wizard dialog, so it is not scoped to the dialog.
     [Arguments]    ${option_label}
 
-    VAR    ${trigger}    ${DEPLOY_WIZARD_SELECTOR} >> css=button[aria-label="Image pull secrets"]
+    VAR    ${trigger}    ${DEPLOY_WIZARD_SELECTOR} >> css=[data-testid="deployAimImagePullSecretsSelect"] [data-slot="select-trigger"]
     Wait For Elements State    ${trigger}    visible    timeout=30s
-    Click    ${trigger}
-    VAR    ${listbox}    css=ul[role="listbox"][data-slot="listbox"]
+    VAR    ${listbox}    css=[role="listbox"]
     VAR    ${option}    ${listbox} [role="option"]:has-text("${option_label}")
-    Wait For Elements State    ${option}    visible    timeout=10s
+    Click until visible    ${trigger}    ${option}
     Click    ${option}
     # Multi-select keeps the popover open, and while open it hides the wizard's Next button.
     Keyboard Key    press    Escape
@@ -1437,26 +1556,45 @@ Advance deploy wizard to review and submit
     Wait For Elements State    ${submit}    enabled    timeout=15s
     Click    ${submit}
 
-Enable dynamic LoRA adapters
-    [Documentation]    Enables dynamic LoRA adapter support in the personalization step.
+Get dynamic LoRA switch state
+    [Documentation]    Returns whether the personalization step's dynamic adapter switch is on.
+    ...    The switch's input is visually hidden under its thumb, so it is read, not clicked.
 
-    Wait For Elements State    ${DEPLOY_PERSONALIZATION_TOGGLE_SELECTOR}    visible    timeout=15s
-    Click    ${DEPLOY_PERSONALIZATION_TOGGLE_SELECTOR}
+    ${on}=    Get Checkbox State    ${DEPLOY_PERSONALIZATION_SWITCH_SELECTOR}
+    RETURN    ${on}
+
+Click dynamic LoRA switch control
+    [Documentation]    Clicks the visible control of the dynamic adapter switch.
+
+    Wait For Elements State    ${DEPLOY_PERSONALIZATION_SWITCH_CONTROL_SELECTOR}    visible    timeout=15s
+    Click    ${DEPLOY_PERSONALIZATION_SWITCH_CONTROL_SELECTOR}
+
+Wait for dynamic LoRA rank field
+    [Documentation]    Waits for the maximum-rank field that appears once the switch is on.
+
+    Wait For Elements State    ${DEPLOY_PERSONALIZATION_MAX_RANK_SELECTOR}    visible    timeout=3s
+
+Click deploy wizard back
+    [Documentation]    Clicks the deploy wizard's Back button to return to the previous step.
+
+    VAR    ${back}    ${DEPLOY_WIZARD_SELECTOR} >> css=[data-testid="wizard-back"]
+    Wait For Elements State    ${back}    enabled    timeout=15s
+    Click    ${back}
 
 Select maximum LoRA rank
     [Documentation]    Chooses the maximum adapter rank in the personalization step.
     [Arguments]    ${rank}
 
     Wait For Elements State    ${DEPLOY_PERSONALIZATION_MAX_RANK_SELECTOR}    visible    timeout=15s
-    Click    ${DEPLOY_PERSONALIZATION_MAX_RANK_SELECTOR}
     VAR    ${option}    css=[role="listbox"] [role="option"]:has-text("${rank}")
-    Wait For Elements State    ${option}    visible    timeout=15s
+    Click until visible    ${DEPLOY_PERSONALIZATION_MAX_RANK_SELECTOR}    ${option}
     Click    ${option}
 
 Select LoRA adapter named "${adapter_name}"
     [Documentation]    Selects an available adapter from the personalization table.
 
-    VAR    ${checkbox}    ${DEPLOY_PERSONALIZATION_ADAPTERS_SELECTOR} [role="row"]:has-text("${adapter_name}") [role="checkbox"]
+    # The checkbox input is visually hidden inside its label, which takes the click.
+    VAR    ${checkbox}    ${DEPLOY_PERSONALIZATION_ADAPTERS_SELECTOR} [role="row"]:has-text("${adapter_name}") label[data-slot="checkbox-content"]
     Wait For Elements State    ${checkbox}    visible    timeout=15s
     Click    ${checkbox}
 
@@ -1506,6 +1644,17 @@ Target step summary should show unoptimized profile warning
 # Custom-model deploy drawer page keywords
 # =============================================================================
 
+Find fine-tune model row
+    [Documentation]    Filters the fine-tune models table by the model name and returns its row.
+    ...                The table is paginated and other suites seed models in the same project,
+    ...                so the row may not be on the first page without the filter.
+    [Arguments]    ${model_name}
+
+    Enter search filter text    ${model_name}
+    VAR    ${row}    css=${FINE_TUNE_MODELS_SELECTOR} table tbody tr:has-text("${model_name}")
+    Wait For Elements State    ${row}    visible    timeout=30s
+    RETURN    ${row}
+
 Open deploy action from model row
     [Documentation]    Opens the row actions menu for the given model row and clicks
     ...                the Deploy option. Waits for the model row to appear (the
@@ -1515,8 +1664,7 @@ Open deploy action from model row
     ...                test setup must seed the CR with Ready status first.
     [Arguments]    ${model_name}
 
-    VAR    ${row}    css=${FINE_TUNE_MODELS_SELECTOR} table tbody tr:has-text("${model_name}")
-    Wait For Elements State    ${row}    visible    timeout=30s
+    ${row}=    Find fine-tune model row    ${model_name}
     ${actions_btn}=    Get Element    ${row} >> ${FINE_TUNE_MODELS_ROW_ACTION_BTN}
     Click    ${actions_btn}
     Wait For Elements State    ${FINE_TUNE_MODELS_DEPLOY_OPTION}    visible    timeout=5s
@@ -1615,8 +1763,7 @@ Open fine-tune action from model row
     ...                and then clicks the row actions button and selects Fine-tune.
     [Arguments]    ${model_name}
 
-    VAR    ${row}    css=${FINE_TUNE_MODELS_SELECTOR} table tbody tr:has-text("${model_name}")
-    Wait For Elements State    ${row}    visible    timeout=30s
+    ${row}=    Find fine-tune model row    ${model_name}
     ${actions_btn}=    Get Element    ${row} >> ${FINE_TUNE_MODELS_ROW_ACTION_BTN}
     Click    ${actions_btn}
     Wait For Elements State    ${FINE_TUNE_MODELS_FINETUNE_OPTION}    visible    timeout=5s
@@ -1625,7 +1772,7 @@ Open fine-tune action from model row
 Wait for fine-tune models table to load
     [Documentation]    Waits for the fine-tune models table to render at least one row.
 
-    Wait For Elements State    ${FINE_TUNE_MODELS_TABLE_ROW}    visible    timeout=30s
+    Wait For Elements State    ${FINE_TUNE_MODELS_TABLE_ROW} >> nth=0    visible    timeout=30s
 
 Wait for fine-tune models table to settle
     [Documentation]    Waits until the table's asynchronous data loading is complete.
@@ -1658,7 +1805,7 @@ Get fine-tune models first row text
     ...                Useful for verifying that the rendered page changed between paginations
     ...                without depending on the absolute model name (which varies by seed batch).
 
-    Wait For Elements State    ${FINE_TUNE_MODELS_TABLE_ROW}    visible    timeout=15s
+    Wait For Elements State    ${FINE_TUNE_MODELS_TABLE_ROW} >> nth=0    visible    timeout=15s
     ${elements}=    Get Elements    ${FINE_TUNE_MODELS_TABLE_ROW}
     ${text}=    Get Text    ${elements}[0]
     RETURN    ${text}
@@ -1670,6 +1817,15 @@ Get fine-tune models row text
     VAR    ${row}    ${FINE_TUNE_MODELS_TABLE_ROW}:has-text("${model_name}")
     Wait For Elements State    ${row}    visible    timeout=30s
     ${text}=    Get Text    ${row}
+    RETURN    ${text}
+
+Get fine-tune model workload count text
+    [Documentation]    Returns the workload count cell text for the fine-tuned model matching the given name.
+    [Arguments]    ${model_name}
+
+    VAR    ${row}    ${FINE_TUNE_MODELS_TABLE_ROW}:has-text("${model_name}")
+    Wait For Elements State    ${row}    visible    timeout=30s
+    ${text}=    Get Text    ${row} >> css=[data-testid="fine-tune-model-workloads-count"]
     RETURN    ${text}
 
 Get fine-tune model name cell text
@@ -1718,9 +1874,14 @@ HF token section should not be present
     Wait For Elements State    ${HF_TOKEN_SECTION_SELECTOR}    detached    timeout=10s
 
 Click finetune wizard submit button
-    [Documentation]    Clicks the "Start training" button in the fine-tuning wizard.
+    [Documentation]    Clicks the "Start training" button in the fine-tuning wizard. The same
+    ...                button reads "Next" on earlier steps, so a click sent before the check
+    ...                step renders only advances (or is dropped by) the step being left and
+    ...                never submits; wait for the submit label first.
 
-    Click    ${FINETUNE_CONFIRM_BTN_SELECTOR}
+    VAR    ${submit}    ${FINETUNE_CONFIRM_BTN_SELECTOR}:has-text("Start training")
+    Wait For Elements State    ${submit}    enabled    timeout=10s
+    Click    ${submit}
 
 Fine-tuning success toast link should be visible
     [Documentation]    Verifies the fine-tuning success toast contains the expected link.
@@ -1745,12 +1906,17 @@ Open details action from model row
     [Documentation]    Opens the row actions menu for the given model and selects Details.
     [Arguments]    ${model_name}
 
-    VAR    ${row}    css=${FINE_TUNE_MODELS_SELECTOR} table tbody tr:has-text("${model_name}")
-    Wait For Elements State    ${row}    visible    timeout=30s
+    ${row}=    Find fine-tune model row    ${model_name}
     ${actions_btn}=    Get Element    ${row} >> ${FINE_TUNE_MODELS_ROW_ACTION_BTN}
     Click    ${actions_btn}
     Wait For Elements State    ${FINE_TUNE_MODELS_DETAILS_OPTION}    visible    timeout=5s
     Click    ${FINE_TUNE_MODELS_DETAILS_OPTION}
+
+Get model details text
+    [Documentation]    Returns the visible text of the open model details dialog.
+
+    ${text}=    Get Text    ${MODEL_DETAILS_MODAL}
+    RETURN    ${text}
 
 Model details should show description
     [Documentation]    Verifies the open model details dialog contains a description.
@@ -1779,9 +1945,9 @@ Click deploy button on custom model card
     ...                signal. Waits for an enabled deploy button and acts on [0] to avoid strict
     ...                mode with several cards.
 
-    Wait For Elements State    ${CUSTOM_MODEL_CARD_SELECTOR}    visible    timeout=30s
+    Wait For Elements State    ${CUSTOM_MODEL_CARD_SELECTOR} >> nth=0    visible    timeout=30s
     VAR    ${enabled_deploy}    ${CUSTOM_MODEL_CARD_DEPLOY_BUTTON_SELECTOR}:not([disabled])
-    Wait For Elements State    ${enabled_deploy}    visible    timeout=60s
+    Wait For Elements State    ${enabled_deploy} >> nth=0    visible    timeout=60s
     ${buttons}=    Get Elements    ${enabled_deploy}
     Should Be True    len($buttons) > 0    msg=Expected at least one enabled (Ready) custom model card deploy button
     Click    ${buttons}[0]

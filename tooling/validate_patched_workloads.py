@@ -4,7 +4,7 @@
 #
 # SPDX-License-Identifier: MIT
 
-"""Validate the vendored ai-workloads Helm charts after `wm init` has applied patches.
+"""Validate the workload Helm charts `wm init` pulled, after it has applied patches.
 
 `git apply --3way` can report a failure while still writing conflict markers into the
 working tree, and a chart carrying those markers is unparseable YAML that will only

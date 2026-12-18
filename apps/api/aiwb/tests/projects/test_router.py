@@ -114,7 +114,7 @@ def test_list_project_profiles_rejects_empty_aim_id(mock_list: AsyncMock) -> Non
             params={"aimId": ""},
         )
 
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
     mock_list.assert_not_called()
 
 

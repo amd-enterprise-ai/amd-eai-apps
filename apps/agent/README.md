@@ -235,7 +235,7 @@ First, remove the deployed resources to stop the agent from re-adding finalizers
 kubectl kustomize apps/agent/local --enable-helm | kubectl delete -f -
 ```
 
-The agent adds finalizers to Kubernetes resources it manages (namespaces, workloads, secrets, storage configmaps, and quota configs). If these finalizers are not removed after the agent is deleted, affected resources can get stuck in `Terminating` state. Strip them with the cleanup tool:
+The agent adds finalizers to Kubernetes resources it manages (namespaces, grant RoleBindings, workloads, secrets, storage configmaps, and quota configs). If these finalizers are not removed after the agent is deleted, affected resources can get stuck in `Terminating` state. Strip them with the cleanup tool:
 
 ```bash
 go run ./cmd/cleanup --dry-run

@@ -293,3 +293,97 @@ def test_a_missing_block_fails_by_name(tmp_path: Path) -> None:
 
     with pytest.raises(AssertionError, match="Absent Case"):
         robot_guards.test_case(path, "Absent Case")
+
+
+def test_every_test_case_is_listed_in_declaration_order_and_nothing_else_is(tmp_path: Path) -> None:
+    """A guard that counts how widely a fixture is shared needs the whole suite.
+
+    Understating the list is the dangerous direction: a missed case makes a shared fixture
+    look private, and the sharing assertion that depends on it then reads as a pass. So the
+    keywords section must not leak in, and a case whose name merely resembles a section
+    header must still be listed.
+
+    The names are deliberately not in alphabetical order, so the declaration-order promise
+    is actually pinned: with sorted fixtures, replacing the walk with a sort survives.
+    """
+    path = tmp_path / "sample.robot"
+    path.write_text(
+        "*** Test Cases ***\n"
+        "Zeroth Case\n"
+        "    Step\n"
+        "\n"
+        "Settings Are Not A Section Here\n"
+        "    Step\n"
+        "\n"
+        "Alpha Case\n"
+        "    Step\n"
+        "\n"
+        "*** Keywords ***\n"
+        "Not A Case\n"
+        "    Step\n"
+    )
+
+    assert [case.name for case in robot_guards.test_cases(path)] == [
+        "Zeroth Case",
+        "Settings Are Not A Section Here",
+        "Alpha Case",
+    ]
+
+
+def test_every_keyword_is_listed_in_declaration_order(tmp_path: Path) -> None:
+    """The whole-file counterpart, used to resolve a name a guard did not know in advance."""
+    path = tmp_path / "sample.resource"
+    path.write_text("*** Keywords ***\nZeroth\n    Step\n\nAlpha\n    Step\n")
+
+    assert [block.name for block in robot_guards.keywords(path)] == ["Zeroth", "Alpha"]
+
+
+def test_a_variable_declared_twice_reports_the_value_robot_resolves(tmp_path: Path) -> None:
+    """Robot resolves a repeated declaration to the first one, so this must report that.
+
+    Verified against Robot itself: a suite declaring ``${DUP}`` twice and asserting the
+    first value passes. Reporting the last would hand a guard a value the suite never sees,
+    and the real resources declare no name twice, so nothing else distinguishes the two.
+    """
+    path = tmp_path / "sample.resource"
+    path.write_text("*** Variables ***\n${DUP}    first\n${DUP}    second\n${EMPTY_ONE}    # only a comment\n")
+
+    declared = robot_guards.variables(path)
+
+    assert declared["${DUP}"] == ("first",)
+    assert declared["${EMPTY_ONE}"] == ()
+
+
+def test_a_bdd_prefix_is_removed_without_otherwise_changing_the_name() -> None:
+    """Robot strips the prefix before resolving the rest, so readers of the name must too.
+
+    Unlike :func:`robot_guards.normalize`, this keeps the name readable -- a namespace
+    prefix and an embedded-argument pattern are both matched against the name as written,
+    and a leading ``And`` defeats either one.
+    """
+    assert robot_guards.without_bdd_prefix("And Release fine-tuning job") == "Release fine-tuning job"
+    assert robot_guards.without_bdd_prefix("Given aiwb_models.Do a thing") == "aiwb_models.Do a thing"
+    assert robot_guards.without_bdd_prefix("BUT Do a thing") == "Do a thing"
+    # Only a whole leading word is a prefix; a keyword may legitimately begin with one.
+    assert robot_guards.without_bdd_prefix("Android device is ready") == "Android device is ready"
+    assert robot_guards.without_bdd_prefix("Do a thing") == "Do a thing"
+
+
+def test_a_suite_level_test_teardown_is_reported_with_its_arguments(tmp_path: Path) -> None:
+    """A case without its own ``[Teardown]`` runs the setting, so a guard has to see it.
+
+    Reading only case bodies makes those cases look as though they have no teardown at all
+    -- invisible in the direction that reads as a pass.
+    """
+    path = tmp_path / "sample.robot"
+    path.write_text("*** Settings ***\nTest Teardown    Release    fast\n\n*** Test Cases ***\nCase\n    Step\n")
+
+    teardown = robot_guards.default_test_teardown(path)
+
+    assert teardown is not None
+    assert teardown.keyword == "Release"
+    assert teardown.args == ("fast",)
+
+    bare = tmp_path / "bare.robot"
+    bare.write_text("*** Test Cases ***\nCase\n    Step\n")
+    assert robot_guards.default_test_teardown(bare) is None

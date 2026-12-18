@@ -3,15 +3,26 @@
 // SPDX-License-Identifier: MIT
 
 import {
+  addCluster,
+  deleteCluster,
+  editCluster,
+  fetchClusterKubeConfig,
+  fetchClusters,
+  fetchClusterStatistics,
   fetchClusterWorkloadsMetrics,
   fetchClusterWorkloadsStatusStats,
+  fetchNodeGpuDevices,
   fetchNodeGpuClockSpeed,
   fetchNodeGpuJunctionTemperature,
   fetchNodeGpuMemoryTemperature,
+  fetchNodePcieBandwidth,
+  fetchNodePcieEfficiency,
   fetchNodeGpuUtilization,
   fetchNodeGpuVramUtilization,
   fetchNodePowerUsage,
   fetchNodeWorkloadsMetrics,
+  getCluster,
+  getClusterNodes,
 } from '@/services/app';
 
 import { APIRequestError } from '@amdenterpriseai/utils/app';
@@ -159,6 +170,19 @@ describe('fetchNodeGpuUtilization', () => {
     await fetchNodeGpuUtilization(clusterId, nodeId, start, end, 300);
 
     expect(mockFetch).toHaveBeenCalledWith(expect.stringContaining('step=300'));
+  });
+
+  it('throws APIRequestError when response is not ok', async () => {
+    mockFetch.mockResolvedValue({ ok: false, status: 500 });
+
+    await expect(
+      fetchNodeGpuUtilization(
+        'cluster-123',
+        'node-456',
+        new Date('2025-01-01T00:00:00Z'),
+        new Date('2025-01-01T01:00:00Z'),
+      ),
+    ).rejects.toThrow(APIRequestError);
   });
 });
 
@@ -547,5 +571,294 @@ describe('fetchNodeWorkloadsMetrics', () => {
     await expect(
       fetchNodeWorkloadsMetrics('cluster-123', 'node-456'),
     ).rejects.toThrow(APIRequestError);
+  });
+});
+
+describe('cluster CRUD and metadata endpoints', () => {
+  it('fetchClusters returns data', async () => {
+    const payload = { data: [] };
+    mockFetch.mockResolvedValue({
+      ok: true,
+      json: mockJson.mockResolvedValue(payload),
+    });
+
+    await expect(fetchClusters()).resolves.toEqual(payload);
+    expect(mockFetch).toHaveBeenCalledWith('/api/clusters');
+  });
+
+  it('fetchClusters throws APIRequestError on failure', async () => {
+    mockFetch.mockResolvedValue({ ok: false, status: 500 });
+    await expect(fetchClusters()).rejects.toThrow(APIRequestError);
+  });
+
+  it('addCluster posts to endpoint and returns payload', async () => {
+    const payload = { id: 'c1' };
+    mockFetch.mockResolvedValue({
+      ok: true,
+      json: mockJson.mockResolvedValue(payload),
+    });
+
+    await expect(addCluster()).resolves.toEqual(payload);
+    expect(mockFetch).toHaveBeenCalledWith('/api/clusters', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+  });
+
+  it('addCluster throws APIRequestError on failure', async () => {
+    mockFetch.mockResolvedValue({ ok: false, status: 400 });
+    await expect(addCluster()).rejects.toThrow(APIRequestError);
+  });
+
+  it('getCluster returns payload and sends GET headers', async () => {
+    const payload = { id: 'c1' };
+    mockFetch.mockResolvedValue({
+      ok: true,
+      json: mockJson.mockResolvedValue(payload),
+    });
+
+    await expect(getCluster('c1')).resolves.toEqual(payload);
+    expect(mockFetch).toHaveBeenCalledWith('/api/clusters/c1', {
+      method: 'GET',
+      headers: { 'Content-Type': 'application/json' },
+    });
+  });
+
+  it('getCluster throws APIRequestError on failure', async () => {
+    mockFetch.mockResolvedValue({ ok: false, status: 404 });
+    await expect(getCluster('c1')).rejects.toThrow(APIRequestError);
+  });
+
+  it('deleteCluster returns raw response', async () => {
+    const response = { ok: true };
+    mockFetch.mockResolvedValue(response);
+
+    await expect(deleteCluster('c1')).resolves.toBe(response);
+    expect(mockFetch).toHaveBeenCalledWith('/api/clusters/c1', {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+    });
+  });
+
+  it('deleteCluster throws APIRequestError on failure', async () => {
+    mockFetch.mockResolvedValue({ ok: false, status: 409 });
+    await expect(deleteCluster('c1')).rejects.toThrow(APIRequestError);
+  });
+
+  it('editCluster returns raw response', async () => {
+    const response = { ok: true };
+    const payload = { name: 'new-name' } as any;
+    mockFetch.mockResolvedValue(response);
+
+    await expect(editCluster('c1', payload)).resolves.toBe(response);
+    expect(mockFetch).toHaveBeenCalledWith('/api/clusters/c1', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  });
+
+  it('editCluster throws APIRequestError on failure', async () => {
+    mockFetch.mockResolvedValue({ ok: false, status: 500 });
+    await expect(editCluster('c1', { name: 'x' } as any)).rejects.toThrow(
+      APIRequestError,
+    );
+  });
+
+  it('getClusterNodes returns payload', async () => {
+    const payload = { data: [] };
+    mockFetch.mockResolvedValue({
+      ok: true,
+      json: mockJson.mockResolvedValue(payload),
+    });
+
+    await expect(getClusterNodes('c1')).resolves.toEqual(payload);
+    expect(mockFetch).toHaveBeenCalledWith('/api/clusters/c1/nodes');
+  });
+
+  it('getClusterNodes throws APIRequestError on failure', async () => {
+    mockFetch.mockResolvedValue({ ok: false, status: 500 });
+    await expect(getClusterNodes('c1')).rejects.toThrow(APIRequestError);
+  });
+
+  it('fetchClusterStatistics returns payload', async () => {
+    const payload = { totalClusters: 3 };
+    mockFetch.mockResolvedValue({
+      ok: true,
+      json: mockJson.mockResolvedValue(payload),
+    });
+
+    await expect(fetchClusterStatistics()).resolves.toEqual(payload);
+    expect(mockFetch).toHaveBeenCalledWith('/api/clusters/stats');
+  });
+
+  it('fetchClusterStatistics throws APIRequestError on failure', async () => {
+    mockFetch.mockResolvedValue({ ok: false, status: 500 });
+    await expect(fetchClusterStatistics()).rejects.toThrow(APIRequestError);
+  });
+
+  it('fetchClusterKubeConfig returns payload', async () => {
+    const payload = { kubeconfig: 'abc' };
+    mockFetch.mockResolvedValue({
+      ok: true,
+      json: mockJson.mockResolvedValue(payload),
+    });
+
+    await expect(fetchClusterKubeConfig('c1')).resolves.toEqual(payload);
+    expect(mockFetch).toHaveBeenCalledWith('/api/clusters/c1/kube-config');
+  });
+
+  it('fetchClusterKubeConfig throws APIRequestError on failure', async () => {
+    mockFetch.mockResolvedValue({ ok: false, status: 500 });
+    await expect(fetchClusterKubeConfig('c1')).rejects.toThrow(APIRequestError);
+  });
+
+  it('fetchNodeGpuDevices returns payload', async () => {
+    const payload = { gpuDevices: [] };
+    mockFetch.mockResolvedValue({
+      ok: true,
+      json: mockJson.mockResolvedValue(payload),
+    });
+
+    await expect(fetchNodeGpuDevices('c1', 'n1')).resolves.toEqual(payload);
+    expect(mockFetch).toHaveBeenCalledWith(
+      '/api/clusters/c1/nodes/n1/gpu-devices',
+    );
+  });
+
+  it('fetchNodeGpuDevices throws APIRequestError on failure', async () => {
+    mockFetch.mockResolvedValue({ ok: false, status: 500 });
+    await expect(fetchNodeGpuDevices('c1', 'n1')).rejects.toThrow(
+      APIRequestError,
+    );
+  });
+
+  it('fetchNodePcieBandwidth includes explicit step parameter', async () => {
+    const start = new Date('2024-01-01T00:00:00Z');
+    const end = new Date('2024-01-01T01:00:00Z');
+    mockFetch.mockResolvedValue({
+      ok: true,
+      json: mockJson.mockResolvedValue(nodeMetricRawResponse),
+    });
+
+    await expect(
+      fetchNodePcieBandwidth('c1', 'n1', start, end, 120),
+    ).resolves.toEqual(nodeMetricRawResponse);
+    expect(mockFetch).toHaveBeenCalledWith(
+      expect.stringContaining(
+        '/api/clusters/c1/nodes/n1/metrics/pcie/bandwidth?',
+      ),
+    );
+    expect(mockFetch).toHaveBeenCalledWith(expect.stringContaining('step=120'));
+  });
+
+  it('fetchNodePcieBandwidth throws APIRequestError on failure', async () => {
+    mockFetch.mockResolvedValue({ ok: false, status: 500 });
+    await expect(
+      fetchNodePcieBandwidth('c1', 'n1', new Date(), new Date()),
+    ).rejects.toThrow(APIRequestError);
+  });
+
+  it('fetchNodePcieBandwidth omits step when not provided', async () => {
+    const start = new Date('2024-01-01T00:00:00Z');
+    const end = new Date('2024-01-01T01:00:00Z');
+    mockFetch.mockResolvedValue({
+      ok: true,
+      json: mockJson.mockResolvedValue(nodeMetricRawResponse),
+    });
+
+    await expect(
+      fetchNodePcieBandwidth('c1', 'n1', start, end),
+    ).resolves.toEqual(nodeMetricRawResponse);
+    expect(mockFetch).toHaveBeenCalledWith(
+      expect.stringMatching(/\/metrics\/pcie\/bandwidth\?.*start=.*end=.*$/),
+    );
+    expect(mockFetch).not.toHaveBeenCalledWith(
+      expect.stringContaining('step='),
+    );
+  });
+
+  it('fetchNodePcieEfficiency includes explicit step parameter', async () => {
+    const start = new Date('2024-01-01T00:00:00Z');
+    const end = new Date('2024-01-01T01:00:00Z');
+    mockFetch.mockResolvedValue({
+      ok: true,
+      json: mockJson.mockResolvedValue(nodeMetricRawResponse),
+    });
+
+    await expect(
+      fetchNodePcieEfficiency('c1', 'n1', start, end, 30),
+    ).resolves.toEqual(nodeMetricRawResponse);
+    expect(mockFetch).toHaveBeenCalledWith(
+      expect.stringContaining(
+        '/api/clusters/c1/nodes/n1/metrics/pcie/efficiency?',
+      ),
+    );
+    expect(mockFetch).toHaveBeenCalledWith(expect.stringContaining('step=30'));
+  });
+
+  it('fetchNodePcieEfficiency throws APIRequestError on failure', async () => {
+    mockFetch.mockResolvedValue({ ok: false, status: 500 });
+    await expect(
+      fetchNodePcieEfficiency('c1', 'n1', new Date(), new Date()),
+    ).rejects.toThrow(APIRequestError);
+  });
+
+  it('fetchNodePcieEfficiency omits step when not provided', async () => {
+    const start = new Date('2024-01-01T00:00:00Z');
+    const end = new Date('2024-01-01T01:00:00Z');
+    mockFetch.mockResolvedValue({
+      ok: true,
+      json: mockJson.mockResolvedValue(nodeMetricRawResponse),
+    });
+
+    await expect(
+      fetchNodePcieEfficiency('c1', 'n1', start, end),
+    ).resolves.toEqual(nodeMetricRawResponse);
+    expect(mockFetch).toHaveBeenCalledWith(
+      expect.stringMatching(/\/metrics\/pcie\/efficiency\?.*start=.*end=.*$/),
+    );
+    expect(mockFetch).not.toHaveBeenCalledWith(
+      expect.stringContaining('step='),
+    );
+  });
+});
+
+describe('node metric step clamping', () => {
+  it('fetchNodeGpuJunctionTemperature clamps step to 1 for tiny ranges', async () => {
+    const start = new Date('2024-01-01T00:00:00.000Z');
+    const end = new Date('2024-01-01T00:00:00.500Z');
+    mockFetch.mockResolvedValue({
+      ok: true,
+      json: mockJson.mockResolvedValue(nodeMetricRawResponse),
+    });
+
+    await fetchNodeGpuJunctionTemperature('c1', 'n1', start, end);
+    expect(mockFetch).toHaveBeenCalledWith(expect.stringContaining('step=1'));
+  });
+
+  it('fetchNodeGpuMemoryTemperature clamps step to 1 for tiny ranges', async () => {
+    const start = new Date('2024-01-01T00:00:00.000Z');
+    const end = new Date('2024-01-01T00:00:00.500Z');
+    mockFetch.mockResolvedValue({
+      ok: true,
+      json: mockJson.mockResolvedValue(nodeMetricRawResponse),
+    });
+
+    await fetchNodeGpuMemoryTemperature('c1', 'n1', start, end);
+    expect(mockFetch).toHaveBeenCalledWith(expect.stringContaining('step=1'));
+  });
+
+  it('fetchNodePowerUsage clamps step to 1 for tiny ranges', async () => {
+    const start = new Date('2024-01-01T00:00:00.000Z');
+    const end = new Date('2024-01-01T00:00:00.500Z');
+    mockFetch.mockResolvedValue({
+      ok: true,
+      json: mockJson.mockResolvedValue(nodeMetricRawResponse),
+    });
+
+    await fetchNodePowerUsage('c1', 'n1', start, end);
+    expect(mockFetch).toHaveBeenCalledWith(expect.stringContaining('step=1'));
   });
 });

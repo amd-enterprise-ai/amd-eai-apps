@@ -45,6 +45,16 @@ class TemporaryUserManager:
         token = self._auth.get_authorization_token()
         return {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
 
+    def organization_smtp_enabled(self, organization_endpoint: str, verify_ssl: bool = False) -> bool:
+        """Return the organization's smtpEnabled flag from the AIRM API.
+
+        The UI only offers "Resend" for invitations when SMTP is configured on the
+        Keycloak realm, and AIRM exposes that setting read-only, so tests branch on it.
+        """
+        response = requests.get(organization_endpoint, headers=self._auth_headers(), timeout=30, verify=verify_ssl)
+        response.raise_for_status()
+        return bool(response.json()["smtpEnabled"])
+
     def create_temporary_airm_user(self, users_endpoint: str, project_id: str) -> tuple[str, str, str]:
         """Create a temporary test user via the AIRM API.
 
@@ -82,6 +92,20 @@ class TemporaryUserManager:
         self._created_user_ids.append(user_id)
         logger.info(f"Created temporary AIRM user: {email} (id: {user_id})")
         return email, password, user_id
+
+    def complete_temporary_airm_user_profile(self, users_endpoint: str, user_id: str) -> None:
+        """Give a temporary user a first and last name.
+
+        Invited users carry no profile names, and the user detail view requires them.
+        """
+        response = requests.put(
+            f"{users_endpoint}/{user_id}",
+            json={"firstName": "Temporary", "lastName": "User"},
+            headers=self._auth_headers(),
+            timeout=30,
+            verify=False,
+        )
+        response.raise_for_status()
 
     def clean_up_temporary_airm_users(self, users_endpoint: str) -> None:
         """Delete all temporary users created during this suite.

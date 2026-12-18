@@ -30,11 +30,13 @@ vi.mock('@/src/Navigation/UserMenu', () => ({
 }));
 
 vi.mock('@amdenterpriseai/utils/app', () => ({
-  getDocumentationLink: () => '/docs',
   toCamelCase: (str: string) => str,
 }));
 
+const documentationHref = 'https://example.com/docs/overview.html';
+
 const appBarProps = {
+  documentationHref,
   isMobileMenuOpen: false,
   onMobileMenuOpenChange: vi.fn(),
 };
@@ -112,6 +114,14 @@ describe('AppBar', () => {
 
       expect(screen.getByText('Current Page')).toBeInTheDocument();
     });
+  });
+
+  it('always renders the documentation link pointing at the given href', () => {
+    render(<AppBar {...appBarProps} />);
+
+    const link = screen.getByRole('link', { name: /links.documentation/ });
+    expect(link).toHaveAttribute('href', documentationHref);
+    expect(link).toHaveAttribute('target', '_blank');
   });
 
   it('opens the mobile navigation from the toolbar', () => {

@@ -1,0 +1,22 @@
+{
+  "get namespaces -o json": [
+    0,
+    "{\"items\": [{\"metadata\": {\"name\": \"e2e-cu-testing\"}}, {\"metadata\": {\"name\": \"e2e-aaa-idle\"}}]}",
+    ""
+  ],
+  "get localqueues.kueue.x-k8s.io -A -o json": [
+    0,
+    "{\"items\": [{\"metadata\": {\"namespace\": \"e2e-cu-testing\", \"name\": \"e2e-cu-testing\"}}]}",
+    ""
+  ],
+  "auth can-i create aimartifacts.aim.eai.amd.com -n e2e-cu-testing": [
+    0,
+    "yes",
+    ""
+  ],
+  "get localqueues.kueue.x-k8s.io -n e2e-cu-testing -o json": [
+    0,
+    "{\"items\": [{\"metadata\": {\"name\": \"e2e-cu-testing\"}, \"spec\": {\"clusterQueue\": \"project-queue\"}}]}",
+    ""
+  ]
+}

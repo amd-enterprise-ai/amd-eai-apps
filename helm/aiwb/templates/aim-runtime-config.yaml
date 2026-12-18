@@ -43,3 +43,54 @@ spec:
       fallbacks:
         {{- toYaml . | nindent 8 }}
   {{- end }}
+  {{- /*
+    Default downloadJobResources live here (values.yaml keeps an empty map) so
+    `helm upgrade --reuse-values` applies them to existing releases and per-key
+    null overrides (limits: null, limits.memory: null, requests: null) remain
+    distinguishable from unset keys. Setting aim.artifact.downloadJobResources
+    to null omits spec.artifact entirely.
+  */ -}}
+  {{- $defaultDownloadJobResources := dict
+      "requests" (dict "cpu" "500m" "memory" "1Gi")
+      "limits" (dict "memory" "24Gi")
+  -}}
+  {{- $renderDownloadJobResources := true }}
+  {{- $downloadJobResources := $defaultDownloadJobResources }}
+  {{- if hasKey .Values.aim "artifact" }}
+    {{- $artifact := .Values.aim.artifact | default dict }}
+    {{- $override := index $artifact "downloadJobResources" }}
+    {{- if kindIs "map" $override }}
+      {{- $merged := deepCopy $defaultDownloadJobResources }}
+      {{- range $section, $val := $override }}
+        {{- if kindIs "invalid" $val }}
+          {{- $_ := unset $merged $section }}
+        {{- else if and (kindIs "map" $val) (kindIs "map" (index $merged $section)) }}
+          {{- $secMap := index $merged $section }}
+          {{- range $resKey, $resVal := $val }}
+            {{- if kindIs "invalid" $resVal }}
+              {{- $_ := unset $secMap $resKey }}
+            {{- else }}
+              {{- $_ := set $secMap $resKey $resVal }}
+            {{- end }}
+          {{- end }}
+          {{- if empty $secMap }}
+            {{- $_ := unset $merged $section }}
+          {{- end }}
+        {{- else }}
+          {{- $_ := set $merged $section $val }}
+        {{- end }}
+      {{- end }}
+      {{- $downloadJobResources = $merged }}
+    {{- else }}
+      {{- $renderDownloadJobResources = false }}
+    {{- end }}
+  {{- end }}
+  {{- if $renderDownloadJobResources }}
+  artifact:
+    {{- if empty $downloadJobResources }}
+    downloadJobResources: {}
+    {{- else }}
+    downloadJobResources:
+      {{- toYaml $downloadJobResources | nindent 6 }}
+    {{- end }}
+  {{- end }}

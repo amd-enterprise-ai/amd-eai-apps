@@ -280,7 +280,7 @@ def test_create_overlay_rejects_source_path_longer_than_column(
             files={"overlayFile": ("test.yaml", BytesIO(b"key: value"), "application/x-yaml")},
         )
 
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
     assert [error["loc"][-1] for error in response.json()["detail"]] == ["sourcePath"]
     mock_service_create_overlay.assert_not_awaited()
 
@@ -297,7 +297,7 @@ def test_update_overlay_rejects_source_path_longer_than_column(
             data={"sourcePath": "a" * (SOURCE_PATH_MAX_LENGTH + 1)},
         )
 
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
     assert [error["loc"][-1] for error in response.json()["detail"]] == ["sourcePath"]
     mock_update_overlay.assert_not_awaited()
 

@@ -90,7 +90,7 @@ Update quota memory allocation
 
 Update quota GPU allocation
     [Documentation]    Verify that GPU quota allocation can be updated independently
-    [Tags]    quotas    update    gpu
+    [Tags]    quotas    update    requires-gpu
 
     Given a cluster exists in system
     And a project exists

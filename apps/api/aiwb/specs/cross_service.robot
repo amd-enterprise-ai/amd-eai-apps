@@ -18,13 +18,13 @@ Suite Teardown      Clean Up All Created Projects
 *** Test Cases ***
 Both services health checks pass
     [Documentation]    Verify both AIRM and AIWB services are healthy independently
-    [Tags]    smoke    health    cross-service
+    [Tags]    smoke    health    cross-service    pr-smoke
     Given AIRM service is running
     And AIWB service is running
 
 AIWB lists projects including AIRM-managed project
     [Documentation]    Verify AIWB project list includes a project managed by AIRM
-    [Tags]    smoke    cross-service    projects
+    [Tags]    smoke    cross-service    projects    pr-smoke
     Given a ready project with user access exists
     When AIWB projects are listed
     Then AIWB project list should contain current project

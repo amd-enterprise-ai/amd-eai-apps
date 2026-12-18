@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+Copyright © Advanced Micro Devices, Inc., or its affiliates.
+
+SPDX-License-Identifier: MIT
+-->
+<databaseChangeLog
+        xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
+        xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+        xsi:schemaLocation="http://www.liquibase.org/xml/ns/dbchangelog
+        http://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-3.8.xsd">
+
+    <changeSet id="015-rename-charts-to-aiworkload-prefix" author="aiwb">
+        <comment>Rename registered charts to the names they are published under</comment>
+
+        <!-- Renaming in place keeps every workload, chart file and overlay attached through
+             chart_id. Registration runs after migrations and matches charts by name, so a row
+             left under its old name would sit beside a freshly created duplicate instead. -->
+        <sql>
+            UPDATE charts AS chart
+            SET name = renamed.new_name
+            FROM (VALUES
+                ('dev-workspace-vscode', 'aiworkload-dev-workspace-vscode'),
+                ('dev-workspace-jupyterlab', 'aiworkload-dev-workspace-jupyterlab'),
+                ('dev-text2image-comfyui', 'aiworkload-dev-text2image-comfyui'),
+                ('dev-tracking-mlflow', 'aiworkload-dev-tracking-mlflow'),
+                ('llm-finetune-silogen-engine', 'aiworkload-llm-finetune-silogen-engine')
+            ) AS renamed(old_name, new_name)
+            WHERE lower(chart.name) = renamed.old_name;
+        </sql>
+    </changeSet>
+
+</databaseChangeLog>

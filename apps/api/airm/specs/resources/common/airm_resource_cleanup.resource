@@ -5,11 +5,22 @@
 *** Settings ***
 Documentation    AIRM-specific resource cleanup keywords.
 ...    Provides cleanup for AIRM domain resources (projects, workloads, secrets, storage).
-...    Uses the shared resource tracking keywords.
+...    Uses generic tracking from testing/resources/resource_tracking.resource.
 Library          Collections
 Library          String
+Library          ../../libraries/ProjectDeletion.py
+Library          TrackedCleanup
 Resource         ../api/projects.resource
 Resource         resources/resource_tracking.resource
+
+
+*** Variables ***
+# After a per-test project delete, the project, namespace and ClusterQueue must stay absent for
+# PROJECT_DELETE_SETTLE_SECONDS (bounded by PROJECT_DELETE_SETTLE_TIMEOUT in total); an orphan left at the end fails the teardown.
+# A namespace that held workloads can stay Terminating for over two minutes while several suites load the
+# API server at once, so the bound leaves room for that before calling the deletion stuck.
+${PROJECT_DELETE_SETTLE_SECONDS}    ${30}
+${PROJECT_DELETE_SETTLE_TIMEOUT}    ${300}
 
 
 *** Keywords ***
@@ -32,9 +43,24 @@ Clean Up All Project Resources
         END
     END
 
-    @{empty_list}=    Create List
-    Set Suite Variable    ${CREATED_PROJECT_IDS}    ${empty_list}
-    Log    Project cleanup complete    INFO
+    @{pending}=    Copy List    ${tracking_list}
+    Clear Tracked Ids After Settlement    CREATED_PROJECT_IDS    ${pending}    Project
+    ...    settle_keyword=Settle Project Deletion
+
+Settle Project Deletion
+    [Documentation]    Waits until the deleted projects, their namespaces and ClusterQueues stay absent.
+    ...    Fails naming any project, namespace or ClusterQueue still present when the bounded wait expires.
+    [Arguments]    ${project_ids}
+    Settle Registered Project Deletion    ${project_ids}
+    ...    settle_seconds=${PROJECT_DELETE_SETTLE_SECONDS}    timeout_seconds=${PROJECT_DELETE_SETTLE_TIMEOUT}
+
+Project Should Be Gone Within Read Budget
+    [Documentation]    Verifies a project returns 404, giving up on a stalled read after the timeout.
+    [Tags]    robot:flatten
+    [Arguments]    ${project_id}    ${timeout}
+    [Timeout]    ${timeout}
+    ${response}=    Get project    ${project_id}    expected_status=any
+    Should Be Equal As Integers    ${response.status_code}    404
 
 # Workload cleanup keywords
 Clean Up All Created Workloads

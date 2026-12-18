@@ -9,6 +9,7 @@ from loguru import logger
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ..config import API_KEYS_MANAGEMENT_ENABLED
 from ..dispatch.kube_client import KubernetesClient
 from ..minio.client import MinioClient
 from ..openbao.client import OpenBaoClient
@@ -39,7 +40,7 @@ async def reclaim_orphaned_data(session: AsyncSession, kube_client: KubernetesCl
         logger.warning("Object storage is unavailable; skipping the search for abandoned data")
         return
 
-    if _openbao_client is None:
+    if API_KEYS_MANAGEMENT_ENABLED and _openbao_client is None:
         logger.error("OpenBao is unavailable; refusing to reclaim abandoned data")
         return
 
@@ -58,7 +59,14 @@ async def reclaim_orphaned_data(session: AsyncSession, kube_client: KubernetesCl
         return
 
     try:
-        await reclaim(session, kube_client, _minio_client, _openbao_client, live_namespaces)
+        await reclaim(
+            session,
+            kube_client,
+            _minio_client,
+            _openbao_client,
+            live_namespaces,
+            reclaim_keys=API_KEYS_MANAGEMENT_ENABLED,
+        )
     finally:
         # Transaction-level locks release on commit or rollback, keeping lock ownership tied to
         # the transaction rather than to whichever pooled connection the session uses next.

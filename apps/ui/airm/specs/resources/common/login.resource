@@ -34,8 +34,8 @@ Log in as team member via Keycloak
     ...                Team member has restricted access compared to admin.
     [Arguments]    ${base_url}
 
-    ${username}=    Get Team Member Username
-    ${password}=    Get Team Member Password
+    ${username}=    UICredentials.Get Team Member Username
+    ${password}=    UICredentials.Get Team Member Password
 
     Perform Keycloak login    ${base_url}    ${username}    ${password}
 

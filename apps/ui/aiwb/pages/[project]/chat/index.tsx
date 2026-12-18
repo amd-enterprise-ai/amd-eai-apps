@@ -15,12 +15,8 @@ import { useProject } from '@/contexts/ProjectContext';
 import { ChatView } from '@/components/features/chat/ChatView';
 import { RelevantDocs } from '@amdenterpriseai/components';
 import { listChattableWorkloads } from '@/lib/app/chat';
-import {
-  DOCS_WORKBENCH_BASE,
-  WithDocumentationLink,
-} from '@amdenterpriseai/utils/app';
 
-const ChatPage: React.FC & WithDocumentationLink = () => {
+const ChatPage: React.FC = () => {
   const { toast } = useSystemToast();
   const { t } = useTranslation('chat');
   const { activeProject } = useProject();
@@ -69,5 +65,3 @@ export async function getServerSideProps(context: { locale: any }) {
   };
 }
 export default ChatPage;
-
-ChatPage.documentationLink = `${DOCS_WORKBENCH_BASE}/inference/chat.html`;

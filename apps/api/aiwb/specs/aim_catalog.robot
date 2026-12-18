@@ -66,7 +66,7 @@ Placeholder - Will be replaced by generated tests
 
 One selected Ready AIM completes its lifecycle
     [Documentation]    The workflow-selected AIM deploys, serves inference, and can be removed.
-    [Tags]    SELECTED_AIM_LIFECYCLE    aims    aim-catalog    gpu    smoke    lifecycle
+    [Tags]    SELECTED_AIM_LIFECYCLE    aims    aim-catalog    requires-gpu    smoke    lifecycle    requires-gpu-unallocated:1
     Given a selected Ready AIM from the catalog
     When the selected AIM is deployed
     Then the selected AIM should reach Running state

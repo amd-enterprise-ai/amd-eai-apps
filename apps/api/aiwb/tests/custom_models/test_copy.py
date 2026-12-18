@@ -10,6 +10,7 @@ import pytest
 from api_common.exceptions import ConflictException, NotFoundException, ValidationException
 from app.aims.crds import AIMModelResource
 from app.custom_models.constants import (
+    CAPABILITY_ANNOTATION,
     MODEL_DISPLAY_NAME_ANNOTATION,
     MODEL_PRECISION_ANNOTATION,
     REVISION_ANNOTATION,
@@ -31,6 +32,12 @@ def mock_ensure_base_model() -> Iterator[AsyncMock]:
         "app.custom_models.service.ensure_namespace_aim_base_model",
         new=AsyncMock(return_value=_SOURCE_BASE_MODEL),
     ) as mock:
+        yield mock
+
+
+@pytest.fixture(autouse=True)
+def mock_require_base_model_on_image() -> Iterator[AsyncMock]:
+    with patch("app.custom_models.service._require_base_model_on_image", new=AsyncMock()) as mock:
         yield mock
 
 
@@ -97,6 +104,7 @@ async def test_copy_custom_model_creates_copied_model_and_manifest(
     mock_kube_client: AsyncMock,
     mock_minio_client: MagicMock,
     mock_ensure_base_model: AsyncMock,
+    mock_require_base_model_on_image: AsyncMock,
     test_namespace: str,
     test_user: str,
 ) -> None:
@@ -133,6 +141,9 @@ async def test_copy_custom_model_creates_copied_model_and_manifest(
         test_namespace,
         image_ref=_SOURCE_IMAGE,
     )
+    mock_require_base_model_on_image.assert_awaited_once_with(
+        mock_kube_client, test_namespace, _SOURCE_BASE_MODEL, _SOURCE_IMAGE
+    )
     mock_sync.assert_awaited_once()
 
 
@@ -166,6 +177,74 @@ async def test_copy_custom_model_preserves_precision_annotation(
     assert await_args is not None
     manifest = await_args.args[2]
     assert manifest["metadata"]["annotations"][MODEL_PRECISION_ANNOTATION] == "fp8"
+
+
+@pytest.mark.asyncio
+async def test_copy_custom_model_keeps_the_source_capability(
+    mock_kube_client: AsyncMock,
+    mock_minio_client: MagicMock,
+    test_namespace: str,
+    test_user: str,
+) -> None:
+    """A copy keeps its source's runtime, so it keeps the source's recorded
+    capability even when the source's tags were edited after onboarding."""
+    source = _build_source_model()
+    source.metadata.annotations[CAPABILITY_ANNOTATION] = "transcription"
+    source.metadata.annotations[SOURCE_TAGS_ANNOTATION] = '["text-generation"]'
+
+    with (
+        patch("app.custom_models.service.aims_gateway.get_aim_model", new=AsyncMock(return_value=source)),
+        patch("app.custom_models.service.aims_gateway.list_aim_models", new=AsyncMock(return_value=[source])),
+        patch("app.custom_models.service.aims_gateway.create_aim_model", new=AsyncMock()) as mock_create,
+        patch("app.custom_models.service._sync_manifest_to_s3", new=AsyncMock()),
+    ):
+        await copy_custom_model(
+            kube_client=mock_kube_client,
+            minio_client=mock_minio_client,
+            namespace=test_namespace,
+            source_model_name="source-model",
+            submitter=test_user,
+        )
+
+    await_args = mock_create.await_args
+    assert await_args is not None
+    manifest = await_args.args[2]
+    assert manifest["metadata"]["annotations"][CAPABILITY_ANNOTATION] == "transcription"
+
+
+@pytest.mark.asyncio
+async def test_copy_of_a_model_without_a_recorded_capability_records_none(
+    mock_kube_client: AsyncMock,
+    mock_minio_client: MagicMock,
+    test_namespace: str,
+    test_user: str,
+) -> None:
+    """A source onboarded before capabilities were recorded classifies from its tags
+    at read time. Its tags may have been edited away from its speech-to-text runtime,
+    so stamping a guess from them onto the copy would freeze it; the copy stays
+    unrecorded like its source."""
+    source = _build_source_model()
+    source.metadata.annotations[SOURCE_TAGS_ANNOTATION] = '["text-generation"]'
+    source.spec.profiles.overrides.engine_args = {"limit-mm-per-prompt": {"audio": 1}}
+
+    with (
+        patch("app.custom_models.service.aims_gateway.get_aim_model", new=AsyncMock(return_value=source)),
+        patch("app.custom_models.service.aims_gateway.list_aim_models", new=AsyncMock(return_value=[source])),
+        patch("app.custom_models.service.aims_gateway.create_aim_model", new=AsyncMock()) as mock_create,
+        patch("app.custom_models.service._sync_manifest_to_s3", new=AsyncMock()),
+    ):
+        await copy_custom_model(
+            kube_client=mock_kube_client,
+            minio_client=mock_minio_client,
+            namespace=test_namespace,
+            source_model_name="source-model",
+            submitter=test_user,
+        )
+
+    await_args = mock_create.await_args
+    assert await_args is not None
+    manifest = await_args.args[2]
+    assert CAPABILITY_ANNOTATION not in manifest["metadata"]["annotations"]
 
 
 @pytest.mark.asyncio

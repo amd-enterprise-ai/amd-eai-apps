@@ -33,10 +33,12 @@ ${EDIT_LORA_MODAL_SELECTOR}         [data-testid="edit-lora-adapters-modal"]
 ${APPLY_LORA_ADAPTERS_SELECTOR}     [data-testid="apply-lora-adapters-button"]
 ${EDIT_LORA_ADAPTERS_READY_SELECTOR}
 ...    [data-testid="edit-lora-adapters-modal"] [data-testid="lora-adapters-selector"][data-loading="false"]
-# Stable testid on the code-example Snippet; its <pre> holds the curl body
-# whose OpenAI `model` field is what we assert on.
-${CONNECT_SNIPPET_SELECTOR}         [data-testid="connect-code-snippet"] >> css=pre
-${WORKLOAD_DESCRIPTION_SELECTOR}    css=h5:has-text("Description") + p
+# Stable testid on the code-example field (a read-only textarea); its value holds
+# the curl body whose OpenAI `model` field is what we assert on.
+${CONNECT_SNIPPET_SELECTOR}         [data-testid="connect-code-snippet"]
+# The workload page also shows its dataset and recipe descriptions under the same heading;
+# the workload's own description is the first.
+${WORKLOAD_DESCRIPTION_SELECTOR}    css=h5:has-text("Description") + p >> nth=0
 ${AIM_DETAILS_TITLE_SELECTOR}       css=h2
 
 
@@ -56,6 +58,45 @@ Navigate to AIM details page
     Go To    ${base_url}/${project}${AIM_DETAILS_PATH}/${service_id}
     Wait For Elements State    ${BASIC_INFO_SECTION_SELECTOR}    visible    timeout=30s
 
+Open AIM details page without waiting
+    [Documentation]    Opens an AIM service details page without waiting for its content.
+    [Arguments]    ${base_url}    ${project}    ${service_id}
+
+    Go To    ${base_url}/${project}${AIM_DETAILS_PATH}/${service_id}
+
+Open another page from the sidebar
+    [Documentation]    Follows a sidebar link to the Secrets page without reloading the app,
+    ...                then waits until the app has routed there, which unmounts the page the
+    ...                user left. Client-side navigation keeps data the app already fetched.
+    ...                The route is the signal rather than an element of the page left behind,
+    ...                because the Secrets page renders a table of its own.
+    [Arguments]    ${project}
+
+    Click    css=a[href="/${project}/secrets"]
+    Wait For Condition    Url    ends    /${project}/secrets    timeout=15s
+
+Leave the dashboard through the sidebar
+    [Documentation]    Follows a sidebar link away from the dashboard without reloading the app.
+    [Arguments]    ${project}
+
+    Open another page from the sidebar    ${project}
+
+Wait for the workloads grid
+    [Documentation]    Waits for the dashboard workloads grid to be visible.
+
+    Wait For Elements State    css=${WORKLOADS_GRID_SELECTOR}    visible    timeout=30s
+
+Leave the AIM details page through the sidebar
+    [Documentation]    Follows a sidebar link away from the AIM details page without reloading the app.
+    [Arguments]    ${project}
+
+    Open another page from the sidebar    ${project}
+
+Return to the previous page
+    [Documentation]    Goes back in browser history, which the app handles without reloading.
+
+    Go Back
+
 Navigate to workload details page by id
     [Documentation]    Navigates directly to a workload details page by URL.
     ...                Does not require the workload to exist — waits for the
@@ -67,15 +108,6 @@ Navigate to workload details page by id
     VAR    ${project_selector}    css=[data-testid="project-select"]
     Wait For Elements State    ${project_selector}    visible    timeout=15s
 
-Get inference workload row text
-    [Documentation]    Returns the text content of the first inference workload row.
-
-    VAR    ${row_selector}    css=${WORKLOAD_ROW_SELECTOR}:has-text("Inference")
-    ${rows}=    Get Elements    ${row_selector}
-    VAR    ${row}    ${rows}[0]
-    ${text}=    Get Text    ${row}
-    RETURN    ${text}
-
 Get workload name cell text
     [Documentation]    Returns a workload's display name and profile summary.
     [Arguments]    ${workload_id}
@@ -84,6 +116,23 @@ Get workload name cell text
     Wait For Elements State    ${selector}    visible    timeout=30s
     ${text}=    Get Text    ${selector}
     RETURN    ${text}
+
+Get workload profile summary text
+    [Documentation]    Returns the profile summary shown under a workload's name. Fails if
+    ...                the row shows none within a few seconds.
+    [Arguments]    ${workload_id}
+
+    VAR    ${selector}    css=[role="row"]\[data-key="${workload_id}"] [data-testid="model-profile-summary"]
+    Wait For Elements State    ${selector}    visible    timeout=5s
+    ${text}=    Get Text    ${selector}
+    RETURN    ${text}
+
+Get workload profile summary count
+    [Documentation]    Returns how many profile summaries the workload's row shows (0 or 1).
+    [Arguments]    ${workload_id}
+
+    ${count}=    Get Element Count    css=[role="row"]\[data-key="${workload_id}"] [data-testid="model-profile-summary"]
+    RETURN    ${count}
 
 Get workloads grid text
     [Documentation]    Returns the combined text content of the workloads grid, used to
@@ -129,6 +178,19 @@ Click actions menu on inference workload
     Click    ${actions_btn}
     VAR    ${details}    css=${DETAILS_BUTTON_SELECTOR}
     Wait For Elements State    ${details}    visible    timeout=5s
+
+Get workload action count
+    [Documentation]    Returns how many entries with the given action key the open actions
+    ...                menu shows (chat, connect, logs, ...).
+    [Arguments]    ${action_key}
+
+    ${count}=    Get Element Count    css=[data-testid="${action_key}"]
+    RETURN    ${count}
+
+Close the open actions menu
+    [Documentation]    Dismisses the open row actions menu.
+
+    Keyboard Key    press    Escape
 
 Click open details in actions menu
     [Documentation]    Clicks "Open details" in the currently visible actions menu.
@@ -233,7 +295,7 @@ Toggle LoRA adapter row
     [Arguments]    ${display_name}
 
     VAR    ${checkbox}
-    ...    css=${EDIT_LORA_MODAL_SELECTOR} tbody tr:has-text("${display_name}") [aria-label^="Select row "]
+    ...    css=${EDIT_LORA_MODAL_SELECTOR} tbody tr:has-text("${display_name}") label[data-slot="checkbox-content"]
     Wait For Elements State    ${checkbox}    visible    timeout=15s
     Click    ${checkbox}
 
@@ -241,7 +303,7 @@ Clear selected LoRA adapters
     [Documentation]    Unchecks every selected adapter in the open editor.
 
     VAR    ${selected}
-    ...    css=${EDIT_LORA_MODAL_SELECTOR} tbody [aria-label^="Select row "][aria-checked="true"]
+    ...    css=${EDIT_LORA_MODAL_SELECTOR} tbody label[data-slot="checkbox-content"]:has(input:checked)
     ${checkboxes}=    Get Elements    ${selected}
     FOR    ${checkbox}    IN    @{checkboxes}
         Click    ${checkbox}
@@ -275,7 +337,7 @@ Get connection snippet text
     ...                OpenAI `model` field).
 
     Wait For Elements State    ${CONNECT_SNIPPET_SELECTOR}    visible    timeout=10s
-    ${text}=    Get Text    ${CONNECT_SNIPPET_SELECTOR}
+    ${text}=    Get Property    ${CONNECT_SNIPPET_SELECTOR}    value
     RETURN    ${text}
 
 Is delete button disabled

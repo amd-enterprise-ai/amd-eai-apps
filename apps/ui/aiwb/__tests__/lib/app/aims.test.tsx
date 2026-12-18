@@ -11,6 +11,7 @@ import {
   getAIMServiceStatusVariants,
   getModelCapability,
   getInferenceApiPath,
+  parseFineTuningProvenance,
 } from '@/lib/app/aims';
 import { IconCircleCaretRight } from '@tabler/icons-react';
 import {
@@ -20,6 +21,10 @@ import {
   AIMClusterModel,
   AIMService,
 } from '@/types/aims';
+import {
+  TRAINING_DATASETS_ANNOTATION,
+  TRAINING_HYPERPARAMETERS_ANNOTATION,
+} from '@/types/artifacts';
 
 describe('getAIMServiceStatusVariants', () => {
   const t = (key: string) => key;
@@ -41,8 +46,21 @@ describe('getModelCapability', () => {
     },
   );
 
+  it.each(['diffusion', 'text-to-video'])(
+    'classifies a model tagged "%s" as diffusion',
+    (tag) => {
+      expect(getModelCapability([tag])).toBe('diffusion');
+    },
+  );
+
   it('classifies a chat-tagged model as chat', () => {
     expect(getModelCapability(['chat'])).toBe('chat');
+  });
+
+  it('detects diffusion among other tags', () => {
+    expect(getModelCapability(['text-to-video', 'diffusion', 'preview'])).toBe(
+      'diffusion',
+    );
   });
 
   it('defaults to chat when tags are missing or empty', () => {
@@ -59,6 +77,7 @@ describe('getModelCapability', () => {
   it('matches tags exactly (case-sensitive, mirroring the backend frozenset)', () => {
     expect(getModelCapability(['Transcription'])).toBe('chat');
     expect(getModelCapability(['Speech-To-Text'])).toBe('chat');
+    expect(getModelCapability(['Text-To-Video'])).toBe('chat');
   });
 });
 
@@ -71,6 +90,67 @@ describe('getInferenceApiPath', () => {
 
   it('returns the chat completions path for chat', () => {
     expect(getInferenceApiPath('chat')).toBe('/v1/chat/completions');
+  });
+
+  it('returns the video generation path for diffusion', () => {
+    expect(getInferenceApiPath('diffusion')).toBe('/v1/videos/sync');
+  });
+});
+
+describe('parseFineTuningProvenance', () => {
+  const annotations = {
+    [TRAINING_HYPERPARAMETERS_ANNOTATION]: JSON.stringify({
+      batchSize: 2,
+      epochs: 1,
+      learningRate: 1,
+      lora: null,
+    }),
+    [TRAINING_DATASETS_ANNOTATION]: JSON.stringify([
+      { id: 'dataset-id', name: 'Training dataset' },
+    ]),
+  };
+
+  it('parses valid provenance annotations', () => {
+    expect(parseFineTuningProvenance(annotations)).toEqual({
+      hyperparameters: {
+        batchSize: 2,
+        epochs: 1,
+        learningRate: 1,
+        lora: null,
+      },
+      datasets: [{ id: 'dataset-id', name: 'Training dataset' }],
+    });
+  });
+
+  it('hides empty datasets and hyperparameters with no values', () => {
+    expect(
+      parseFineTuningProvenance({
+        [TRAINING_HYPERPARAMETERS_ANNOTATION]: JSON.stringify({
+          batchSize: null,
+          epochs: null,
+          learningRate: null,
+          lora: null,
+        }),
+        [TRAINING_DATASETS_ANNOTATION]: JSON.stringify([]),
+      }),
+    ).toEqual({});
+  });
+
+  it('hides structurally invalid annotation values', () => {
+    expect(
+      parseFineTuningProvenance({
+        [TRAINING_HYPERPARAMETERS_ANNOTATION]: JSON.stringify({
+          batchSize: '2',
+          epochs: 1,
+          learningRate: 1,
+          lora: null,
+        }),
+        [TRAINING_DATASETS_ANNOTATION]: JSON.stringify([
+          { id: 'dataset-id', name: 'Training dataset' },
+          { id: 'invalid-dataset' },
+        ]),
+      }),
+    ).toEqual({});
   });
 });
 

@@ -11,8 +11,9 @@ Documentation       Test scenarios for serving a deployment together with LoRA a
 ...                 uploading, serving hardware that cannot carry it at all -- the refusal of a
 ...                 whole deployment over a single unusable adapter, the sets a running deployment
 ...                 will and will not accept, a change carrying a scaling change with it, a
-...                 scaling-only change on a deployment that cannot change its adapters, and the
-...                 release of an adapter once nothing is serving it.
+...                 scaling-only change on a deployment that cannot change its adapters, the
+...                 protection of what one user attached from another user's change made from an
+...                 out-of-date view, and the release of an adapter once nothing is serving it.
 ...
 ...                 The change scenarios act on a deployment created directly rather than deployed.
 ...                 A change only reads and rewrites the adapter set the deployment records, so
@@ -45,13 +46,14 @@ Suite Teardown      Run Keywords
 ...                     Clean Up All Created Adapter Artifacts
 ...                     AND    Clean Up All Created Adapter Weights
 ...                     AND    Clean Up All Created Projects With Wait
+...                     AND    Release quota held by shared projects
 
 
 *** Test Cases ***
 Deploying without adapters reports none
     [Documentation]    A deployment nobody attached adapters to says so, so a client can tell an
     ...    unattached deployment apart from one whose adapters have not been reported yet.
-    [Tags]    adapters    deploy    gpu
+    [Tags]    adapters    deploy    requires-gpu    needs-aim-images    requires-gpu-unallocated:1
     [Teardown]    Remove the deployment created by this test
     Given a ready project with user access exists
     And the project has GPU quota available
@@ -65,11 +67,12 @@ Deployment records the adapter arrangement it was asked for
     ...    choice is only ever made at this moment -- a deployment cannot be moved between the two
     ...    afterwards -- so a request that is not carried over strands the user. Only the record is
     ...    checked; bringing the model up is the responsibility of the scenario this suite defers.
-    [Tags]    adapters    deploy    gpu    kubectl
+    [Tags]    adapters    deploy    requires-gpu    kubectl    needs-aim-images    requires-gpu-unallocated:1
     [Teardown]    Remove the deployment created by this test
     Given a ready project with user access exists
     And the project has GPU quota available
     And an AIM exists in system
+    And the project can store adapter weights
     And an adapter the model can serve exists in the project
     When the model is deployed with the adapter it can serve and adapters left free to change
     Then the deployment should record the adapter it was asked to serve
@@ -80,10 +83,11 @@ A deployment actually serves a compatible adapter
     ...    adapter available for inference, not merely recorded. The change scenarios later in this
     ...    suite only prove the record reaches the deployment's manifest; this is the one scenario
     ...    that proves the engine follows through and the platform passes that through too.
-    [Tags]    adapters    deploy    gpu    kubectl
+    [Tags]    adapters    deploy    requires-gpu    kubectl    needs-aim-images    requires-gpu-unallocated:1
     [Teardown]    Remove the deployment created by this test
     Given a ready project with user access exists
     And the project has adapter-serving quota available
+    And the project can store adapter weights
     And an adapter the model can serve exists in the project
     When the model is deployed with a compatible adapter attached
     Then the deployment should become ready and serve the adapter
@@ -92,7 +96,7 @@ Deploying an adapter the model cannot serve is refused
     [Documentation]    An adapter trained against a different base model would produce nonsense if
     ...    it were loaded, so the deployment is refused before anything is created rather than
     ...    failing once the model server rejects the weights.
-    [Tags]    adapters    deploy    negative    smoke    kubectl
+    [Tags]    adapters    deploy    negative    smoke    kubectl    needs-aim-images
     [Teardown]    Remove the deployment created by this test
     Given a ready project with user access exists
     And an AIM exists in system
@@ -106,7 +110,7 @@ Deploying an adapter whose upload has not finished is refused
     [Documentation]    An adapter whose weights never arrived cannot be loaded, so the user is told
     ...    to finish the upload rather than left with a deployment that crashes on the missing
     ...    files.
-    [Tags]    adapters    deploy    negative
+    [Tags]    adapters    deploy    negative    needs-aim-images
     [Teardown]    Remove the deployment created by this test
     Given a ready project with user access exists
     And an AIM exists in system
@@ -125,6 +129,7 @@ Deploying an adapter onto serving hardware that cannot carry it is refused
     [Teardown]    Remove the deployment created by this test
     Given a ready project with user access exists
     And an AIM whose serving hardware cannot carry adapters exists in system
+    And the project can store adapter weights
     And an adapter the model can serve exists in the project
     When the user attempts to deploy the model onto that hardware with a compatible adapter
     Then the deployment should be refused
@@ -152,7 +157,7 @@ Deploying with adapters left free to change onto hardware that can carry them is
     ...    cost a user that, so the same request the incapable hardware turns away is shown going
     ...    through on hardware that can honour it, and reaching the deployment the engine
     ...    reconciles. This one pins a real adapter-capable profile, so it schedules for real.
-    [Tags]    adapters    deploy    gpu    kubectl
+    [Tags]    adapters    deploy    requires-gpu    kubectl    needs-aim-images    requires-gpu-unallocated:1
     [Teardown]    Remove the deployment created by this test
     Given a ready project with user access exists
     And the project has adapter-serving quota available
@@ -164,10 +169,11 @@ One unusable adapter refuses the whole deployment
     [Documentation]    A deployment is all-or-nothing: a user who attaches several adapters gets no
     ...    partial deployment quietly serving the usable ones, and the refusal points at the one
     ...    they have to replace instead of making them work it out by elimination.
-    [Tags]    adapters    deploy    negative    smoke    kubectl
+    [Tags]    adapters    deploy    negative    smoke    kubectl    needs-aim-images
     [Teardown]    Remove the deployment created by this test
     Given a ready project with user access exists
     And an AIM exists in system
+    And the project can store adapter weights
     And an adapter the model can serve exists in the project
     And an adapter the model cannot serve exists in the project
     When the user attempts to deploy the model with both adapters
@@ -195,10 +201,11 @@ Changing the adapters of a deployment that allows it is accepted
     ...    runs, and the set it was asked for reaches the deployment the engine reconciles.
     ...    Acceptance is not a claim that the adapter is serving traffic, which is asserted here
     ...    too: a user who reads it as one sends requests the model cannot answer.
-    [Tags]    adapters    update    kubectl
+    [Tags]    adapters    update    kubectl    needs-aim-images
     [Teardown]    Remove the deployment created by this test
     Given a ready project with user access exists
     And an AIM exists in system
+    And the project can store adapter weights
     And an adapter the model can serve exists in the project
     And a deployment whose adapters may change while it runs exists
     When the user changes the adapters the deployment should serve
@@ -210,10 +217,11 @@ Changing the adapters and the scaling of a deployment together is accepted
     [Documentation]    A user who wants both changes gets both from one request. Asking for them
     ...    together is not refused, and neither change lands without the other -- a deployment left
     ...    holding half of what was asked for is what a caller cannot recover from on their own.
-    [Tags]    adapters    update    scaling    kubectl
+    [Tags]    adapters    update    scaling    kubectl    needs-aim-images
     [Teardown]    Remove the deployment created by this test
     Given a ready project with user access exists
     And an AIM exists in system
+    And the project can store adapter weights
     And an adapter the model can serve exists in the project
     And a deployment whose adapters may change while it runs exists
     When the user changes the adapters and how the deployment scales at once
@@ -224,10 +232,11 @@ Changing the adapters and the scaling of a deployment together is accepted
 Removing every adapter from a deployment that allows it is accepted
     [Documentation]    Asking for an empty set detaches everything, so a user can take an adapter
     ...    out of service without taking the deployment down with it.
-    [Tags]    adapters    update    kubectl
+    [Tags]    adapters    update    kubectl    needs-aim-images
     [Teardown]    Remove the deployment created by this test
     Given a ready project with user access exists
     And an AIM exists in system
+    And the project can store adapter weights
     And an adapter the model can serve exists in the project
     And a deployment whose adapters may change while it runs is serving that adapter
     When the user removes every adapter from the deployment
@@ -238,10 +247,11 @@ Changing the adapters of a deployment fixed at creation is refused
     [Documentation]    Whether adapters may change is settled when the deployment is created and
     ...    can never be granted afterwards, so the user is told to redeploy rather than left
     ...    watching for a change that was accepted and will never take effect.
-    [Tags]    adapters    update    negative    smoke    kubectl
+    [Tags]    adapters    update    negative    smoke    kubectl    needs-aim-images
     [Teardown]    Remove the deployment created by this test
     Given a ready project with user access exists
     And an AIM exists in system
+    And the project can store adapter weights
     And an adapter the model can serve exists in the project
     And a deployment whose adapters were fixed when it was created exists
     When the user changes the adapters the deployment should serve
@@ -255,10 +265,11 @@ Changing only the scaling of a deployment fixed at creation leaves its adapters 
     ...    asks it to scale. Saying nothing about adapters asks for nothing: the ones it is already
     ...    serving stay, rather than being quietly taken out of service by a request that never
     ...    mentioned them.
-    [Tags]    adapters    update    scaling    kubectl
+    [Tags]    adapters    update    scaling    kubectl    needs-aim-images
     [Teardown]    Remove the deployment created by this test
     Given a ready project with user access exists
     And an AIM exists in system
+    And the project can store adapter weights
     And an adapter the model can serve exists in the project
     And a deployment whose adapters were fixed when it was created is serving that adapter
     When the user changes only how the deployment scales
@@ -270,7 +281,7 @@ Changing to an adapter the model cannot serve is refused
     [Documentation]    A running deployment is held to the compatibility rule a new one is: an
     ...    adapter trained against a different base model is turned away before it reaches the
     ...    deployment, rather than after the model server chokes on the weights.
-    [Tags]    adapters    update    negative    smoke    kubectl
+    [Tags]    adapters    update    negative    smoke    kubectl    needs-aim-images
     [Teardown]    Remove the deployment created by this test
     Given a ready project with user access exists
     And an AIM exists in system
@@ -296,13 +307,53 @@ An adapter released by a change can then be removed
     [Documentation]    The guard protecting an adapter a deployment is serving reads the
     ...    deployment's current set, so detaching an adapter releases it there and then. Without
     ...    that, freeing an adapter would mean taking the whole deployment down.
-    [Tags]    adapters    update    delete    kubectl
+    [Tags]    adapters    update    delete    kubectl    needs-aim-images
     [Teardown]    Remove the deployment created by this test
     Given a ready project with user access exists
     And an AIM exists in system
+    And the project can store adapter weights
     And an adapter the model can serve exists in the project
     And a deployment whose adapters may change while it runs is serving that adapter
     When the user removes every adapter from the deployment
     And the released adapter is deleted
     Then the released adapter removal should be accepted
     And the released adapter should no longer appear in the project list
+
+A change made from an out-of-date view of a deployment is refused
+    [Documentation]    A user who opened a deployment and saves their change after someone else has
+    ...    changed it would overwrite what that person did without ever having seen it. The save is
+    ...    refused instead, the user is told the deployment moved on, and what the other person
+    ...    attached stays attached.
+    [Tags]    adapters    update    concurrency    negative    kubectl    needs-aim-images
+    [Teardown]    Remove the deployment created by this test
+    Given a ready project with user access exists
+    And an AIM exists in system
+    And the project can store adapter weights
+    And an adapter the model can serve exists in the project
+    And another adapter the model can serve exists in the project
+    And a deployment whose adapters may change while it runs exists
+    And the user has the deployment open for editing
+    And someone else has since attached another adapter to the deployment
+    When the user saves the adapters they chose from the view they opened
+    Then the change should be refused as out of date
+    And the refusal should say the deployment was changed since the user opened it
+    And the deployment should record the adapter the other user attached
+
+Attaching an adapter keeps the adapters others attached meanwhile
+    [Documentation]    A user who only wants to add an adapter does not have to be looking at the
+    ...    deployment's current adapters to do it: the adapter is added to whatever the deployment
+    ...    serves when the request arrives, so an adapter attached by someone else after the user
+    ...    opened the deployment is still attached afterwards.
+    [Tags]    adapters    update    concurrency    kubectl    needs-aim-images
+    [Teardown]    Remove the deployment created by this test
+    Given a ready project with user access exists
+    And an AIM exists in system
+    And the project can store adapter weights
+    And an adapter the model can serve exists in the project
+    And another adapter the model can serve exists in the project
+    And a deployment whose adapters may change while it runs exists
+    And the user has the deployment open for editing
+    And someone else has since attached another adapter to the deployment
+    When the user attaches an adapter to the deployment
+    Then the change should be accepted
+    And the deployment should record both adapters

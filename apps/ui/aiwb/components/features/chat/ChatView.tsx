@@ -18,6 +18,7 @@ import { useSearchParams } from 'next/navigation';
 import router from 'next/router';
 
 import { useChatWindowScroll, useSystemToast } from '@amdenterpriseai/hooks';
+import { APIRequestError } from '@amdenterpriseai/utils/app';
 
 import { getChatSettings, saveChatSettings } from '@/lib/app/chat-settings';
 
@@ -316,7 +317,12 @@ export const ChatView = ({
         );
       } catch (error) {
         console.error('Error streaming chat response: ', error);
-        toast.error(t('errors.chatResponseFailed'));
+        // A 422 explains why this deployment cannot take the request, such as
+        // the proxy refusing a deployment that does not serve chat. Retrying
+        // does not help, so show that reason instead of the generic message.
+        const refused =
+          error instanceof APIRequestError && error.statusCode === 422;
+        toast.error(refused ? error.message : t('errors.chatResponseFailed'));
         if (conversation.messages.at(-1)?.role === 'user') {
           conversation.messages.pop();
         }

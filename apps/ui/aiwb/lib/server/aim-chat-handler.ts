@@ -11,15 +11,22 @@ import {
   RouteError,
 } from '@amdenterpriseai/utils/server';
 
+import { getModelCapability, type InferenceCapability } from '@/lib/app/aims';
+import { getDeploymentModelKind } from '@/lib/app/deployment-model';
 import type { components } from '@/types/api';
 import type { ChatBody } from '@/types/chat';
 
-import { getCachedAccess, setCachedAccess } from './authz-cache';
+import {
+  type DeploymentAccess,
+  getCachedAccess,
+  setCachedAccess,
+} from './authz-cache';
 import { transformChatStream } from './chat-stream-transform';
 import { validatePathSegments } from './proxy-handler';
 
 type InferenceDeploymentResponse =
   components['schemas']['InferenceDeploymentResponse'];
+type AIMResponse = components['schemas']['AIMResponse'];
 
 const AIM_CHAT_PATH_REGEX =
   /^\/api\/ui\/projects\/([^/]+)\/inference\/([^/]+)\/chat$/;
@@ -31,7 +38,7 @@ type AimChatTarget = {
 
 // Singleflight: collapses concurrent first-time lookups for the same
 // (userId, deploymentId) into a single upstream AIWB authz request.
-const inflightAuthz = new Map<string, Promise<string>>();
+const inflightAuthz = new Map<string, Promise<DeploymentAccess>>();
 
 function parseAimChatPath(req: NextRequest): AimChatTarget {
   const match = req.nextUrl.pathname.match(AIM_CHAT_PATH_REGEX);
@@ -57,7 +64,58 @@ function extractUserId(accessToken: string): string {
   return sub;
 }
 
-async function resolveInternalUrl({
+function aiwbGet(
+  path: string,
+  accessToken: string,
+  signal: AbortSignal,
+): Promise<Response> {
+  const url = `${process.env.AIRM_API_SERVICE_URL}${path}`;
+  const targetUrl = new URL(url);
+  const expectedUrl = new URL(process.env.AIRM_API_SERVICE_URL as string);
+  if (targetUrl.origin !== expectedUrl.origin) {
+    throw new RouteError(400, 'Invalid path: URL manipulation detected');
+  }
+  return fetch(url, {
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${accessToken}`,
+    },
+    method: 'GET',
+    signal,
+  });
+}
+
+// Only catalog (base) models carry the tags that distinguish chat from
+// transcription or diffusion. Fine-tuned and custom models, and deployments
+// whose model name is absent from the catalog, are assumed to serve chat.
+async function resolveCapability(
+  deployment: InferenceDeploymentResponse,
+  accessToken: string,
+  signal: AbortSignal,
+): Promise<InferenceCapability> {
+  const modelName = deployment.spec?.model?.name;
+  if (
+    !modelName ||
+    getDeploymentModelKind(deployment.metadata?.labels ?? {}) !== 'base'
+  ) {
+    return 'chat';
+  }
+  const response = await aiwbGet(
+    `/v1/inference/models/${encodeURIComponent(modelName)}`,
+    accessToken,
+    signal,
+  );
+  if (response.status === 404) {
+    return 'chat';
+  }
+  if (!response.ok) {
+    throw new RouteError(response.status, await response.text());
+  }
+  const model = (await response.json()) as AIMResponse;
+  return getModelCapability(model.status?.imageMetadata?.model?.tags);
+}
+
+async function resolveDeploymentAccess({
   project,
   deploymentId,
   accessToken,
@@ -67,21 +125,12 @@ async function resolveInternalUrl({
   deploymentId: string;
   accessToken: string;
   signal: AbortSignal;
-}): Promise<string> {
-  const aimUrl = `${process.env.AIRM_API_SERVICE_URL}/v1/projects/${project}/inference/${deploymentId}`;
-  const targetUrl = new URL(aimUrl);
-  const expectedUrl = new URL(process.env.AIRM_API_SERVICE_URL as string);
-  if (targetUrl.origin !== expectedUrl.origin) {
-    throw new RouteError(400, 'Invalid path: URL manipulation detected');
-  }
-  const response = await fetch(aimUrl, {
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${accessToken}`,
-    },
-    method: 'GET',
+}): Promise<DeploymentAccess> {
+  const response = await aiwbGet(
+    `/v1/projects/${project}/inference/${deploymentId}`,
+    accessToken,
     signal,
-  });
+  );
   if (!response.ok) {
     const body = await response.text();
     throw new RouteError(response.status, body);
@@ -91,7 +140,8 @@ async function resolveInternalUrl({
   if (!internalUrl) {
     throw new RouteError(422, 'AIM is not ready for chat');
   }
-  return internalUrl;
+  const capability = await resolveCapability(payload, accessToken, signal);
+  return { internalUrl, capability };
 }
 
 function applyInternalUrlOverride(internalUrl: string): string {
@@ -99,7 +149,7 @@ function applyInternalUrlOverride(internalUrl: string): string {
   return override ? override : internalUrl;
 }
 
-async function getAuthorizedInternalUrl({
+async function getDeploymentAccess({
   project,
   deploymentId,
   accessToken,
@@ -111,32 +161,40 @@ async function getAuthorizedInternalUrl({
   accessToken: string;
   userId: string;
   signal: AbortSignal;
-}): Promise<string> {
+}): Promise<DeploymentAccess> {
   const cached = getCachedAccess({ userId, deploymentId });
   if (cached) {
-    return applyInternalUrlOverride(cached.internalUrl);
+    return cached;
   }
   const key = `${userId}:${deploymentId}`;
   const existing = inflightAuthz.get(key);
   if (existing) {
-    const internalUrl = await existing;
-    return applyInternalUrlOverride(internalUrl);
+    return existing;
   }
-  const promise = resolveInternalUrl({
+  const promise = resolveDeploymentAccess({
     project,
     deploymentId,
     accessToken,
     signal,
   })
-    .then((internalUrl) => {
-      setCachedAccess({ userId, deploymentId, internalUrl });
-      return internalUrl;
+    .then((access) => {
+      setCachedAccess({ userId, deploymentId, ...access });
+      return access;
     })
     .finally(() => {
       inflightAuthz.delete(key);
     });
   inflightAuthz.set(key, promise);
-  const internalUrl = await promise;
+  return promise;
+}
+
+async function getChatInternalUrl(
+  args: Parameters<typeof getDeploymentAccess>[0],
+): Promise<string> {
+  const { internalUrl, capability } = await getDeploymentAccess(args);
+  if (capability !== 'chat') {
+    throw new RouteError(422, `This deployment serves ${capability}, not chat`);
+  }
   return applyInternalUrlOverride(internalUrl);
 }
 
@@ -148,7 +206,7 @@ async function aimChatHandler(req: NextRequest): Promise<Response> {
     // OpenAI-compatible body: snake_case fields are preserved (the /chat path is
     // the camelCase carve-out), so ChatBody keeps them as-is.
     const body = (await req.json()) as ChatBody;
-    const internalUrl = await getAuthorizedInternalUrl({
+    const internalUrl = await getChatInternalUrl({
       project,
       deploymentId,
       accessToken: accessToken as string,

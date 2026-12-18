@@ -8,6 +8,8 @@ Documentation       Shared UI session keywords for login and project selection.
 Resource            login.resource
 Resource            navigation.resource
 Resource            ui_endpoint.resource
+Resource            gateway_outage.resource
+Resource            resources/common/resource_resolver.resource
 
 
 *** Keywords ***
@@ -20,6 +22,13 @@ User is logged in
     Log in via Keycloak    ${url}
 
 Project "${project_name}" is selected
-    [Documentation]    Selects the given project from the header project selector.
+    [Documentation]    Makes the given project the one the user is working in. Switching projects
+    ...                through the header selector is what "user switches to project" exercises.
 
-    Select project    ${project_name}
+    Open project    ${UI_BASE_URL}    ${project_name}
+
+The project is selected
+    [Documentation]    Makes the project created for this test the one the user works in.
+
+    ${project}=    The project object
+    Project "${project}[name]" is selected

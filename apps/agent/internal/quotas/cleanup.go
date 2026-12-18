@@ -15,5 +15,5 @@ import (
 
 // Cleanup strips the KaiwoQueueConfig finalizer from all KaiwoQueueConfigs.
 func Cleanup(ctx context.Context, clientset kubernetes.Interface, dynamicClient dynamic.Interface, log logr.Logger, dryRun bool) error {
-	return agent.StripFinalizer(ctx, dynamicClient, log, dryRun, kaiwoQueueConfigGVR, "", kaiwoQueueConfigFinalizer)
+	return agent.StripFinalizer(ctx, dynamicClient, log, dryRun, kaiwoQueueConfigGVR, "", kaiwoQueueConfigFinalizer, false)
 }

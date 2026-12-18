@@ -11,6 +11,7 @@ from starlette.datastructures import State
 
 from api_common.exceptions import ExternalServiceError
 
+from .cleanup import close_in_background
 from .config import KEYCLOAK_INTERNAL_URL, KEYCLOAK_PUBLIC_URL, KEYCLOAK_REALM
 
 KEYCLOAK_ADMIN_CLIENT_ID = os.environ.get("KEYCLOAK_ADMIN_CLIENT_ID")
@@ -25,12 +26,28 @@ async def init_keycloak_admin_client() -> KeycloakAdmin:
         server_url=KEYCLOAK_INTERNAL_URL,
         realm_name=KEYCLOAK_REALM,
     )
-    # Asynchronously get server info to ensure the client is operational
-    server_info = await client.a_get_server_info()
-    logger.info(
-        "Connected to keycloak server with version: {0}",
-        server_info["systemInfo"]["version"],
-    )
+    # Asynchronously get server info to ensure the client is operational.
+    # The client is only handed to the caller once this block succeeds, so anything that
+    # fails first strands its HTTP connection pool with no owner to close it.
+    # BaseException, not Exception: the interruption this guards against is cancellation by
+    # the startup retry's per-attempt timeout. The close is started in the background and
+    # not awaited, so cleanup adds nothing to an attempt that has already been cancelled
+    # and cannot push the shared startup budget over.
+    #
+    # The response parse is inside the guard, not after it: a probe can succeed and still
+    # hand back a shape this does not expect, and a KeyError there leaks the client just as
+    # surely as a refused connection does. The guard covers everything up to the point the
+    # caller takes ownership.
+    try:
+        server_info = await client.a_get_server_info()
+        logger.info(
+            "Connected to keycloak server with version: {0}",
+            server_info["systemInfo"]["version"],
+        )
+    except BaseException:
+        close_in_background(client.connection.aclose(), "Keycloak admin connection")
+        raise
+
     return client
 
 

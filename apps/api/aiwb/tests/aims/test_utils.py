@@ -5,10 +5,13 @@
 """Tests for AIMs utils module."""
 
 from collections.abc import Callable
+from typing import Any
+from unittest.mock import patch
 
 import pytest
 
 from api_common.exceptions import InconsistentStateException, ValidationException
+from app.aims.constants import CUSTOM_PROFILE_ANNOTATION
 from app.aims.crds import (
     AIMProfileResource,
     AIMProfileSetResource,
@@ -171,6 +174,24 @@ def test_generate_aim_service_manifest_basic() -> None:
     # Forces the v1alpha2 profile pipeline so status.resolvedProfile lands;
     # The annotation will be removed once aim-engine drops v1alpha1 dispatch.
     assert manifest["metadata"]["annotations"]["aim.eai.amd.com/reconciler-pipeline"] == "profile"
+
+
+@pytest.mark.parametrize(
+    ("deploy_fields", "expected"),
+    [({"profileYaml": "engine_args: {max-model-len: 8192}"}, "true"), ({}, None)],
+)
+def test_generate_aim_service_manifest_marks_a_custom_profile(deploy_fields: dict, expected: str | None) -> None:
+    """Only a deployment made from an uploaded profile carries the custom-profile annotation."""
+    manifest = generate_aim_service_manifest(
+        aim=make_aim_cluster_model(name="llama3-8b"),
+        deploy_request=AIMDeployRequest(model="llama3-8b", **deploy_fields),
+        namespace="test-ns",
+        service_name="wb-aim-12345678",
+        api_version="aims.amd.com/v1alpha2",
+        submitter="test@example.com",
+    )
+
+    assert manifest["metadata"]["annotations"].get(CUSTOM_PROFILE_ANNOTATION) == expected
 
 
 def test_generate_aim_service_manifest_with_metric() -> None:
@@ -1274,3 +1295,102 @@ def test_manifest_writes_adapter_mode_only_when_chosen(build_manifest: Callable[
     request = AIMDeployRequest(model="llama3-8b", adapters=["first-adapter"], adapter_mode=AdapterMode.DYNAMIC)
 
     assert build_manifest(request)["spec"]["adapterMode"] == "dynamic"
+
+
+@pytest.mark.parametrize("routing_enabled", [True, False])
+def test_aim_service_manifests_follow_the_routing_choice(routing_enabled: bool) -> None:
+    """Both builders must agree, or a model would publish through one deploy path and not the other."""
+    request = AIMDeployRequest(model="llama3-8b")
+
+    with patch("app.aims.utils.AIM_ROUTING_ENABLED", routing_enabled):
+        cluster = generate_aim_service_manifest(
+            aim=make_aim_cluster_model(name="llama3-8b"),
+            deploy_request=request,
+            namespace="test-ns",
+            service_name="wb-aim-1",
+            api_version="aim.eai.amd.com/v1alpha2",
+            submitter="user@example.com",
+        )
+        namespaced = generate_namespace_aim_service_manifest(
+            model_name="llama3-8b",
+            deploy_request=request,
+            namespace="test-ns",
+            service_name="wb-aim-2",
+            api_version="aim.eai.amd.com/v1alpha2",
+            submitter="user@example.com",
+            display_name="Llama",
+            canonical_name="meta-llama/Llama-3-8B",
+        )
+
+    for manifest in (cluster, namespaced):
+        routing = manifest["spec"]["routing"]
+        assert routing["enabled"] is routing_enabled
+        # No gateway reference when off: aim-engine would publish a route from an explicit one.
+        assert ("gatewayRef" in routing) is routing_enabled
+
+
+def _profile_yaml_manifest(**kwargs: Any) -> dict:
+    return generate_aim_service_manifest(
+        aim=make_aim_cluster_model(name="llama3-8b"),
+        deploy_request=AIMDeployRequest(model="llama3-8b", profileName="base", **kwargs),
+        namespace="test-ns",
+        service_name="wb-aim-12345678",
+        api_version="aims.amd.com/v1alpha2",
+        submitter="test@example.com",
+    )
+
+
+def test_generate_aim_service_manifest_merges_extra_overrides_and_resources() -> None:
+    """Profile-file keys the request has no field for land beside the request's own overrides."""
+    manifest = generate_aim_service_manifest(
+        aim=make_aim_cluster_model(name="llama3-8b"),
+        deploy_request=AIMDeployRequest(model="llama3-8b", profileName="base", engineArgs={"max-model-len": 8192}),
+        namespace="test-ns",
+        service_name="wb-aim-12345678",
+        api_version="aims.amd.com/v1alpha2",
+        submitter="test@example.com",
+        extra_profile_overrides={"acceleratorModel": "MI325X", "features": ["adapters"]},
+        resources={"requests": {"memory": "40Gi"}, "limits": {"memory": "48Gi"}},
+    )
+
+    assert manifest["spec"]["profileOverrides"] == {
+        "engineArgs": {"max-model-len": 8192},
+        "acceleratorModel": "MI325X",
+        "features": ["adapters"],
+    }
+    assert manifest["spec"]["resources"] == {"requests": {"memory": "40Gi"}, "limits": {"memory": "48Gi"}}
+
+
+def test_generate_aim_service_manifest_creates_profile_overrides_for_extras_alone() -> None:
+    """A file whose only changes are extras still produces spec.profileOverrides."""
+    manifest = generate_aim_service_manifest(
+        aim=make_aim_cluster_model(name="llama3-8b"),
+        deploy_request=AIMDeployRequest(model="llama3-8b", profileName="base"),
+        namespace="test-ns",
+        service_name="wb-aim-12345678",
+        api_version="aims.amd.com/v1alpha2",
+        submitter="test@example.com",
+        extra_profile_overrides={"acceleratorVendor": "amd"},
+    )
+
+    assert manifest["spec"]["profileOverrides"] == {"acceleratorVendor": "amd"}
+    assert "resources" not in manifest["spec"]
+
+
+def test_generate_aim_service_manifest_without_extras_has_no_overrides_or_resources() -> None:
+    """Deployments that do not use a profile file keep their manifest exactly as before."""
+    manifest = _profile_yaml_manifest()
+    with_empty = generate_aim_service_manifest(
+        aim=make_aim_cluster_model(name="llama3-8b"),
+        deploy_request=AIMDeployRequest(model="llama3-8b", profileName="base"),
+        namespace="test-ns",
+        service_name="wb-aim-12345678",
+        api_version="aims.amd.com/v1alpha2",
+        submitter="test@example.com",
+        extra_profile_overrides={},
+        resources={},
+    )
+
+    assert "profileOverrides" not in manifest["spec"]
+    assert "resources" not in manifest["spec"]
+    assert with_empty == manifest

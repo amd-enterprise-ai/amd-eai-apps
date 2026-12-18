@@ -11,6 +11,8 @@ from api_common.exceptions import ValidationException
 from ..clusters.models import Cluster
 from ..clusters.service import get_cluster_with_resources
 from ..messaging.sender import MessageSender
+from ..namespaces.enums import NamespaceStatus
+from ..namespaces.repository import get_namespaces_in_cluster
 from ..projects.models import Project
 from ..projects.repository import get_projects_in_cluster
 from ..utilities.enums import GPUVendor
@@ -40,6 +42,15 @@ async def send_quotas_allocation_to_cluster_queue(
     message_sender: MessageSender,
 ) -> None:
     projects_for_cluster = await get_projects_in_cluster(session, cluster.id)
+    # A quota for a namespace that no longer exists cannot be realised: Kaiwo keeps failing to create its
+    # LocalQueue, the queue config stays FAILED and no later quota change can be applied. Leaving it out lets
+    # the snapshot comparison retire the quota instead of locking the cluster's queue configuration.
+    namespaces = await get_namespaces_in_cluster(session, cluster.id)
+    projects_with_deleted_namespace = {
+        namespace.project_id
+        for namespace in namespaces
+        if namespace.project_id is not None and namespace.status == NamespaceStatus.DELETED
+    }
 
     quotas_allocations = [
         ClusterQuotaAllocation(
@@ -51,10 +62,19 @@ async def send_quotas_allocation_to_cluster_queue(
             namespaces=[project.name],
         )
         for project in projects_for_cluster
-        if project.quota and project.quota.status not in [QuotaStatus.DELETING, QuotaStatus.DELETED]
+        if project.quota
+        and project.quota.status not in [QuotaStatus.DELETING, QuotaStatus.DELETED]
+        and project.id not in projects_with_deleted_namespace
     ]
 
-    dynamic_catch_all_quota = await calculate_dynamic_catch_all_quota_allocation(session, cluster)
+    released_quotas = [
+        project.quota
+        for project in projects_for_cluster
+        if project.quota
+        and project.quota.status not in [QuotaStatus.DELETING, QuotaStatus.DELETED]
+        and project.id in projects_with_deleted_namespace
+    ]
+    dynamic_catch_all_quota = await calculate_dynamic_catch_all_quota_allocation(session, cluster, released_quotas)
     quotas_allocations.append(dynamic_catch_all_quota)
 
     message = format_quotas_allocation_message(quotas_allocations, gpu_vendor)
@@ -230,9 +250,25 @@ async def update_pending_quotas_to_failed(
     for project in projects:
         if (
             not project.quota
-            or project.quota.status != QuotaStatus.PENDING.value
+            or project.quota.status not in (QuotaStatus.PENDING, QuotaStatus.DELETING)
             or project.quota.updated_at >= message.updated_at
         ):
+            continue
+
+        if project.quota.status == QuotaStatus.DELETING:
+            # A failed queue config never reports the removal, so this quota cannot reach DELETED and the project
+            # is never deleted. It stays DELETING so a later recovery still completes the delete, but carries the
+            # reason so the stalled project says why instead of reporting a deletion in progress forever.
+            await update_quota_status(
+                session=session,
+                quota=project.quota,
+                status=QuotaStatus.DELETING,
+                status_reason=message.reason or QUOTA_FAILURE_REASON_UNSPECIFIED,
+                updater="system",
+                updated_at=message.updated_at,
+            )
+            await update_project_status_from_components(kc_admin, session, project)
+            logger.warning(f"Deletion of quota {project.name} is stalled: {project.quota.status_reason}")
             continue
 
         await update_quota_status(

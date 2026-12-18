@@ -1,0 +1,7 @@
+{
+  "get volumes.longhorn.io -A -o json": [
+    0,
+    "{\"items\": [{\"metadata\": {\"name\": \"idle\"}, \"status\": {\"robustness\": \"unknown\", \"state\": \"detached\", \"kubernetesStatus\": {\"namespace\": \"demo\"}}}, {\"metadata\": {\"name\": \"busy\"}, \"status\": {\"robustness\": \"healthy\", \"state\": \"attached\", \"kubernetesStatus\": {\"namespace\": \"demo\"}}}]}",
+    ""
+  ]
+}

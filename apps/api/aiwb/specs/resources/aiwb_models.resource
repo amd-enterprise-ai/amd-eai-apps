@@ -14,6 +14,8 @@ Resource            api/finetuning.resource
 Resource            api/artifacts.resource
 Resource            resources/api/workloads.resource
 Resource            resources/airm_projects.resource
+Resource            resources/airm_workloads.resource
+Resource            aiwb_aims.resource
 Resource            resources/airm_secrets.resource
 Resource            resources/resource_tracking.resource
 Resource            resources/common/resource_lifecycle.resource
@@ -21,6 +23,7 @@ Resource            aiwb_common.resource
 Resource            aiwb_datasets.resource
 Library             libraries/ModelCatalog.py
 Library             libraries/FineTuningOutput.py
+Library             libraries/HuggingFaceAccess.py
 Library             AIMModelHelper
 Library             Process
 
@@ -43,6 +46,8 @@ ${TEST_FINETUNING_STORAGE_URIS}          ${None}
 ${TEST_FINETUNING_STORAGE_CONTENTS}      ${None}
 ${TEST_FINETUNING_REPORTED_SETTINGS}     ${None}
 ${TEST_FINETUNING_GPU_COUNT}             ${None}
+${TEST_FINETUNING_DEFAULT_BATCH_SIZE}    ${None}
+${TEST_FINETUNING_RECIPE_LORA}           ${None}
 ${FINETUNING_FIXTURE_SUFFIX}             shared-finetuning-model
 # Display-name prefix for jobs a destructive scenario creates and then destroys. It is only a
 # naming convention, never a selection key: discovery adopts a workload by matching
@@ -51,6 +56,11 @@ ${FINETUNING_CANCELLATION_PREFIX}        cancellation-finetuning-job
 ${FINETUNED_MODEL_DESCRIPTION}          Fine-tuned for sentiment analysis.
 ${FINETUNING_COMPLETION_TIMEOUT}         15 min
 ${FINETUNED_MODEL_BASE_MODEL}           example-org/base-model
+# Training provenance a fine-tuning run records on the model it produces. The learning rate is
+# fractional so it reads the same however a client formats numbers.
+${FINETUNED_MODEL_TRAINING_HYPERPARAMETERS}    {"batchSize":4,"epochs":3,"learningRate":0.5,
+...    "lora":{"rank":8,"alpha":16,"dropout":0.05}}
+${FINETUNED_MODEL_TRAINING_DATASETS}    [{"id":"example-dataset-id","name":"Example training dataset"}]
 
 
 *** Keywords ***
@@ -220,11 +230,43 @@ Get smallest finetunable catalog model
     ${canonical_name}    ${gpu_count}=    Get Smallest Finetunable Model With GPU Count    ${models}
     ${training_type}=    Get Finetunable Model Training Type    ${models}    ${canonical_name}
     ${expected_output}=    Evaluate    "merged" if $training_type == "lora" else "full"
+    ${default_batch_size}=    Get Expected Default Batch Size    ${models}    ${canonical_name}
+    ${recipe_lora}=    Get Recipe Lora    ${models}    ${canonical_name}
+    A required HuggingFace token is available for a gated base model    ${models}    ${canonical_name}
     VAR    ${TEST_FINETUNING_BASE_MODEL}    ${canonical_name}    scope=TEST
     VAR    ${TEST_FINETUNING_OUTPUT}    ${expected_output}    scope=TEST
     VAR    ${TEST_FINETUNING_GPU_COUNT}    ${gpu_count}    scope=TEST
+    VAR    ${TEST_FINETUNING_DEFAULT_BATCH_SIZE}    ${default_batch_size}    scope=TEST
+    VAR    ${TEST_FINETUNING_RECIPE_LORA}    ${recipe_lora}    scope=TEST
+    ${hf_required}=    Get Finetunable Model Hf Token Required    ${models}    ${canonical_name}
+    VAR    ${TEST_FINETUNING_HF_TOKEN_REQUIRED}    ${hf_required}    scope=TEST
     Log    Selected smallest finetunable model: ${canonical_name} (${gpu_count} GPU)    INFO
     RETURN    ${canonical_name}
+
+A required HuggingFace token is available for a gated base model
+    [Documentation]    When the chosen base model is gated, proves in seconds that the run's token
+    ...    can read it, then provisions the project's token secret so the job can send it as
+    ...    hfTokenSecretName. A model that needs no token changes nothing.
+    ...    Sets: TEST_FINETUNING_HF_TOKEN_SECRET
+    [Arguments]    ${models}    ${canonical_name}
+    VAR    ${TEST_FINETUNING_HF_TOKEN_SECRET}    ${EMPTY}    scope=TEST
+    ${gated}=    Evaluate
+    ...    $canonical_name in [m["canonicalName"] for m in $models if m.get("hfTokenRequired") is True]
+    IF    not ${gated}    RETURN
+    ${token}=    Hugging Face Token For Model    ${HF_TOKEN}    ${canonical_name}    ${HF_TOKEN_BY_MODEL}
+    Hugging Face Token Should Read Model    ${token}    ${canonical_name}    ${VERIFY_SSL}
+    ${secret}=    Hugging Face Token Secret Name For Model    ${HF_TOKEN_SECRET_NAME}    ${canonical_name}    ${HF_TOKEN_BY_MODEL}
+    HuggingFace token secret exists in namespace    secret_name=${secret}    token=${token}
+    VAR    ${TEST_FINETUNING_HF_TOKEN_SECRET}    ${secret}    scope=TEST
+
+The gated base model token is added to
+    [Documentation]    Names the project's token secret in the job request when the selected
+    ...    base model is gated; leaves the request untouched otherwise.
+    [Arguments]    ${finetune_data}
+    ${secret}=    Get Variable Value    ${TEST_FINETUNING_HF_TOKEN_SECRET}    ${EMPTY}
+    IF    "${secret}" != ""
+        Set To Dictionary    ${finetune_data}    hfTokenSecretName=${secret}
+    END
 
 The project has fine-tuning quota available
     [Documentation]    Ensures the project has enough quota for the selected fine-tuning recipe.
@@ -234,12 +276,10 @@ The project has fine-tuning quota available
     [Arguments]    ${concurrent_workloads}=1
     Get smallest finetunable catalog model
     ${total_gpus}=    Evaluate    ${TEST_FINETUNING_GPU_COUNT} * ${concurrent_workloads}
-    ${gpu_count}    ${cpu_milli_cores}    ${memory_bytes}=    Get Model Resource Quota
+    ${gpu_count}    ${cpu_milli_cores}    ${memory_bytes}=    Get Finetuning Resource Quota
     ...    ${total_gpus}
-    project quota is set to
-    ...    gpu_count=${gpu_count}
-    ...    cpu_milli_cores=${cpu_milli_cores}
-    ...    memory_bytes=${memory_bytes}
+    The project is given GPU quota once the cluster can grant it    ${gpu_count}    ${cpu_milli_cores}    ${memory_bytes}
+    The project's GPU quota is in force in its queue    ${gpu_count}
 
 A finetune request is sent
     [Documentation]    Sends a finetune request using the smallest finetunable catalog model.
@@ -251,26 +291,24 @@ A finetune request is sent
     ...                - baseModel: AIMModel UUID or HuggingFace canonical name (set by the API keyword)
     ...                - displayName: Name of the finetuning job and resulting model
     ...                - datasetId: Deprecated UUID of a single dataset
-    ...                - epochs, learningRate, batchSize: optional; each falls back to the base
-    ...                model recipe's own value when left out.
+    ...                - epochs, learningRate: sent explicitly to keep the shared GPU run short
+    ...                - batchSize: left out, so the run trains with the recipe's batch size or,
+    ...                when the recipe declares none, the chart default of one per GPU
     Should Not Be Empty     ${TEST_DATASET_ID}      msg=Dataset ID is required for finetuning.
     ${namespace}=           Get Project Namespace
 
     ${model_name}=    Test Name    ${FINETUNING_FIXTURE_SUFFIX}
     ${base_model_name}=     Get smallest finetunable catalog model
 
-    # Generate finetune data matching FinetuneCreate schema. The settings are named explicitly to
-    # keep this shared GPU run as short and small as possible, not because they are required: a
-    # request that omits them trains with the recipe's own values instead.
     ${finetune_data}=       Create Dictionary
     ...                     displayName=${model_name}
     ...                     description=${FINETUNED_MODEL_DESCRIPTION}
     ...                     datasetId=${TEST_DATASET_ID}
-    ...                     batchSize=2
     ...                     learningRate=1.41421
     ...                     epochs=1
 
     Log                     Sending finetune request for catalog model: ${base_model_name}           DEBUG
+    The gated base model token is added to    ${finetune_data}
     ${response}=            Finetune model          ${base_model_name}      ${finetune_data}
     ...                     expected_status=202     namespace=${namespace}
     Set Test Variable       ${TEST_RESPONSE}             ${response}
@@ -295,6 +333,11 @@ An in-progress fine-tuning job exists
     ...    fixture marker so "Find owned finetuning workload in namespace" can never adopt it.
     ...    The wait matters: submission is asynchronous, so without it a destructive scenario
     ...    would act on a Pending job and silently stop covering the in-progress case it names.
+    ...    Setup also leaves no response behind. ${TEST_RESPONSE} is test-scoped scratch space
+    ...    shared across this suite's keywords -- generic Then steps read it -- and this keyword
+    ...    reaches API calls that record one --
+    ...    the dataset upload underneath "Finetune dataset exists" does. Clearing it last means
+    ...    the only response a scenario can assert on is the one its own When step produced.
     Finetune dataset exists
     ${namespace}=    Get Project Namespace
     ${base_model_name}=    Get smallest finetunable catalog model
@@ -305,6 +348,7 @@ An in-progress fine-tuning job exists
     ...    batchSize=2
     ...    learningRate=1.41421
     ...    epochs=1
+    The gated base model token is added to    ${finetune_data}
     ${response}=    Finetune model
     ...    ${base_model_name}
     ...    ${finetune_data}
@@ -319,6 +363,7 @@ An in-progress fine-tuning job exists
     Track workload for cleanup    ${TEST_FINETUNING_WORKLOAD_ID}
     Wait For Resource Status    Get AIWB workload    ${TEST_FINETUNING_WORKLOAD_ID}    Running
     ...    timeout=15 min    interval=10 sec    namespace=${namespace}
+    VAR    ${TEST_RESPONSE}    ${None}    scope=TEST
 
 An adapter-output fine-tuning job is started
     [Documentation]    Starts an adapter-producing run with the cheapest available LoRA recipe.
@@ -331,6 +376,7 @@ An adapter-output fine-tuning job is started
     ...    datasetId=${TEST_DATASET_ID}
     ...    output=adapter
     ...    epochs=1
+    The gated base model token is added to    ${finetune_data}
     ${response}=    Finetune model
     ...    ${base_model_name}
     ...    ${finetune_data}
@@ -354,27 +400,34 @@ The smallest adapter fine-tuning recipe
         Skip    No LoRA fine-tuning recipe is configured for this cluster
     END
     ${base_model_name}    ${gpu_count}=    Get Smallest Finetunable Model With GPU Count    ${lora_models}
+    A required HuggingFace token is available for a gated base model    ${lora_models}    ${base_model_name}
     VAR    ${TEST_ADAPTER_RECIPE_NAME}    ${base_model_name}    scope=TEST
     VAR    ${TEST_FINETUNING_GPU_COUNT}    ${gpu_count}    scope=TEST
+    ${hf_required}=    Get Finetunable Model Hf Token Required    ${models}    ${base_model_name}
+    VAR    ${TEST_FINETUNING_HF_TOKEN_REQUIRED}    ${hf_required}    scope=TEST
     Log    Selected smallest adapter recipe: ${base_model_name} (${gpu_count} GPU)    INFO
     RETURN    ${base_model_name}
 
 The project has adapter fine-tuning quota available
     [Documentation]    Ensures the project has enough quota for the selected adapter recipe.
     ${base_model_name}=    The smallest adapter fine-tuning recipe
-    ${gpu_count}    ${cpu_milli_cores}    ${memory_bytes}=    Get Model Resource Quota
+    ${gpu_count}    ${cpu_milli_cores}    ${memory_bytes}=    Get Finetuning Resource Quota
     ...    ${TEST_FINETUNING_GPU_COUNT}
-    project quota is set to
-    ...    gpu_count=${gpu_count}
-    ...    cpu_milli_cores=${cpu_milli_cores}
-    ...    memory_bytes=${memory_bytes}
+    The project is given GPU quota once the cluster can grant it    ${gpu_count}    ${cpu_milli_cores}    ${memory_bytes}
+    The project's GPU quota is in force in its queue    ${gpu_count}
 
 The current fine-tuning job is torn down
-    [Documentation]    Releases the current test's fine-tuning resources.
+    [Documentation]    Releases the current test's fine-tuning job without waiting for deletion.
+    ...    Shared with scenarios that never cancel, so it must stay best-effort: blocking on the
+    ...    Deleted state here would fail a test whose own assertions already passed. The
+    ...    cancellation scenario asserts that state in its own body instead. Returns the
+    ...    cancellation's response, or nothing when the test has no job, so a caller can report
+    ...    a refused cancel without this keyword failing on it.
     ${workload_id}=    Get variable value    ${TEST_FINETUNING_WORKLOAD_ID}    ${None}
     IF    $workload_id is None    RETURN
     ${namespace}=    Get Project Namespace
-    Cancel finetuning job    ${workload_id}    namespace=${namespace}    expected_status=any
+    ${response}=    Cancel finetuning job    ${workload_id}    namespace=${namespace}    expected_status=any
+    RETURN    ${response}
 
 
 Two finetuning datasets exist
@@ -401,6 +454,7 @@ A multi-dataset finetuning job is started
     ...    displayName=multi-dataset-${random_suffix}
     ...    datasetIds=${TEST_FINETUNING_DATASET_IDS}
     ...    epochs=1
+    The gated base model token is added to    ${finetune_data}
     ${response}=    Finetune model
     ...    ${base_model_name}
     ...    ${finetune_data}
@@ -441,14 +495,6 @@ The fine-tuning job should still show the deleted dataset
     Should be equal    ${deleted}[available]    ${False}
     ${surviving}=    The job dataset    ${TEST_FINETUNING_DATASET_IDS}[1]
     Should be equal    ${surviving}[available]    ${True}
-
-
-The multi-dataset fine-tuning job is torn down
-    [Documentation]    Releases resources held by the job created by the current test.
-    ${workload_id}=    Get variable value    ${TEST_FINETUNING_WORKLOAD_ID}    ${None}
-    IF    $workload_id is None    RETURN
-    ${namespace}=    Get project namespace
-    Cancel finetuning job    ${workload_id}    namespace=${namespace}    expected_status=any
 
 
 The job dataset
@@ -516,6 +562,7 @@ A finetuning workload exists
             VAR    ${TEST_FINETUNING_RESOURCE_NAME}    ${resource_name}         scope=TEST
             VAR    ${TEST_FINETUNING_OUTPUT}           ${cached_output}         scope=TEST
             VAR    ${_CACHED_FINETUNING_RESOURCE_NAME}  ${resource_name}        scope=SUITE
+            Expected output of a reused finetuning workload is known
             Log    Reusing cached finetuning workload: ${cached_workload_id}, resource: ${resource_name}    DEBUG
             RETURN
         END
@@ -529,7 +576,7 @@ A finetuning workload exists
         VAR    ${TEST_FINETUNING_OUTPUT}            ${None}    scope=TEST
         VAR    ${_CACHED_FINETUNING_WORKLOAD_ID}    ${workload_id}    scope=SUITE
         VAR    ${_CACHED_FINETUNING_RESOURCE_NAME}  ${resource_name}    scope=SUITE
-        VAR    ${_CACHED_FINETUNING_OUTPUT}         ${None}    scope=SUITE
+        Expected output of a reused finetuning workload is known
         RETURN
     END
     Finetune dataset exists
@@ -538,6 +585,19 @@ A finetuning workload exists
     VAR    ${_CACHED_FINETUNING_WORKLOAD_ID}      ${TEST_FINETUNING_WORKLOAD_ID}    scope=SUITE
     VAR    ${_CACHED_FINETUNING_RESOURCE_NAME}    ${TEST_FINETUNING_RESOURCE_NAME}  scope=SUITE
     VAR    ${_CACHED_FINETUNING_OUTPUT}           ${TEST_FINETUNING_OUTPUT}         scope=SUITE
+
+Expected output of a reused finetuning workload is known
+    [Documentation]    A workload adopted from an earlier invocation carries no record of what it was
+    ...    asked to produce. The fixture is always started on the smallest catalog model, so the
+    ...    expectation is derived from that model's training type, independently of the workload's
+    ...    own annotation, and cached for the rest of the suite.
+    ${model}=    Get smallest finetunable catalog model
+    IF    $TEST_FINETUNING_OUTPUT is None
+        ${response}=    Get finetunable models    expected_status=200
+        ${training_type}=    Get Finetunable Model Training Type    ${response.json()['data']}    ${model}
+        VAR    ${TEST_FINETUNING_OUTPUT}    ${{"merged" if $training_type == "lora" else "full"}}    scope=TEST
+    END
+    VAR    ${_CACHED_FINETUNING_OUTPUT}    ${TEST_FINETUNING_OUTPUT}    scope=SUITE
 
 Clear cached finetuning workload
     [Documentation]    Clears all suite state for the shared fine-tuning fixture.
@@ -684,6 +744,43 @@ The finetuned model should carry its description
     ...    ${annotations}[aiwb.apps.eai.amd.com/source-description]
     ...    ${FINETUNED_MODEL_DESCRIPTION}
 
+The finetuned model is inspected
+    [Documentation]    Retrieves the completed model for subsequent assertions.
+    Should Not Be Equal    ${TEST_FINETUNING_RESOURCE_NAME}    ${None}    msg=No finetuning resource name set
+    ${namespace}=    Get Project Namespace
+    ${response}=    Get model    ${TEST_FINETUNING_RESOURCE_NAME}    expected_status=200    namespace=${namespace}
+    VAR    ${TEST_RESPONSE}    ${response}    scope=TEST
+
+The finetuned model should record its training provenance
+    [Documentation]    Verifies the completed model preserves the effective settings and dataset
+    ...    from its fine-tuning run.
+    Should Not Be Equal    ${TEST_RESPONSE}    ${None}    msg=Call "the finetuned model is inspected" first
+    ${namespace}=    Get Project Namespace
+    VAR    ${annotations}    ${TEST_RESPONSE.json()}[metadata][annotations]
+    # The messages name only what is missing. A freshly trained model lacks provenance too when
+    # the deployed API does not record it, so blaming the model's age misdirects the diagnosis.
+    Dictionary Should Contain Key    ${annotations}    aiwb.apps.eai.amd.com/training-hyperparameters
+    ...    msg=The fine-tuned model does not record the settings it was trained with
+    Dictionary Should Contain Key    ${annotations}    aiwb.apps.eai.amd.com/training-datasets
+    ...    msg=The fine-tuned model does not record the datasets it was trained on
+    ${hyperparameters}=    Evaluate
+    ...    json.loads($annotations["aiwb.apps.eai.amd.com/training-hyperparameters"])
+    ...    modules=json
+    ${datasets}=    Evaluate
+    ...    json.loads($annotations["aiwb.apps.eai.amd.com/training-datasets"])
+    ...    modules=json
+    Should Be Equal As Integers    ${hyperparameters}[batchSize]    ${TEST_FINETUNING_DEFAULT_BATCH_SIZE}
+    Should Be Equal As Integers    ${hyperparameters}[epochs]    ${1}
+    Should Be Equal As Numbers    ${hyperparameters}[learningRate]    ${1.41421}
+    Should Be Equal    ${hyperparameters}[lora]    ${TEST_FINETUNING_RECIPE_LORA}
+    ${workload_response}=    Get AIWB workload
+    ...    ${TEST_FINETUNING_WORKLOAD_ID}
+    ...    namespace=${namespace}
+    ...    expected_status=200
+    ${workload_datasets}=    Get From Dictionary    ${workload_response.json()}    datasets
+    Should Be Equal    ${datasets}[0][id]    ${workload_datasets}[0][id]
+    Should Be Equal    ${datasets}[0][name]    ${workload_datasets}[0][name]
+
 The fine-tuning workload should carry its description
     [Documentation]    Verifies the description supplied with the fine-tuning job is returned
     ...    when that workload is inspected.
@@ -711,13 +808,14 @@ Finetuning workload should reach status "${target_status}"
 
 Finetuning workload status should be
     [Documentation]    Single-poll check used by Wait Until Keyword Succeeds.
-    ...    Fails on terminal Failed state; returns normally if target or an allowed
-    ...    intermediate state (Running→Complete transition) is reached.
+    ...    Ends the wait at once on terminal Failed state (a Failed job never recovers);
+    ...    returns normally if target or an allowed intermediate state
+    ...    (Running→Complete transition) is reached.
     [Arguments]    ${target_status}    ${namespace}
     ${response}=    Get AIWB workload    ${TEST_FINETUNING_WORKLOAD_ID}    namespace=${namespace}
     ${status}=    Get From Dictionary    ${response.json()}    status
     IF    "${status}" == "Failed" and "${target_status}" != "Failed"
-        Fail    Finetuning workload entered Failed state (expected ${target_status})
+        Fail Without Retry    Finetuning workload entered Failed state (expected ${target_status})
     END
     # Workload already Completed — it transited through Running
     IF    "${target_status}" == "Running" and "${status}" == "Complete"
@@ -749,8 +847,7 @@ Finetuned model status should be
     ${resource_name}=    Get Variable Value    ${TEST_FINETUNING_RESOURCE_NAME}    ${None}
     IF    $resource_name is not None
         ${response}=    Get model    ${resource_name}    namespace=${namespace}    expected_status=200
-        ${status}=    Get From Dictionary    ${response.json()}[status]    status
-        Finetuned model status outcome should not block progress    ${status}    ${k8s_status}    ${display_status}
+        Finetuned model status outcome should not block progress    ${response.json()}[status]    ${k8s_status}    ${display_status}
         RETURN
     END
     ${response}=    Get models    namespace=${namespace}    expected_status=200
@@ -761,8 +858,7 @@ Finetuned model status should be
         ${resolved_name}=    Get From Dictionary    ${model}[metadata]    name
         VAR    ${TEST_FINETUNING_RESOURCE_NAME}    ${resolved_name}    scope=TEST
         VAR    ${_CACHED_FINETUNING_RESOURCE_NAME}    ${resolved_name}    scope=SUITE
-        ${status}=    Get From Dictionary    ${model}[status]    status
-        Finetuned model status outcome should not block progress    ${status}    ${k8s_status}    ${display_status}
+        Finetuned model status outcome should not block progress    ${model}[status]    ${k8s_status}    ${display_status}
         RETURN
     END
     Fail    Finetuned model with workload-id ${TEST_FINETUNING_WORKLOAD_ID} not found yet
@@ -771,14 +867,15 @@ Finetuned model status outcome should not block progress
     [Documentation]    Shared terminal-check for one polled status value, used by both the
     ...    targeted and list-scan paths above so their pass/fail semantics stay identical.
     ...    Returns normally on a target-status match; fails (so Wait Until Keyword Succeeds
-    ...    gives up or retries) otherwise.
-    [Arguments]    ${status}    ${k8s_status}    ${display_status}
-    ${outcome}=    Classify Finetuned Model Status    ${status}    ${k8s_status}
+    ...    gives up or retries) otherwise, naming what the engine reports as holding the model back.
+    [Arguments]    ${model_status}    ${k8s_status}    ${display_status}
+    ${outcome}=    Classify Finetuned Model Status    ${model_status}[status]    ${k8s_status}
     IF    "${outcome}" == "reached"    RETURN
+    ${description}=    Describe Finetuned Model Status    ${model_status}
     IF    "${outcome}" == "failed"
-        Fail    Finetuned model entered Failed status (expected ${display_status})
+        Fail    Finetuned model entered Failed status (expected ${display_status}): ${description}
     END
-    Fail    Finetuned model status is ${status} (waiting for ${display_status})
+    Fail    Finetuned model status is ${description} (waiting for ${display_status})
 
 A dummy AIMModel CR exists in the namespace
     [Documentation]    Creates a minimal AIMModel CR in the project namespace via kubectl.
@@ -1144,12 +1241,14 @@ A non-custom AIMModel exists in the namespace
     AIMModel Should Not Be Custom Import    ${TEST_MODEL_NAME}    ${namespace}
 
 A completed fine-tuned model exists in the namespace
-    [Documentation]    Creates an image-only AIMModel CR for scenarios that need a listed
+    [Documentation]    Creates a synthetic profile-based AIMModel CR (no real weights) for scenarios that need a listed
     ...    fine-tuning model shape, not one usable as a new run's base. Its workload-id label makes
-    ...    the API expose an item id and the UI show the Fine-tune row action; the status patch
-    ...    makes the fixture appear Complete before the engine's next reconcile.
+    ...    the API expose an item id; the status patch makes the fixture appear Complete only
+    ...    until the engine's next reconcile resets it, so it is unsuitable for row-action
+    ...    scenarios (Fine-tune, Deploy), which must use the trained fixture.
     ...
-    ...    This fixture carries no weights and cannot serve as a fine-tuning base. Scenarios that
+    ...    The CR's image is cleared and its profile points at a placeholder weights source, so it
+    ...    cannot serve as a fine-tuning base. Scenarios that
     ...    start another run must use "A completed fine-tuned model usable as a finetuning base
     ...    exists" instead; that fixture lets the engine publish its identity.
     [Tags]    kubectl
@@ -1160,7 +1259,7 @@ A completed fine-tuned model exists in the namespace
     ...    kubectl    patch    aimmodels    ${TEST_MODEL_NAME}
     ...    -n    ${namespace}
     ...    --type\=merge
-    ...    -p    {"metadata":{"labels":{"airm.silogen.ai/workload-id":"${workload_id}","aiwb.apps.eai.amd.com/model-name":"${TEST_MODEL_NAME}"},"annotations":{"aiwb.apps.eai.amd.com/source-description":"${FINETUNED_MODEL_DESCRIPTION}","aiwb.apps.eai.amd.com/training-output":"full"}},"spec":{"profiles":{"overrides":{"modelSources":[{"modelId":"${FINETUNED_MODEL_BASE_MODEL}","sourceUri":"s3://example-bucket/models/base-model"}]}}}}
+    ...    -p    {"metadata":{"labels":{"airm.silogen.ai/workload-id":"${workload_id}","aiwb.apps.eai.amd.com/model-name":"${TEST_MODEL_NAME}"},"annotations":{"aiwb.apps.eai.amd.com/source-description":"${FINETUNED_MODEL_DESCRIPTION}","aiwb.apps.eai.amd.com/training-output":"full"}},"spec":{"image":null,"profiles":{"derivedFrom":{"selector":{"role":"base","modelRef":{"name":"aim-base","scope":"Namespace"}}},"versionPolicy":"all","overrides":{"aimId":"test-aim-${TEST_MODEL_NAME}","modelId":"${FINETUNED_MODEL_BASE_MODEL}","modelSources":[{"modelId":"${FINETUNED_MODEL_BASE_MODEL}","sourceUri":"s3://example-bucket/models/base-model"}]}}}}
     Should Be Equal As Integers    ${result.rc}    0
     ...    msg=Failed to patch AIMModel ${TEST_MODEL_NAME} labels: ${result.stderr}
     ${result}=    Run Process
@@ -1189,6 +1288,24 @@ A completed described fine-tuned model exists in the namespace
     Should Be Equal As Integers    ${result.rc}    0
     ...    msg=Failed to patch AIMModel ${TEST_MODEL_NAME} description: ${result.stderr}
 
+A completed fine-tuned model with training provenance exists in the namespace
+    [Documentation]    Creates a completed fine-tuned model that records the training settings
+    ...    and datasets it was trained with, the way a finished fine-tuning run leaves them.
+    [Tags]    kubectl
+    A completed fine-tuned model exists in the namespace
+    ${namespace}=    Get Project Namespace
+    VAR    &{annotations}
+    ...    aiwb.apps.eai.amd.com/training-hyperparameters=${FINETUNED_MODEL_TRAINING_HYPERPARAMETERS}
+    ...    aiwb.apps.eai.amd.com/training-datasets=${FINETUNED_MODEL_TRAINING_DATASETS}
+    ${patch}=    Evaluate    json.dumps({"metadata": {"annotations": $annotations}})    modules=json
+    ${result}=    Run Process
+    ...    kubectl    patch    aimmodels    ${TEST_MODEL_NAME}
+    ...    -n    ${namespace}
+    ...    --type\=merge
+    ...    -p    ${patch}
+    Should Be Equal As Integers    ${result.rc}    0
+    ...    msg=Failed to patch AIMModel ${TEST_MODEL_NAME} training provenance: ${result.stderr}
+
 A completed fine-tuned model usable as a finetuning base exists
     [Documentation]    Selects a real, fully-trained fine-tuned model as the base for a new run,
     ...    by reusing the suite's shared finetuning workload (the same one most other GPU scenarios
@@ -1199,8 +1316,8 @@ A completed fine-tuned model usable as a finetuning base exists
     ...    not make that guarantee. Sets TEST_MODEL_NAME, TEST_MODEL_AIM_ID and
     ...    TEST_BASE_MODEL_WORKLOAD_ID.
     ...
-    ...    Kept apart from "A completed fine-tuned model exists in the namespace", which seeds an
-    ...    image-only CR for list, delete and row-visibility scenarios. That shape cannot be a
+    ...    Kept apart from "A completed fine-tuned model exists in the namespace", which seeds a
+    ...    synthetic profile-based CR for list, delete and row-visibility scenarios. That shape cannot be a
     ...    base: it carries no weights, and its identity would have to be written into the
     ...    engine-owned status, which the engine drops on its next reconcile.
     A finetuning workload exists
@@ -1289,8 +1406,10 @@ The finetuning job is cancelled
     ${namespace}=    Get Project Namespace
     ${response}=    Cancel finetuning job    ${TEST_FINETUNING_WORKLOAD_ID}    namespace=${namespace}
     ...    expected_status=204
-    VAR    ${TEST_RESPONSE}    ${response}    scope=TEST
     Log    Cancelled finetuning job ${TEST_FINETUNING_WORKLOAD_ID}    INFO
+    # Last on purpose: anything after this could overwrite the slot, and the scenario's Then
+    # step would then read whatever ran last rather than the cancellation's own response.
+    VAR    ${TEST_RESPONSE}    ${response}    scope=TEST
     # Deliberately does NOT touch the shared cache. Callers own a disposable job, so the shared
     # fixture is unaffected; clearing it here would discard an intact workload and force the
     # very redundant GPU run this separation exists to avoid.
@@ -1308,12 +1427,9 @@ The workload status should become "${target_status}"
 Fine-tuning job should report its planned output
     [Documentation]    The project workload list classifies the submitted fine-tuning job by
     ...    the resource it will produce.
-    ...    A reused workload (discovery/cache path) carries no expected classification, so the
-    ...    scenario skips rather than asserting against an unknown expectation.
+    ...    A reused workload has its expectation derived from the catalog model it was started on.
     Should Not Be Equal    ${TEST_FINETUNING_WORKLOAD_ID}    ${None}
-    IF    $TEST_FINETUNING_OUTPUT is None
-        Skip    Planned-output expectation is unknown for a reused fine-tuning workload; cannot assert independently
-    END
+    Should Not Be Equal    ${TEST_FINETUNING_OUTPUT}    ${None}    msg=The expected planned output must be known.
     ${namespace}=    Get Project Namespace
     Wait Until Keyword Succeeds    2 min    5 sec
     ...    Fine-tuning job output should be    ${namespace}    ${TEST_FINETUNING_WORKLOAD_ID}
@@ -1334,11 +1450,9 @@ Fine-tuning job output should be
 Fine-tuning job detail should report its planned output
     [Documentation]    The single-workload detail endpoint classifies the fine-tuning job by the
     ...    resource it will produce, matching the project list.
-    ...    Skips when the expected classification is unknown (reused workload), like the list check.
+    ...    The expectation is always known: a reused workload derives it from the catalog.
     Should Not Be Equal    ${TEST_FINETUNING_WORKLOAD_ID}    ${None}
-    IF    $TEST_FINETUNING_OUTPUT is None
-        Skip    Planned-output expectation is unknown for a reused fine-tuning workload; cannot assert independently
-    END
+    Should Not Be Equal    ${TEST_FINETUNING_OUTPUT}    ${None}    msg=The expected planned output must be known.
     ${namespace}=    Get Project Namespace
     Wait Until Keyword Succeeds    2 min    5 sec
     ...    Fine-tuning job output by id should be    ${namespace}    ${TEST_FINETUNING_WORKLOAD_ID}
@@ -1395,28 +1509,17 @@ Each finetunable model should report the training settings its recipe defines
     END
     Assert Models Report Recipe Settings    ${models}
 
-Each model that trains with LoRA should report its LoRA settings
-    [Documentation]    Verifies a base model whose run tunes LoRA offers the rank, alpha and
-    ...    dropout it will train with. Offering the model without them leaves the user inventing
-    ...    values for controls the run is going to use either way.
-    ...    Skips when no base model offered on this cluster trains with LoRA.
+Each model should report LoRA settings only when it trains with LoRA
+    [Documentation]    Verifies every base model offered agrees with its own recipe: one that tunes
+    ...    LoRA offers the rank, alpha and dropout it will train with, and one that trains every
+    ...    weight offers none, since a job tuning LoRA on it is refused. A catalog offering only one
+    ...    kind of recipe has nothing to check for the other kind, so this passes there instead of
+    ...    skipping. An empty listing is a failure: the scenario runs only where the catalog is
+    ...    meant to offer finetunable models.
     VAR    ${models}    ${TEST_RESPONSE.json()}[data]
-    ${lora_models}=    Models That Train With Lora    ${models}
-    IF    len($lora_models) == 0
-        Skip    No base model offered on this cluster trains with LoRA
-    END
+    Should Not Be Empty    ${models}    msg=No finetunable base model is offered, so no recipe could be checked
+    Assert Finetunable Models Report Training Type    ${models}
     Assert Lora Models Report Lora Settings    ${models}
-
-Each model that trains full-parameter should report no LoRA settings
-    [Documentation]    Verifies a base model that trains every weight offers no LoRA settings at
-    ...    all. Such a run has no LoRA to tune and a job asking it to is refused, so showing the
-    ...    controls would offer the user something they cannot act on.
-    ...    Skips when every base model offered on this cluster trains with LoRA.
-    VAR    ${models}    ${TEST_RESPONSE.json()}[data]
-    ${full_models}=    Models That Train Full Parameter    ${models}
-    IF    len($full_models) == 0
-        Skip    Every base model offered on this cluster trains with LoRA
-    END
     Assert Full Parameter Models Report No Lora Settings    ${models}
 
 A fine-tuning job is submitted with the settings its base model reports
@@ -1439,6 +1542,7 @@ A fine-tuning job is submitted with the settings its base model reports
     ...    displayName=reported-settings-${suffix}
     ...    datasetId=${TEST_DATASET_ID}
     Set To Dictionary    ${finetune_data}    &{reported}
+    The gated base model token is added to    ${finetune_data}
     ${response}=    Finetune model    ${base_model_name}    ${finetune_data}
     ...    namespace=${namespace}    expected_status=any
     VAR    ${TEST_RESPONSE}    ${response}    scope=TEST
@@ -1473,6 +1577,7 @@ A fine-tuning job is submitted without any training settings
     ${finetune_data}=    Create Dictionary
     ...    displayName=recipe-settings-${suffix}
     ...    datasetId=${TEST_DATASET_ID}
+    The gated base model token is added to    ${finetune_data}
     ${response}=    Finetune model    ${base_model_name}    ${finetune_data}
     ...    namespace=${namespace}    expected_status=any
     VAR    ${TEST_RESPONSE}    ${response}    scope=TEST
@@ -1564,6 +1669,7 @@ A base model that cannot produce an adapter is offered
     IF    not $canonical_name
         Skip    No base model offered on this cluster trains full-parameter — cannot exercise the adapter refusal
     END
+    A required HuggingFace token is available for a gated base model    ${response.json()['data']}    ${canonical_name}
     VAR    ${TEST_FULL_TRAINING_BASE_MODEL}    ${canonical_name}    scope=TEST
     Log    Selected full-parameter base model: ${canonical_name}    INFO
 
@@ -1604,6 +1710,7 @@ Fine-tuning job for the full-parameter base model is submitted
     Set To Dictionary    ${finetune_data}    &{extra_fields}
     ${jobs_before}=    Fine-tuning job count in namespace    ${namespace}
     VAR    ${TEST_FINE_TUNING_JOB_COUNT}    ${jobs_before}    scope=TEST
+    The gated base model token is added to    ${finetune_data}
     ${response}=    Finetune model    ${TEST_FULL_TRAINING_BASE_MODEL}    ${finetune_data}
     ...    namespace=${namespace}    expected_status=any
     VAR    ${TEST_RESPONSE}    ${response}    scope=TEST

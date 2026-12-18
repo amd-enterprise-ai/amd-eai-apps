@@ -41,6 +41,9 @@ gateway:
   api:
     servicePort: 8080
     prefixValue: aiwbapi
+    # Must stay below backend.keepAliveTimeoutSeconds so the gateway, not the API, closes idle
+    # upstream connections. Applied only on Envoy Gateway.
+    upstreamIdleTimeoutSeconds: 60
     timeouts:
       stream:
         backendRequest: 30m
@@ -67,12 +70,19 @@ kgateway:
 
 # Backend (API) configuration
 backend:
+  # Additional audio-capable repository names (final image path segments), including
+  # bases managed by an external catalog. Repositories named "<name>-audio-base" are
+  # recognized without listing them here. Chart registration adds its repository.
+  audioCapableBaseRepositories: []
   # Cluster host for external URLs (e.g., https://workloads.<your-domain>)
   # If not set, defaults to https://workloads.{appDomain}
   clusterHost: ""
   # Host for interactive workspace external URLs (e.g., https://workspaces.<your-domain>)
   # If not set, defaults to https://workspaces.{appDomain}
   workspacesHost: ""
+  # How long the API keeps an idle HTTP connection open. Must exceed
+  # gateway.api.upstreamIdleTimeoutSeconds so the gateway closes idle connections first.
+  keepAliveTimeoutSeconds: 75
   image:
     repository: amdenterpriseai/aiwb-api
     tag: ""
@@ -122,23 +132,16 @@ backend:
   # Dataset Configuration
   datasets:
     maxFileSizeMB: 100
-  # Liveness and readiness probes
-  livenessProbe:
-    httpGet:
-      path: /v1/health
-      port: 8080
-    initialDelaySeconds: 30
-    periodSeconds: 10
-    timeoutSeconds: 5
-    failureThreshold: 3
-  readinessProbe:
-    httpGet:
-      path: /v1/health
-      port: 8080
-    initialDelaySeconds: 10
-    periodSeconds: 5
-    timeoutSeconds: 3
-    failureThreshold: 3
+  # Optional overrides for the liveness and readiness timing of GET /v1/health; only
+  # initialDelaySeconds, periodSeconds, timeoutSeconds and failureThreshold are read, the endpoint
+  # and port are owned by the chart. The defaults are in templates/app-backend.yaml so that
+  # `helm upgrade --reuse-values` applies them too. A node under load can delay a trivial
+  # response past a short timeout and drop the only API replica from its Service, so the
+  # readiness default is a 10 s timeout and 6 tolerated failures (liveness: 5 s and 3).
+  #   probes:
+  #     readiness:
+  #       timeoutSeconds: 15
+  probes: {}
 
 # Frontend (UI) configuration
 frontend:
@@ -208,21 +211,39 @@ minio:
 # serving routes. Per-AIM inference routes on the workloads host are UNAUTHENTICATED unless the
 # workloads gateway is separately configured default-deny with per-model API-key auth. Do not
 # deploy this to an environment lacking that gateway-side enforcement.
-# TODO: drop this note once native workloads-path apiKeyAuth enforcement is in place.
+# TODO(EAI-7302): drop this note once native workloads-path apiKeyAuth enforcement is in place.
 
-# API-keys feature flag. Gates the API-keys page/menu in the UI. The page also
-# hides when openBao.enabled is false, because there is no key store then.
+# API-key management switch. Off, the UI has no API Keys section (including binding keys to
+# deployments), the API serves no API-key endpoints, and OpenBao is not needed. Use it when
+# access control comes from something else. It also turns off when openBao.enabled is false,
+# because there is no key store then.
+# Install-time choice, independent of aim.routing.enabled and aiGateway.enabled. Do not turn it
+# off on an installation that already has API keys: the API refuses to start until they are
+# deleted. Set openbaoToken.enabled to the same value in the aiwb-external-secrets chart.
 apiKeysManagement:
   enabled: true
 
+# Experimental blueprints switch, off by default. On, the API serves the blueprint catalog and the
+# endpoints that deploy blueprints into a project.
+# SECURITY: blueprint apps are published without authentication, so anyone who can reach the
+# gateway can use them, and some catalog blueprints run code or make requests from inside the
+# cluster. Limit access at the network level before enabling.
+blueprintsExperimental:
+  enabled: false
+  # Parent domain for blueprint hosts: each deployment is served at bp-<deployment id>.<domain>,
+  # where the id is the full deployment UUID. Needs a wildcard DNS record and certificate for
+  # *.<domain> that reach the AIM gateway. A bare lowercase DNS name: no scheme, port or path.
+  # If not set, defaults to {appDomain}.
+  domain: ""
+
 # OpenBao/ESO API-key store — the sole API-key path.
 openBao:
-  # Install-time choice. With enabled false the chart renders no OpenBao
-  # configuration and needs no token Secret; the API refuses to create, rebind
-  # or delete API keys and the UI hides the API-key page. Do not disable it on
-  # an installation that already has API keys: the API refuses to start until
-  # the keys are deleted with OpenBao enabled. Set openbaoToken.enabled in the
-  # aiwb-external-secrets chart to the same value.
+  # Install-time choice, kept for installations that set it before
+  # apiKeysManagement.enabled existed. With enabled false the chart renders no OpenBao
+  # configuration and needs no token Secret, and API-key management is off exactly as if
+  # apiKeysManagement.enabled were false. Prefer apiKeysManagement.enabled for new
+  # installations. The same warning applies: the API refuses to start while API keys exist.
+  # Set openbaoToken.enabled in the aiwb-external-secrets chart to the same value.
   enabled: true
   url: "http://openbao.cf-openbao.svc.cluster.local:8200"
   kvMount: "secrets"
@@ -262,6 +283,33 @@ prometheus:
 aim:
   clusterRuntimeConfigName: "default"
   pvcHeadroomPercent: 100
+  artifact:
+    # Optional overrides for AIM model-download Job resource requests and limits.
+    # Kernel page cache counts toward the container memory limit during parallel
+    # safetensors downloads, so large (27B+) models can OOMKill (exit 137) under
+    # smaller defaults. The defaults (requests: cpu 500m / memory 1Gi, limits:
+    # memory 24Gi) live in templates/aim-runtime-config.yaml so
+    # `helm upgrade --reuse-values` applies them to existing releases and
+    # per-key null overrides (e.g. limits: null or limits.memory: null) remove
+    # only those keys. Set downloadJobResources: null to omit spec.artifact
+    # and use the AIM operator default.
+    #   downloadJobResources:
+    #     requests:
+    #       cpu: 500m
+    #       memory: 1Gi
+    #     limits:
+    #       memory: 24Gi
+    downloadJobResources: {}
+  # Enable once the published audio base is available, or override image with
+  # a private test build. AIM discovery validates profiles against cluster hardware,
+  # and the API treats the image's repository as audio-capable.
+  audioBase:
+    enabled: false
+    # An explicit tag is required; onboarding selections do not support digests.
+    image: amdenterpriseai/aim-instinct-vllm-audio-base:2026.12.0-rc1
+    # Discovery credentials must exist in the AIM operator namespace. AIWB does not
+    # pass them to the project-namespace base models that onboarding derives from.
+    imagePullSecrets: []
   # Runtime fallbacks the AIM operator uses to generate profiles for
   # modelId-backed models on matching cluster hardware; image-backed catalog
   # models never consult them. Set to [] to generate no fallback profiles.
@@ -280,6 +328,13 @@ aim:
           max-model-len: 8192
           gpu-memory-utilization: 0.9
   routing:
+    # Install-time choice. Off, models and workspaces are not published outside the cluster:
+    # they are reachable only at their in-cluster address, which the UI shows, and routing and
+    # route protection are left to your own solution. The built-in chat keeps working.
+    # ai-gateway-discovery publishes models through AI Gateway regardless of this value, so
+    # cluster-only serving also needs it not to be installed.
+    # Independent of apiKeysManagement.enabled and aiGateway.enabled. Redeploy models and
+    # workspaces after changing it, since routes already published stay in place.
     enabled: true
     # Request timeout applied to every generated AIM serving HTTPRoute (pinned to
     # the hostnames below, which default to workloads.<appDomain>). Sized for

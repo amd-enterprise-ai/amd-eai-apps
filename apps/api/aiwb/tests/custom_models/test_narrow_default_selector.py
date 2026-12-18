@@ -26,6 +26,7 @@ from app.aims.constants import (
     AIM_PROFILE_ROLE_LABEL,
     AIM_PROFILE_SET_PLURAL,
     AIM_PROFILE_SET_RESOURCE,
+    AIM_PROFILE_SOURCE_MODEL_LABEL,
     AIM_SERVICE_PLURAL,
 )
 from app.aims.crds import AIMModelResource, AIMProfileResource, AIMProfileSetResource, AIMServiceResource
@@ -117,16 +118,23 @@ def _profile(
 
 
 def _base_profile(
-    *, accelerator_model: str = "MI300X", accelerator_count: int = 2, precision: str = "fp16", metric: str = "latency"
+    *,
+    accelerator_model: str = "MI300X",
+    accelerator_count: int = 2,
+    precision: str = "fp16",
+    metric: str = "latency",
+    source_model: str = _BASE_MODEL,
 ) -> AIMProfileResource:
-    return _profile(
-        f"base-{accelerator_model}-{accelerator_count}-{precision}-{metric}",
+    profile = _profile(
+        f"{source_model}-{accelerator_model}-{accelerator_count}-{precision}-{metric}",
         accelerator_model=accelerator_model,
         accelerator_count=accelerator_count,
         precision=precision,
         metric=metric,
         owned_by_default=False,
     )
+    profile.metadata.labels = {AIM_PROFILE_SOURCE_MODEL_LABEL: source_model}
+    return profile
 
 
 def _service(name: str, *, pinned_profile: str) -> AIMServiceResource:
@@ -170,8 +178,11 @@ def test_compose_narrows_selector_and_overrides_from_target_axes() -> None:
     # count == tensor-parallel-size: the overrides count is composed from the same
     # source as the selector, so the two can never disagree.
     assert fragment["overrides"]["acceleratorCount"] == selector["acceleratorCount"]
-    assert fragment["overrides"]["precision"] == "fp16"
-    assert fragment["overrides"]["metric"] == "latency"
+    assert fragment["overrides"]["acceleratorModel"] == "MI300X"
+    # precision and metric narrow the selector only: the AIMModel overrides schema has
+    # no such fields, and the derived profile carries them from its base profile.
+    assert selector["metric"] == "latency"
+    assert not {"precision", "metric"} & fragment["overrides"].keys()
 
 
 def test_compose_is_idempotent_when_selector_already_narrowed() -> None:
@@ -241,7 +252,13 @@ def _list_side_effect(
             return {"items": [s.model_dump(by_alias=True) for s in profile_sets]}
         if plural == AIM_PROFILE_PLURAL:
             if label.startswith(AIM_PROFILE_ROLE_LABEL):
-                return {"items": [p.model_dump(by_alias=True) for p in base_profiles]}
+                source_model = label.partition(f"{AIM_PROFILE_SOURCE_MODEL_LABEL}=")[2]
+                matched = [
+                    p
+                    for p in base_profiles
+                    if not source_model or p.metadata.labels[AIM_PROFILE_SOURCE_MODEL_LABEL] == source_model
+                ]
+                return {"items": [p.model_dump(by_alias=True) for p in matched]}
             return {"items": [p.model_dump(by_alias=True) for p in model_profiles]}
         if plural == AIM_SERVICE_PLURAL:
             return {"items": [s.model_dump(by_alias=True) for s in (services or [])]}
@@ -332,6 +349,26 @@ async def test_patch_narrows_default_to_submitted_configuration_with_count_agree
     assert selector["precision"] == "fp16"
     # count == tensor-parallel-size after narrowing.
     assert overrides["acceleratorCount"] == selector["acceleratorCount"]
+    # The narrowing merged into the AIMModel overrides keeps to the schema's fields.
+    assert not {"precision", "metric"} & overrides.keys()
+
+
+async def test_patch_narrows_default_when_another_base_model_serves_the_same_configuration(
+    mock_minio_client: MagicMock,
+    mock_profile_gateway: Any,
+) -> None:
+    """A second base image in the project (e.g. the audio base) does not make the model's own base ambiguous."""
+    model = _model()
+    profiles = [_profile("p-fp16-tp2", accelerator_count=2, precision="fp16")]
+    base = [_base_profile(), _base_profile(source_model="aim-instinct-vllm-audio-base")]
+    mock_kube_client = _kube_client(
+        model, _list_side_effect(profile_sets=[_default_set()], model_profiles=profiles, base_profiles=base)
+    )
+
+    await _run_patch(mock_kube_client, mock_minio_client, _runtime_patch())
+
+    body = mock_kube_client.custom_objects.patch_namespaced_custom_object.call_args.kwargs["body"]
+    assert body["spec"]["profiles"]["derivedFrom"]["selector"]["acceleratorCount"] == 2
 
 
 async def test_patch_narrows_to_the_profile_id_match_when_derived_profile_axes_collapse(
@@ -381,6 +418,41 @@ async def test_patch_skips_narrowing_when_no_derived_profile_carries_the_base_pr
 
     await _run_patch(mock_kube_client, mock_minio_client, _runtime_patch())
 
+    body = mock_kube_client.custom_objects.patch_namespaced_custom_object.call_args.kwargs["body"]
+    assert "derivedFrom" not in body["spec"]["profiles"]
+
+
+@pytest.mark.parametrize("model_ref", [None, {"name": "", "scope": "Namespace"}], ids=["missing", "unnamed"])
+async def test_patch_skips_narrowing_without_a_base_model_reference(
+    mock_minio_client: MagicMock,
+    mock_profile_gateway: Any,
+    model_ref: dict[str, str] | None,
+) -> None:
+    """Without a base model to scope to, the edit never lists base profiles and leaves the Default broad.
+
+    An unscoped base-profile list would span every base image in the project, so
+    the resolver must stop before it rather than match against another base.
+    """
+    model = _model(selector_extra={"modelRef": model_ref})
+    profiles = [_profile("p-fp16-tp2", accelerator_count=2, precision="fp16")]
+    mock_kube_client = _kube_client(
+        model,
+        _list_side_effect(
+            profile_sets=[_default_set()],
+            model_profiles=profiles,
+            base_profiles=[_base_profile()],
+        ),
+    )
+
+    await _run_patch(mock_kube_client, mock_minio_client, _runtime_patch())
+
+    base_profile_lists = [
+        call
+        for call in mock_kube_client.custom_objects.list_namespaced_custom_object.call_args_list
+        if call.kwargs.get("plural") == AIM_PROFILE_PLURAL
+        and (call.kwargs.get("label_selector") or "").startswith(AIM_PROFILE_ROLE_LABEL)
+    ]
+    assert base_profile_lists == []
     body = mock_kube_client.custom_objects.patch_namespaced_custom_object.call_args.kwargs["body"]
     assert "derivedFrom" not in body["spec"]["profiles"]
 
@@ -675,4 +747,5 @@ async def test_patch_skips_narrowing_when_target_profile_has_not_been_derived(
 
     body = mock_kube_client.custom_objects.patch_namespaced_custom_object.call_args.kwargs["body"]
     assert "derivedFrom" not in body["spec"]["profiles"]
-    assert body["spec"]["profiles"]["overrides"]["precision"] == "fp8"
+    # Precision is a selector-only axis; the AIMModel overrides schema has no such field.
+    assert "precision" not in body["spec"]["profiles"]["overrides"]

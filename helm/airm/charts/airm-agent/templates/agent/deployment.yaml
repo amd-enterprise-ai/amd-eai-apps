@@ -7,8 +7,18 @@ kind: Deployment
 metadata:
   name: "{{ .Release.Name }}-agent"
   namespace: "{{ .Release.Namespace }}"
+  annotations:
+    # Use PUT/replace so ArgoCD upgrades from existing RollingUpdate Deployments
+    # cleanly drop spec.strategy.rollingUpdate when switching to Recreate.
+    argocd.argoproj.io/sync-options: "Replace=true"
 spec:
   replicas: 1
+  # Single-instance controller with leader election disabled: Recreate waits for the
+  # existing pod to terminate completely before starting its replacement. Explicit
+  # rollingUpdate: null clears the prior RollingUpdate block on plain helm upgrades.
+  strategy:
+    type: Recreate
+    rollingUpdate: null
   selector:
     matchLabels:
       app: "{{ .Release.Name }}-agent"
@@ -17,7 +27,7 @@ spec:
       labels:
         app: "{{ .Release.Name }}-agent"
     spec:
-      serviceAccountName: "{{ .Release.Name }}-agent-sa"
+      serviceAccountName: "{{ include "airm-agent.serviceAccountName" . }}"
       {{- with .Values.airm.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -34,6 +44,10 @@ spec:
           env:
             - name: KUBE_CLUSTER_NAME
               value: "{{ .Values.airm.agent.clusterName }}"
+            - name: PROJECT_GRANTS
+              value: {{ include "airm-agent.projectGrants" . | quote }}
+            - name: POD_SECURITY_ENFORCE
+              value: {{ include "airm-agent.podSecurityEnforce" . | quote }}
             - name: RABBITMQ_HOST
               value: "{{ .Values.airm.agent.rabbitmq.host }}"
             - name: RABBITMQ_PORT
@@ -52,16 +66,27 @@ spec:
                 secretKeyRef:
                   name: "{{ .Values.airm.agent.rabbitmq.userSecretName }}"
                   key: password
+          # The controller manager's probe stops while the manager rebuilds, and that gap grows
+          # with the number of project namespaces. Liveness stays on this server, which runs for
+          # the life of the process, so a rebuild does not restart the pod. The startup probe
+          # outlasts the agent's 30s startup messaging budget so a broker stall logs and exits
+          # cleanly instead of being killed early by liveness.
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+            failureThreshold: 12
           livenessProbe:
             httpGet:
               path: /healthz
-              port: 8081
+              port: http
             initialDelaySeconds: 10
             periodSeconds: 5
           readinessProbe:
             httpGet:
               path: /readyz
-              port: 8081
+              port: health
             initialDelaySeconds: 10
             periodSeconds: 5
           resources:

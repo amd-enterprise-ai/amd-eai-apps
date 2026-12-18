@@ -11,7 +11,7 @@ import {
 import { useQuery } from '@tanstack/react-query';
 import type { Resolver } from 'react-hook-form';
 import { useTranslation } from 'next-i18next';
-import type { ZodType, ZodTypeDef } from 'zod';
+import type { ZodType } from 'zod';
 
 import { useProject } from '@/contexts/ProjectContext';
 import { getChart } from '@/lib/app/charts';
@@ -36,6 +36,7 @@ import {
 } from './steps/SettingsStep';
 import {
   createTargetStepSchema,
+  resolveResourceAllocation,
   TargetStepFields,
   TargetStepSummary,
 } from './steps/TargetStep';
@@ -92,8 +93,13 @@ export const DeployWorkspaceWizard = ({
     refetchInterval: 10000,
   });
 
+  // The cluster's allocatable GPU count, unknown until its resources load.
+  const maxGpus = clusterResourcesData?.availableResources.gpuCount;
+  const catalogGpus = Number(catalogItem.requiredResources?.gpuCount) || 0;
   const requiredResources = {
-    gpus: Number(catalogItem.requiredResources?.gpuCount) || 0,
+    // A workspace requesting more GPUs than the cluster has, such as any GPU on
+    // a CPU-only cluster, could never be scheduled.
+    gpus: maxGpus === undefined ? catalogGpus : Math.min(catalogGpus, maxGpus),
     memoryPerGpu: Number(catalogItem.requiredResources?.systemMemory) || 0,
     cpuPerGpu: Number(catalogItem.requiredResources?.cpuCoreCount) || 0,
   };
@@ -107,6 +113,8 @@ export const DeployWorkspaceWizard = ({
     ),
     cpu: (clusterResourcesData?.availableResources.cpuMilliCores ?? 0) / 1000,
   };
+  // Zeros stand in for capacity until it loads; capping to them would empty the request.
+  const knownCapacity = clusterResourcesData ? availableResources : undefined;
 
   const allocationCalculationNotReady =
     isFetchingClusterResources ||
@@ -125,8 +133,6 @@ export const DeployWorkspaceWizard = ({
   };
 
   const handleComplete = async (values: DeployWorkspaceFormValues) => {
-    const customizeResources = values.customizeResources ?? false;
-
     if (
       !catalogItem.slug ||
       !['vscode', 'jupyterlab', 'comfyui', 'mlflow'].includes(catalogItem.slug)
@@ -139,15 +145,7 @@ export const DeployWorkspaceWizard = ({
       displayName: values.displayName,
       type: 'workspaces',
       template: catalogItem.slug as components['schemas']['WorkspaceType'],
-      gpus: customizeResources
-        ? (values.gpus ?? requiredResources.gpus)
-        : requiredResources.gpus,
-      memoryPerGpu: customizeResources
-        ? (values.memoryPerGpu ?? requiredResources.memoryPerGpu)
-        : requiredResources.memoryPerGpu,
-      cpuPerGpu: customizeResources
-        ? (values.cpuPerGpu ?? requiredResources.cpuPerGpu)
-        : requiredResources.cpuPerGpu,
+      ...resolveResourceAllocation(values, requiredResources, knownCapacity),
       image: values.containerImage ?? catalogItemData?.signature?.image ?? '',
       imagePullSecrets: toSecretNames(values.imagePullSecrets),
     };
@@ -180,11 +178,16 @@ export const DeployWorkspaceWizard = ({
       onFormSuccess={handleComplete}
       resolver={
         selectiveZodResolver as unknown as (
-          schema: ZodType<DeployWorkspaceFormValues, ZodTypeDef, unknown>,
+          schema: ZodType<DeployWorkspaceFormValues, unknown>,
         ) => Resolver<DeployWorkspaceFormValues>
       }
       renderFields={(form) => {
         const values = { ...defaultValues, ...form.watch() };
+        const allocation = resolveResourceAllocation(
+          values,
+          requiredResources,
+          knownCapacity,
+        );
 
         return (
           <Wizard
@@ -219,20 +222,25 @@ export const DeployWorkspaceWizard = ({
               title={t('deployModal.steps.target.label')}
               description={t('deployModal.steps.target.subtitle')}
               isOptional
-              canProceed={targetStepSchema.safeParse(values).success}
+              // Holding the step while the cluster's resources load, including a refetch
+              // of stale cached ones, keeps the current caps in the request; if they fail
+              // to load, the catalog's values apply.
+              canProceed={
+                !isFetchingClusterResources &&
+                targetStepSchema.safeParse(values).success
+              }
               renderSummary={() => (
-                <TargetStepSummary
-                  data={values}
-                  requiredResources={requiredResources}
-                />
+                <TargetStepSummary data={values} allocation={allocation} />
               )}
             >
               <TargetStepFields
                 form={form}
                 requiredResources={requiredResources}
+                allocation={allocation}
                 availableResources={availableResources}
                 enableResourceAllocation={enableResourceAllocation}
                 isLoadingClusterResources={isLoadingClusterResources}
+                hasClusterCapacity={knownCapacity !== undefined}
                 allocationCalculationNotReady={allocationCalculationNotReady}
               />
             </Wizard.Step>

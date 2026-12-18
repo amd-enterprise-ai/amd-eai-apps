@@ -74,10 +74,15 @@ func TestDeleteKnownWorkloadComponents_PublishesDeleteFailed(t *testing.T) {
 		},
 	}}
 
+	// Carries the workload's labels but lives outside the project namespaces searched.
+	outside := cm2.DeepCopy()
+	outside.SetName("cm-outside")
+	outside.SetNamespace("kube-system")
+
 	scheme := runtime.NewScheme()
 	dynamicClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme,
 		map[schema.GroupVersionResource]string{gvr: "ConfigMapList"},
-		cm1, cm2,
+		cm1, cm2, outside,
 	)
 
 	dynamicClient.PrependReactor("delete", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
@@ -87,6 +92,8 @@ func TestDeleteKnownWorkloadComponents_PublishesDeleteFailed(t *testing.T) {
 			return true, nil, fmt.Errorf("boom")
 		case "cm-b":
 			return true, nil, apierrors.NewNotFound(schema.GroupResource{Resource: "configmaps"}, "cm-b")
+		case "cm-outside":
+			t.Errorf("deleted %s outside the project namespaces", da.GetName())
 		}
 		return false, nil, nil
 	})
@@ -104,13 +111,15 @@ func TestDeleteKnownWorkloadComponents_PublishesDeleteFailed(t *testing.T) {
 	mapper := buildRESTMapper(clientset)
 	pub := &mockPublisher{}
 
-	deleted := DeleteKnownWorkloadComponents(
+	deleted, err := DeleteKnownWorkloadComponents(
 		context.Background(),
 		dynamicClient,
 		mapper,
 		pub,
+		[]string{"ns1", "ns2"},
 		common.WorkloadIDLabelSelector(workloadID),
 	)
+	require.NoError(t, err)
 	assert.Equal(t, 2, deleted)
 
 	require.Len(t, pub.published, 1)
@@ -124,4 +133,89 @@ func TestDeleteKnownWorkloadComponents_PublishesDeleteFailed(t *testing.T) {
 	assert.Equal(t, "DeleteFailed", msg.Status)
 	require.NotNil(t, msg.StatusReason)
 	assert.Contains(t, *msg.StatusReason, "boom")
+}
+
+func TestDeleteKnownWorkloadComponents_UnsearchableNamespaceIsAnError(t *testing.T) {
+	orig := KnownComponentGroupKinds
+	KnownComponentGroupKinds = []schema.GroupKind{{Group: "", Kind: common.KindConfigMap}}
+	t.Cleanup(func() { KnownComponentGroupKinds = orig })
+
+	gvr := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "configmaps"}
+	dynamicClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{gvr: "ConfigMapList"},
+	)
+	dynamicClient.PrependReactor("list", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(gvr.GroupResource(), "", fmt.Errorf("no grant yet"))
+	})
+	clientset := fakeclientset.NewSimpleClientset()
+	clientset.Discovery().(*discoveryfake.FakeDiscovery).Resources = []*metav1.APIResourceList{
+		{GroupVersion: "v1", APIResources: []metav1.APIResource{{Name: "configmaps", Kind: "ConfigMap", Namespaced: true}}},
+	}
+
+	deleted, err := DeleteKnownWorkloadComponents(
+		context.Background(), dynamicClient, buildRESTMapper(clientset), &mockPublisher{},
+		[]string{"ns1"}, common.WorkloadIDLabelSelector("11111111-1111-1111-1111-111111111111"),
+	)
+
+	require.Error(t, err)
+	assert.Zero(t, deleted)
+	assert.True(t, apierrors.IsForbidden(err))
+}
+
+func TestDeleteKnownWorkloadComponents_UninstalledKindIsSkipped(t *testing.T) {
+	orig := KnownComponentGroupKinds
+	KnownComponentGroupKinds = []schema.GroupKind{{Group: "kaiwo.silogen.ai", Kind: "KaiwoJob"}}
+	t.Cleanup(func() { KnownComponentGroupKinds = orig })
+
+	clientset := fakeclientset.NewSimpleClientset()
+	clientset.Discovery().(*discoveryfake.FakeDiscovery).Resources = []*metav1.APIResourceList{
+		{GroupVersion: "v1", APIResources: []metav1.APIResource{{Name: "configmaps", Kind: "ConfigMap", Namespaced: true}}},
+	}
+
+	deleted, err := DeleteKnownWorkloadComponents(
+		context.Background(), dynamicfake.NewSimpleDynamicClient(runtime.NewScheme()), buildRESTMapper(clientset),
+		&mockPublisher{}, []string{"ns1"}, common.WorkloadIDLabelSelector("11111111-1111-1111-1111-111111111111"),
+	)
+
+	require.NoError(t, err, "a kind the cluster does not have is absent, not a failure")
+	assert.Zero(t, deleted)
+}
+
+func TestDeleteKnownWorkloadComponents_MappingFailureIsAnError(t *testing.T) {
+	orig := KnownComponentGroupKinds
+	KnownComponentGroupKinds = []schema.GroupKind{{Group: "", Kind: common.KindConfigMap}}
+	t.Cleanup(func() { KnownComponentGroupKinds = orig })
+
+	deleted, err := DeleteKnownWorkloadComponents(
+		context.Background(), dynamicfake.NewSimpleDynamicClient(runtime.NewScheme()), newEmptyMapper(),
+		&mockPublisher{}, []string{"ns1"}, common.WorkloadIDLabelSelector("11111111-1111-1111-1111-111111111111"),
+	)
+
+	require.Error(t, err, "a discovery failure is not proof the kind is absent, so the workload must not be reported deleted")
+	assert.Zero(t, deleted)
+}
+
+func TestDeleteKnownWorkloadComponents_AMissingKindIsNothingToDelete(t *testing.T) {
+	orig := KnownComponentGroupKinds
+	KnownComponentGroupKinds = []schema.GroupKind{{Group: "", Kind: common.KindConfigMap}}
+	t.Cleanup(func() { KnownComponentGroupKinds = orig })
+
+	gvr := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "configmaps"}
+	dynamicClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{gvr: "ConfigMapList"})
+	dynamicClient.PrependReactor("list", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewNotFound(gvr.GroupResource(), "")
+	})
+	clientset := fakeclientset.NewSimpleClientset()
+	clientset.Discovery().(*discoveryfake.FakeDiscovery).Resources = []*metav1.APIResourceList{
+		{GroupVersion: "v1", APIResources: []metav1.APIResource{{Name: "configmaps", Kind: "ConfigMap", Namespaced: true}}},
+	}
+
+	deleted, err := DeleteKnownWorkloadComponents(
+		context.Background(), dynamicClient, buildRESTMapper(clientset), &mockPublisher{},
+		[]string{"ns1"}, common.WorkloadIDLabelSelector("11111111-1111-1111-1111-111111111111"),
+	)
+
+	require.NoError(t, err, "a kind the API server no longer has is nothing to delete")
+	assert.Zero(t, deleted)
 }

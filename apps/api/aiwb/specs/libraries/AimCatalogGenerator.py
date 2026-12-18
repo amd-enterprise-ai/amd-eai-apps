@@ -19,11 +19,15 @@ filtered to only Ready AIMs. An optional plain text name file can limit which
 models are tested (one name per line, matched against model_name).
 """
 
+import base64
+import json
 import os
 import re
 import subprocess
 from pathlib import Path
 
+from aim_catalog_test_ids import AIM_CATALOG_DISCOVERY_TEST_NAME, AIM_CATALOG_TEST_NAMES_BY_ROLE
+from aim_profile_support import has_no_supported_profiles
 from packaging.version import InvalidVersion, Version
 
 # Import robot.api.logger only when running under Robot Framework
@@ -42,6 +46,161 @@ except ImportError:
             print(f"WARN: {msg}")
 
     logger = FallbackLogger()
+
+
+# Patterns for scrubbing credentials out of Robot Framework log messages.
+# RequestsLibrary logs every request's headers (and the session headers on
+# creation) at INFO via robot.api.logger, which persists the bearer token into
+# output.xml / log.html. These redact the token before it reaches the artifact.
+#
+# The bearer class is RFC 6750's token68 in full -- ALPHA / DIGIT / "-" / "." /
+# "_" / "~" / "+" / "/" then any "=" padding. A class missing even one of those
+# characters truncates the match at it and leaves the rest of the token in the
+# artifact, which is worse than not matching at all: the line looks redacted.
+_BEARER_TOKEN_RE = re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/\-]+=*")
+# A JWT is header.payload.signature, each base64url. Candidates are found by shape and then
+# CONFIRMED BY DECODING: a token is redacted only when its first two segments both decode
+# to a JSON object, which is what makes it a JWT.
+#
+# Deciding by shape alone is not an option in either direction. Anchoring on an "eyJ"
+# prefix (`{"` encoded) assumes the JSON is serialised compactly, and JSON tolerates
+# whitespace -- a header or payload written `{\n"alg":...}` encodes to "ew"/"IHsi" and
+# would survive in the artifact. Dropping the anchor instead matches bare dotted
+# base64url, which is the shape of ordinary log text: hostnames, version numbers and
+# dotted module paths would all be blanked out of the artifact this exists to protect.
+# Decoding costs a couple of base64 attempts on a candidate and decides exactly.
+# The lookbehind is a performance guard, not a matching change: without a left boundary the
+# scan restarts at every offset inside a long unbroken run of base64url characters, which is
+# quadratic in the length of that run. This runs from the log_message hook, so it is paid on
+# every log message, and a single long base64 blob measured 4.6s at 16k characters against
+# 0.0007s with the boundary.
+#
+# The candidate therefore starts only at a run boundary, which means a JWT GLUED to
+# preceding base64url characters (`trace7eyJhbGci...`) is not itself the start of a match.
+# `_redact_if_jwt` handles that by walking offsets inside the candidate, so the boundary
+# costs nothing in coverage. For that walk to be able to see a whole token, the candidate
+# has to span every dotted segment in the run rather than stopping after three: a pattern
+# ending at the second dot leaves the signature outside the match, and the walk can then
+# never find three segments. Fuzzed over 30k inputs, a third carrying a real JWT spliced in
+# at a random offset: zero leaks and zero over-redaction.
+_JWT_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{2,}(?:\.[A-Za-z0-9_-]*){2,}")
+_REDACTED = "<REDACTED>"
+# How far back a token's header may start from the dot that ends it. This bounds the
+# backwards header search, which is otherwise quadratic in the length of the segment the
+# token is glued to. It caps the HEADER, not the glue: the search runs backwards from the
+# dot, so however long the run in front of a token is, its own header still ends at that
+# dot. What the cap gives up is a token whose JOSE header itself exceeds this many
+# base64url characters -- an `x5c` certificate chain is the realistic way to get one -- and
+# such a token is still redacted whenever it appears after `Bearer`, which is the path that
+# actually persists credentials.
+_MAX_GLUED_PREFIX = 512
+
+
+def _encodes_json_object(segment):
+    """True when a base64url segment decodes to a JSON object, as a JWT's first two do."""
+    try:
+        decoded = base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4))
+        return isinstance(json.loads(decoded.decode("utf-8")), dict)
+    except Exception:  # noqa: BLE001 - any decode/parse failure just means "not a JWT"
+        return False
+
+
+def redact_sensitive(text):
+    """Redact bearer tokens and JWTs from a log string.
+
+    Handles the ``Authorization: Bearer <token>`` header line and the header-dict repr
+    (``{'Authorization': 'Bearer <token>'}``) that RequestsLibrary emits — the path that
+    actually persists credentials into output.xml — plus a bare JWT elsewhere in the
+    message. The bearer scheme word is kept so logs stay readable; only the secret is
+    replaced. Returns the input unchanged when it holds no credentials.
+
+    Scope is deliberately bearer and JWT, not "credentials" in general: ``Basic``,
+    ``x-api-key`` and query-string tokens are not handled here.
+
+    Coverage is also AIWB-only, which is a placement limit rather than a design one. The
+    hook reaches every suite in an AIWB run because this listener is registered in
+    ``apps/api/aiwb/specs/arguments.txt``; ``apps/api/airm/specs/arguments.txt`` registers
+    only ``TestResultsHelper``, so AIRM runs still persist bearer tokens into their
+    output.xml. Closing that means a small shared listener under ``testing/libraries``
+    registered by both argument files -- a change to a shared tree this file's own suite
+    does not own, so it is left as a follow-up rather than widened into here. Read this as
+    protecting AIWB artifacts, not the repository's.
+    """
+    if not text:
+        return text
+    redacted = _BEARER_TOKEN_RE.sub(rf"\1{_REDACTED}", text)
+    return _JWT_CANDIDATE_RE.sub(_redact_if_jwt, redacted)
+
+
+def _redact_if_jwt(match):
+    """Redact the JWT inside a candidate, wherever in it the token actually starts.
+
+    A candidate begins at a run boundary, so a token glued to preceding base64url
+    characters starts partway in. Finding it and keeping the characters before it is what
+    stops a glued token from being returned verbatim -- returning the whole candidate
+    unchanged leaked it in full.
+
+    Driven by the dot positions rather than by walking every offset. A JWT's payload is
+    whatever sits between two consecutive dots, so each dot pair is one cheap decode; only
+    when that payload really is a JSON object does the header get searched backwards for
+    the token's start. Ordinary dotted text therefore costs one decode per dot and stops.
+
+    The obvious formulation -- re-splitting ``candidate[offset:]`` at every offset -- reads
+    as linear because the offsets across non-overlapping candidates sum to the message
+    length, but each slice COPIES the remainder, so it is quadratic in the candidate. On a
+    base64url run with a dotted tail that measured 0.21s / 0.72s / 2.60s at 8k / 16k / 32k,
+    reintroducing most of the scan the run-boundary lookbehind exists to prevent, on a hook
+    paid per log message. Indexing the dots is 0.0004s / 0.0010s / 0.0018s on the same input.
+    """
+    candidate = match.group(0)
+    dots = [index for index, character in enumerate(candidate) if character == "."]
+
+    for position in range(len(dots) - 1):
+        payload_start, payload_end = dots[position], dots[position + 1]
+        if not _encodes_json_object(candidate[payload_start + 1 : payload_end]):
+            continue
+        # The header ends at this dot and begins somewhere in the preceding segment: a
+        # glued token starts partway into it, so try each start until one decodes.
+        #
+        # Bounded by _MAX_GLUED_PREFIX rather than by the segment, because searching the
+        # whole segment is quadratic in its length whenever the payload does decode: a long
+        # base64url run glued in front of a real token measured 0.09/0.36/0.87/3.49s at
+        # 4k/8k/16k/32k, worse than the scan the run-boundary lookbehind exists to prevent.
+        # Capped, the same input is flat at ~0.008s. See the constant for what it gives up.
+        segment_start = dots[position - 1] + 1 if position else 0
+        earliest_start = max(segment_start, payload_start - _MAX_GLUED_PREFIX)
+        for header_start in range(earliest_start, payload_start):
+            if _encodes_json_object(candidate[header_start:payload_start]):
+                # The token ends with its signature, which is the segment after the payload
+                # and runs to the next dot or to the end of the candidate. Everything past
+                # that dot is a separate field the candidate regex merely swept up, so it is
+                # kept: a run like `user.id=X.<jwt>.request_id` stays diagnosable instead of
+                # collapsing to `<REDACTED>`.
+                #
+                # That tail is re-scanned rather than returned verbatim. re.sub resumes
+                # AFTER this match, so a second token later in the same run would never be
+                # offered to this function again and would survive in clear. The recursion
+                # terminates because the tail always starts past the signature's dot.
+                signature_end = dots[position + 2] if position + 2 < len(dots) else len(candidate)
+                tail = _JWT_CANDIDATE_RE.sub(_redact_if_jwt, candidate[signature_end:])
+                return candidate[:header_start] + _REDACTED + tail
+    return candidate
+
+
+def _has_symlink_component(path: Path) -> bool:
+    """True when any component the caller supplied (the file or a directory above it) is a symlink.
+
+    Only the supplied components are examined, so a symlinked system directory above a relative
+    path (for example macOS ``/var``) does not matter, while an absolute path is checked in full.
+    """
+    parts = path.parts
+    start = 1 if path.is_absolute() else 0
+    current = Path(parts[0]) if path.is_absolute() else Path()
+    for part in parts[start:]:
+        current = current / part
+        if current.is_symlink():
+            return True
+    return False
 
 
 class AimCatalogGenerator:
@@ -98,6 +257,13 @@ class AimCatalogGenerator:
         self.test_mode = test_mode
         self.current_suite = None
         self.models = []
+        # Ready AIMs the API returned before any name filter, so a filter that removes them all is
+        # told apart from a cluster that has none.
+        self.ready_aim_count = 0
+        # Filter entries no Ready AIM matches, and those a Ready AIM matches (meaningful when nothing survived,
+        # where a match can only have been removed by AIM_VERSION).
+        self.filter_not_ready = []
+        self.filter_version_excluded = []
 
         if model_config_file and model_config_file.lower() not in ("api", "none"):
             self.name_filter = self._load_model_names(model_config_file)
@@ -111,7 +277,7 @@ class AimCatalogGenerator:
         """
         Load model names from a file path or an inline comma-separated list.
 
-        If source is a path to an existing file, reads one model name per line
+        If source is a ``.txt`` path (no ``..`` segment) to an existing file, reads one model name per line
         (lines starting with # are comments, blank lines are ignored).
 
         Otherwise, source is treated as a comma-separated inline list of model
@@ -127,9 +293,22 @@ class AimCatalogGenerator:
 
         Raises:
             FileNotFoundError: If source looks like a file path but the file does not exist
+            ValueError: If the source resolves to no names at all
+
+        A source that yields zero names is rejected rather than returned as ``[]``. The
+        caller's "no filter" signal is ``None`` (the literal sources ``api``/``none``), and
+        an empty list collapses into it at the ``if name_filter:`` test in
+        ``_load_models_from_api`` -- so a comment-only filter file or a selector that is all
+        separators would silently discover and deploy the ENTIRE Ready catalog, GPUs and
+        all, which is the opposite of what naming a selector asks for.
         """
         path = Path(source)
-        if path.exists():
+        # Only a ``.txt`` list is ever read as a file, and never through a ``..`` segment. The
+        # selector can come from a workflow input, so an existing non-list path such as
+        # /proc/self/environ must stay an (unmatched) inline name, not be read line by line.
+        # A symlinked file or parent directory can still point outside the checkout, so every
+        # existing component of the path must be a real (non-symlink) entry.
+        if source.endswith(".txt") and ".." not in path.parts and path.exists() and not _has_symlink_component(path):
             names = []
             seen = set()
             with open(path) as f:
@@ -138,6 +317,8 @@ class AimCatalogGenerator:
                     if stripped and not stripped.startswith("#") and stripped not in seen:
                         names.append(stripped)
                         seen.add(stripped)
+            if not names:
+                raise ValueError(f"Model name filter file lists no model names: {source}")
             return names
 
         # .txt files that don't exist on disk are almost certainly mistyped paths.
@@ -153,7 +334,16 @@ class AimCatalogGenerator:
             if stripped and stripped not in seen:
                 names.append(stripped)
                 seen.add(stripped)
+        if not names:
+            raise ValueError(f"AIM_CATALOG_FILTER names no models: {source!r}")
         return names
+
+    @staticmethod
+    def _strip_default_registry(image_ref):
+        for prefix in ("docker.io/", "index.docker.io/"):
+            if image_ref.startswith(prefix):
+                return image_ref[len(prefix) :]
+        return image_ref
 
     @staticmethod
     def _parse_image_ref(image_ref):
@@ -288,6 +478,10 @@ class AimCatalogGenerator:
 
     def _fetch_ready_aim_records(self):
         """Fetch every Ready AIM record from the paginated catalog endpoint."""
+        return self._fetch_aim_records("Ready")
+
+    def _fetch_aim_records(self, status_filter):
+        """Fetch AIM records from the paginated catalog endpoint; a None filter returns every status."""
         import requests  # noqa: PLC0415
 
         base_url = self._resolve_api_url()
@@ -306,7 +500,11 @@ class AimCatalogGenerator:
                 response = requests.get(
                     url,
                     headers=headers,
-                    params={"page": page, "pageSize": page_size, "statusFilter": "Ready"},
+                    params={
+                        "page": page,
+                        "pageSize": page_size,
+                        **({"statusFilter": status_filter} if status_filter else {}),
+                    },
                     timeout=90,
                     verify=verify_ssl,
                 )
@@ -332,7 +530,7 @@ class AimCatalogGenerator:
                 break
             page += 1
 
-        logger.info(f"API returned {len(aims)} Ready AIMs across {page} page(s)")
+        logger.info(f"API returned {len(aims)} {status_filter or 'AIM'} records across {page} page(s)")
         return aims
 
     def resolve_ready_aim(self, image_name):
@@ -357,6 +555,13 @@ class AimCatalogGenerator:
             if selected_version and model["version"] != selected_version:
                 continue
             matches.append((aim, model))
+
+        # The same name and tag can be published under several orgs: prefer the record whose image is
+        # exactly the selected ref, and otherwise keep the basename and version matches.
+        selected_ref = self._strip_default_registry(image_name)
+        if selected_ref != selected_basename:
+            exact = [m for m in matches if self._strip_default_registry(m[1]["docker_image"]) == selected_ref]
+            matches = exact or matches
 
         if not matches:
             raise RuntimeError(f"Selected AIM catalog image '{image_name}' is not Ready or does not exist")
@@ -390,6 +595,7 @@ class AimCatalogGenerator:
         """
         logger.info("Discovering AIMs from cluster API")
         aims = self._fetch_ready_aim_records()
+        self.ready_aim_count = len(aims)
 
         models = []
         for aim in aims:
@@ -419,15 +625,25 @@ class AimCatalogGenerator:
             models = self._apply_version_filter(models, version_filter)
         else:
             models = self._deduplicate_models(models)
+            if not name_filter:
+                # No profile for the cluster's GPUs makes the model impossible here, not a failure of ours:
+                # leave it out, as the nightly health gate does for the same default selection.
+                runnable = [m for m in models if not m["no_supported_profiles"]]
+                if len(runnable) != len(models):
+                    logger.info(f"Excluded {len(models) - len(runnable)} models with no supported profile")
+                models = runnable
 
         # Apply name filter if provided, preserving config file order.
         # Entries can be HF model names (e.g. "deepseek-ai/DeepSeek-R1") or
         # docker image refs with a version tag (e.g. "ghcr.io/silogen/aim-foo:0.11.0").
         # Image refs are matched by image_name + version against the undeduped list,
         # so the exact pinned version is used regardless of what dedup would pick.
+        self.filter_not_ready = []
+        self.filter_version_excluded = []
         if name_filter:
             deduped_by_hf_name = {m["model_name"]: m for m in models}
             all_by_image_version = {(m["image_name"], m["version"]): m for m in all_models}
+            all_by_docker_image = {self._strip_default_registry(m["docker_image"]): m for m in all_models}
 
             result = []
             seen_image_names = set()
@@ -436,12 +652,17 @@ class AimCatalogGenerator:
             for entry in name_filter:
                 if ":" in entry:
                     image_name, version = self._parse_image_ref(entry)
-                    model = all_by_image_version.get((image_name, version))
+                    # An org-qualified ref pins the exact image: the same image_name:version can be
+                    # published under several orgs and must not collapse onto one of them.
+                    stripped = self._strip_default_registry(entry)
+                    model = all_by_docker_image.get(stripped) or all_by_image_version.get((image_name, version))
                     if model and model["image_name"] not in seen_image_names:
                         result.append(model)
                         seen_image_names.add(model["image_name"])
                     elif model is None:
                         unmatched.append(entry)
+                    else:
+                        logger.warn(f"Filter entry skipped, its image name is already selected: {entry}")
                 else:
                     model = deduped_by_hf_name.get(entry)
                     if model and model["image_name"] not in seen_image_names:
@@ -453,11 +674,86 @@ class AimCatalogGenerator:
             for entry in sorted(unmatched):
                 logger.warn(f"Filter entry not found in API results: {entry}")
 
+            if not result:
+                # Image-ref entries match against all_models directly, so when nothing survived
+                # only bare HF model names can have been Ready before AIM_VERSION / dedup.
+                ready_hf_names = {m["model_name"] for m in all_models}
+                for entry in name_filter:
+                    if ":" not in entry and entry in ready_hf_names:
+                        self.filter_version_excluded.append(entry)
+                    else:
+                        self.filter_not_ready.append(entry)
+
             models = result
             logger.info(f"Name filter: kept {len(models)} models matching filter")
 
         logger.info(f"Discovered {len(models)} Ready AIMs from cluster API")
         return models
+
+    def _filter_removed_all_message(self):
+        """Explain why AIM_CATALOG_FILTER left nothing although the cluster has Ready AIMs."""
+        parts = []
+        if self.filter_not_ready:
+            reasons = self._unavailable_reasons(self.filter_not_ready)
+            detail = "; ".join(f"{e} ({reasons.get(e, 'no status reason available')})" for e in self.filter_not_ready)
+            parts.append(f"smoke models not Ready on this cluster: {detail}")
+        if self.filter_version_excluded:
+            version_filter = self._get_version_filter()
+            if version_filter and version_filter != "latest":
+                parts.append(
+                    f"Ready but removed by AIM_VERSION {version_filter}: {', '.join(self.filter_version_excluded)}"
+                )
+            else:
+                parts.append(
+                    f"Ready but superseded by default catalog deduplication: {', '.join(self.filter_version_excluded)}"
+                )
+        return (
+            f"AIM_CATALOG_FILTER matched none of the {self.ready_aim_count} Ready AIMs from the cluster API. "
+            + ". ".join(parts)
+            + ". Failing the suite so a filter that removed every model is not reported as a false green."
+        )
+
+    def _unavailable_reasons(self, entries):
+        """Best-effort map of filter entry to the status.conditions reason of its non-Ready AIM."""
+        try:
+            records = self._fetch_aim_records(None)
+            mapped = [(aim, self._map_aim_to_model(aim)) for aim in records]
+            reasons = {}
+            for entry in entries:
+                matches = self._match_unavailable_records(entry, mapped)
+                if not matches:
+                    continue
+                if len(matches) == 1:
+                    reasons[entry] = self._aim_failure_reason(matches[0][0])
+                else:
+                    ordered = sorted(matches, key=lambda pair: self._strip_default_registry(pair[1]["docker_image"]))
+                    reasons[entry] = "; ".join(
+                        f"{self._strip_default_registry(model['docker_image'])}: {self._aim_failure_reason(aim)}"
+                        for aim, model in ordered
+                    )
+            return reasons
+        except Exception as e:  # noqa: BLE001 -- the reason is a nicety; the suite fails either way
+            logger.warn(f"Could not look up why filtered AIMs are not Ready: {e}")
+            return {}
+
+    @staticmethod
+    def _aim_failure_reason(aim):
+        """Extract failing condition reasons or status fallback from an AIM record."""
+        conditions = aim.get("status", {}).get("conditions") or []
+        failing = [c.get("reason") for c in conditions if c.get("status") == "False" and c.get("reason")]
+        status_value = aim.get("status_value") or aim.get("status", {}).get("status")
+        return ", ".join(failing) or status_value or "unknown status"
+
+    def _match_unavailable_records(self, entry, mapped):
+        """Find matching AIM records for a filter entry, preferring exact image-ref matches over basename+version."""
+        if ":" in entry:
+            stripped = self._strip_default_registry(entry)
+            exact = [pair for pair in mapped if self._strip_default_registry(pair[1]["docker_image"]) == stripped]
+            if exact:
+                return exact
+            target_ref = self._parse_image_ref(entry)
+            return [pair for pair in mapped if (pair[1]["image_name"], pair[1]["version"]) == target_ref]
+        return [pair for pair in mapped if pair[1]["model_name"] == entry]
 
     def _map_aim_to_model(self, aim):
         """
@@ -500,6 +796,7 @@ class AimCatalogGenerator:
         version = self._extract_version(docker_image)
 
         return {
+            "no_supported_profiles": has_no_supported_profiles(status.get("conditions")),
             "model_name": model_name,
             "image_name": image_name,
             "docker_image": docker_image,
@@ -795,13 +1092,14 @@ class AimCatalogGenerator:
         #   --variable EXCLUDE_TAGS:...  The suite did get built, so it lands here.
         #
         # Short-circuit before the cluster API discovery below, so an opted-out run neither
-        # generates model-deploy tests nor hits the "no Ready AIMs" RuntimeError on clusters
-        # without them. Clearing the suite leaves it genuinely empty rather than reporting
-        # passing static tests for a catalog that was never exercised. Robot does not report
-        # that as a skipped suite: run as part of a directory, the cleared suite contributes
-        # nothing at all while the run stays green off its siblings; run as the sole
-        # datasource, Robot exits 252 ("suite contains no tests"). The workflow's executed-test
-        # assertion is what keeps the first case from passing as a green lane that ran nothing.
+        # generates model-deploy tests nor emits the discovery guard's failing test on
+        # clusters that hold no Ready AIMs. Clearing the suite leaves it genuinely empty
+        # rather than reporting passing static tests for a catalog that was never exercised.
+        # Robot does not report that as a skipped suite: run as part of a directory, the
+        # cleared suite contributes nothing at all while the run stays green off its
+        # siblings; run as the sole datasource, Robot exits 252 ("suite contains no tests").
+        # The workflow's executed-test assertion is what keeps the first case from passing
+        # as a green lane that ran nothing.
         #
         # The `aim-catalog` tag stamped on each *generated* test (see `common_tags`) plays no
         # part in either path. Generated tests are created here, in start_suite, after RF has
@@ -820,7 +1118,17 @@ class AimCatalogGenerator:
             # The authored BDD scenario is the executable specification for the
             # workflow's one-model path. Resolve it now so the scenario carries the
             # same model-derived tags as generated tests before variable filtering.
-            selected = self.resolve_ready_aim(selected_image)
+            #
+            # Guarded for the same reason the full-catalog discovery below is: a selector
+            # naming an image that is absent or not Ready raises out of start_suite, which
+            # Listener v3 downgrades to a listener error. The placeholder is still in the
+            # suite at this point and would remain its passing test, so the selected-model
+            # job would exit 0 having deployed nothing.
+            try:
+                selected = self.resolve_ready_aim(selected_image)
+            except Exception as e:
+                self._fail_discovery(data, f"AIM catalog discovery failed: {e}")
+                return
             try:
                 from robot.libraries.BuiltIn import BuiltIn  # noqa: PLC0415
 
@@ -838,6 +1146,8 @@ class AimCatalogGenerator:
                     continue
                 test.tags.add(f"model:{selected['image_name']}")
                 test.tags.add(f"gpus:{selected['gpu_count']}")
+                test.tags.add(f"requires-gpu-count:{selected['gpu_count']}")
+                test.tags.add(f"requires-gpu-unallocated:{selected['gpu_count']}")
                 version = self._extract_version(selected["docker_image"])
                 if version:
                     test.tags.add(f"version:{version}")
@@ -851,36 +1161,73 @@ class AimCatalogGenerator:
         # generated per-model tests and must not execute an unconfigured selector test.
         self._remove_tests_with_tag(data, "SELECTED_AIM_LIFECYCLE")
 
-        # Allow --variable AIM_CATALOG_FILTER and TEST_MODE to override constructor args.
+        # Resolve the optional AIM_CATALOG_FILTER override and discover models.
         # This lets arguments.txt carry a safe default listener while callers switch
         # sources via --variable instead of --listener.
-        catalog_source = self._get_variable(data, "AIM_CATALOG_FILTER")
-        if catalog_source:
-            logger.info(f"AIM_CATALOG_FILTER variable overrides constructor: {catalog_source}")
-            if catalog_source.lower() not in ("api", "none"):
-                self.name_filter = self._load_model_names(catalog_source)
-                logger.info(f"Loaded {len(self.name_filter)} model names from {catalog_source}")
-            else:
-                self.name_filter = None
-
+        #
+        # Both the filter load (a missing .txt raises FileNotFoundError; one that names no
+        # models at all raises ValueError) and the API discovery can fail. A raise here is
+        # only logged as a Listener v3 error — the passing placeholder test would remain the
+        # suite's sole test and the job would exit 0 (false green). Wrap both so any failure
+        # becomes a real failing test.
         test_mode_var = self._get_variable(data, "TEST_MODE")
         if test_mode_var:
             self.test_mode = test_mode_var
 
-        # Discover models from API (with optional name filter)
         logger.info("Discovering AIMs from cluster API...")
-        self.models = self._load_models_from_api(name_filter=self.name_filter)
+        try:
+            catalog_source = self._get_variable(data, "AIM_CATALOG_FILTER")
+            if catalog_source:
+                logger.info(f"AIM_CATALOG_FILTER variable overrides constructor: {catalog_source}")
+                if catalog_source.lower() not in ("api", "none"):
+                    self.name_filter = self._load_model_names(catalog_source)
+                    logger.info(f"Loaded {len(self.name_filter)} model names from {catalog_source}")
+                else:
+                    self.name_filter = None
+
+            self.models = self._load_models_from_api(name_filter=self.name_filter)
+        except Exception as e:
+            self._fail_discovery(data, f"AIM catalog discovery failed: {e}")
+            return
+
+        if not self.models and self.name_filter and self.ready_aim_count:
+            self._fail_discovery(data, self._filter_removed_all_message())
+            return
+
         if not self.models:
-            raise RuntimeError(
-                "No Ready AIMs discovered from cluster API. Ensure the cluster has AIM models with Ready status."
+            self._fail_discovery(
+                data,
+                "AIM catalog discovery returned 0 Ready AIMs from the cluster API. "
+                "The catalog suite has nothing to test — failing the suite so an "
+                "empty or failed discovery is not reported as a false green.",
             )
+            return
 
         logger.info(f"Generating test cases for {len(self.models)} AIM models")
 
         # Compute max GPU count across discovered models so the project quota
         # can be set once to cover the largest model being tested.
         # Quota is a minimum guarantee — other workloads get preempted.
-        max_gpu_count = max((m["gpu_count"] for m in self.models), default=1)
+        # A failure here must fail the suite like discovery does: an exception out of a Listener v3
+        # start_suite is only logged, and the placeholder test would then pass (false green).
+        try:
+            import HardwareRequirements  # noqa: PLC0415 -- on Robot's pythonpath, not the library's own
+
+            # Only models the cluster can host count: the hardware filter drops the rest, and a quota
+            # sized for a model that will not run would starve the ones that do.
+            max_gpu_count = max(
+                (
+                    m["gpu_count"]
+                    for m in self.models
+                    if HardwareRequirements.can_run(
+                        [f"requires-gpu-count:{m['gpu_count']}", f"requires-gpu-unallocated:{m['gpu_count']}"]
+                    )
+                ),
+                default=1,
+            )
+        except (Exception, SystemExit) as e:  # the hardware check stops a run with SystemExit by design
+            self._fail_discovery(data, f"AIM catalog hardware check failed: {e}")
+            return
         logger.info(f"Max GPU count across catalog: {max_gpu_count}")
 
         # Set as suite variable for use in deploy template
@@ -898,6 +1245,42 @@ class AimCatalogGenerator:
         self._remove_tests_with_tag(data, "DYNAMIC_TEST_PLACEHOLDER")
 
         self._apply_tag_filters(data)
+
+    def _fail_discovery(self, data, message):
+        """Replace the suite's tests with a single failing guard test.
+
+        A raised exception in a Listener v3 ``start_suite`` is only logged as a
+        listener error; the static placeholder test still runs and passes, so an
+        empty or failed discovery would exit 0 (false green). Emitting a real
+        failing test makes Robot mark the suite failed and the run exit non-zero.
+        """
+        logger.warn(message)
+        for test in list(data.tests):
+            data.tests.remove(test)
+        guard = data.tests.create(
+            name=AIM_CATALOG_DISCOVERY_TEST_NAME,
+            tags=["aim-catalog", "discovery"],
+        )
+        guard.doc = "Fails when the AIM catalog cannot be discovered for this run."
+        escaped = re.sub(r"([$%@&])\{", r"\\\1{", message.replace("\\", "\\\\"))
+        guard.body.create_keyword(name="Fail", args=[escaped])
+
+    def log_message(self, message):
+        """Listener v3 hook: redact credentials from a log message before it is
+        written to output.xml / log.html.
+
+        RequestsLibrary logs full request and session headers — including the
+        Authorization bearer token — at INFO. Mutating the message here scrubs the
+        token from the persisted artifacts. This applies to the whole run, not just
+        the aim_catalog suite, since the listener is registered globally.
+        """
+        try:
+            message.message = redact_sensitive(message.message)
+        except AttributeError:
+            pass
+
+    # Framework-level messages flow through `message`; redact those too.
+    message = log_message
 
     def _get_variable(self, suite_data, var_name):
         """
@@ -950,9 +1333,49 @@ class AimCatalogGenerator:
         - Metrics test (full mode)
         - Undeploy test
         """
+        # Every model's tests share one suite, and Robot results reject two tests with the same name there. Names stay
+        # as short as uniqueness allows, so a model whose display name is unique keeps its usual test names: two images
+        # sharing a display name also name the image, several versions of one image (a version range) the version, and
+        # the same image and version published under different orgs the full image reference.
+        # The deploy test deploys a model by its image reference alone, so two records with one reference are the same
+        # model: test it once rather than twice under two names that the report could not tell apart.
+        unique: dict[str, dict] = {}
+        for model in self.models:
+            ref = self._strip_default_registry(model["docker_image"])
+            if ref in unique:
+                logger.warn(
+                    f"AIM catalog records {unique[ref]['model_name']!r} and {model['model_name']!r} share the image {ref}; "
+                    "testing it once"
+                )
+                continue
+            unique[ref] = model
+        self.models = list(unique.values())
+        names = [m["model_name"] for m in self.models]
+        images = [(m["model_name"], m["image_name"]) for m in self.models]
+        versions = [(m["model_name"], m["image_name"], m.get("version")) for m in self.models]
+        # Results identify a model by its image and version; models that share both, whatever their display names,
+        # are told apart there only by an image:<reference> tag, which leaves their test names untouched.
+        image_versions = [(m["image_name"], m.get("version")) for m in self.models]
         for model in self.models:
             model_name = model["model_name"]
             image_name = model["image_name"]
+            test_model = model_name
+            image_ref = ""
+            shared_image = images.count((model_name, image_name)) > 1
+            # A model with no version tag (a digest reference, kept when the version filter cannot be parsed) has only its
+            # full reference to tell it apart from another copy of its image.
+            if versions.count((model_name, image_name, model.get("version"))) > 1 or (
+                shared_image and not model.get("version")
+            ):
+                image_ref = self._strip_default_registry(model["docker_image"])
+                test_model = f"{model_name} ({image_ref})"
+            elif shared_image:
+                test_model = f"{model_name} ({image_name}:{model['version']})"
+            elif names.count(model_name) > 1:
+                test_model = f"{model_name} ({image_name})"
+            if image_versions.count((image_name, model.get("version"))) > 1:
+                image_ref = self._strip_default_registry(model["docker_image"])
+            model = {**model, "test_model": test_model}
             gpu_count = model["gpu_count"]
             requires_hf_token = model["requires_hf_token"]
 
@@ -964,11 +1387,20 @@ class AimCatalogGenerator:
             common_tags = [
                 f"model:{image_name}",
                 f"gpus:{gpu_count}",
+                # Hardware premise, so the HardwareRequirements listener (registered after this
+                # one) drops the model's tests on a cluster whose nodes are too small for it.
+                f"requires-gpu-count:{gpu_count}",
+                # The suite creates a project whose quota the API refuses without this many unallocated GPUs.
+                f"requires-gpu-unallocated:{gpu_count}",
                 "aim-catalog",
             ]
 
             if version:
                 common_tags.append(f"version:{version}")
+
+            if image_ref:
+                # Tells apart, in results, the same image and version published under different orgs.
+                common_tags.append(f"image:{image_ref}")
 
             if requires_hf_token:
                 common_tags.append("requires-hf-token")
@@ -990,13 +1422,16 @@ class AimCatalogGenerator:
             # 5. Undeploy test
             self._create_undeploy_test(suite, model, common_tags)
 
+    def _generated_test_name(self, template, model_name):
+        return template.format(model=model_name)
+
     def _create_deploy_test(self, suite, model, common_tags):
         """Create deployment test case for a model."""
         model_name = model["model_name"]
         image_name = model["image_name"]
 
         tc = suite.tests.create(
-            name=f"Deploy {model_name}",
+            name=self._generated_test_name(AIM_CATALOG_TEST_NAMES_BY_ROLE["deploy"], model["test_model"]),
             tags=common_tags + ["deploy", "deployment"],
             timeout=self.TEST_TIMEOUT,
         )
@@ -1016,7 +1451,7 @@ class AimCatalogGenerator:
         image_name = model["image_name"]
 
         tc = suite.tests.create(
-            name=f"Verify {model_name} reaches Running state",
+            name=self._generated_test_name(AIM_CATALOG_TEST_NAMES_BY_ROLE["running_state"], model["test_model"]),
             tags=common_tags + ["deploy", "status"],
             timeout=self.TEST_TIMEOUT,
         )
@@ -1034,7 +1469,7 @@ class AimCatalogGenerator:
         image_name = model["image_name"]
 
         tc = suite.tests.create(
-            name=f"Run inference with {model_name}",
+            name=self._generated_test_name(AIM_CATALOG_TEST_NAMES_BY_ROLE["inference"], model["test_model"]),
             tags=common_tags + ["inference", "external"],
             timeout=self.TEST_TIMEOUT,
         )
@@ -1052,7 +1487,7 @@ class AimCatalogGenerator:
         image_name = model["image_name"]
 
         tc = suite.tests.create(
-            name=f"Verify metrics for {model_name}",
+            name=self._generated_test_name(AIM_CATALOG_TEST_NAMES_BY_ROLE["metrics"], model["test_model"]),
             tags=common_tags + ["metrics", "analytics"],
             timeout=self.TEST_TIMEOUT,
         )
@@ -1070,7 +1505,7 @@ class AimCatalogGenerator:
         image_name = model["image_name"]
 
         tc = suite.tests.create(
-            name=f"Undeploy {model_name}",
+            name=self._generated_test_name(AIM_CATALOG_TEST_NAMES_BY_ROLE["undeploy"], model["test_model"]),
             tags=common_tags + ["undeploy", "cleanup"],
             timeout=self.TEST_TIMEOUT,
         )

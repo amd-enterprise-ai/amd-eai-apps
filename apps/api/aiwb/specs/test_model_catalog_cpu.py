@@ -18,7 +18,10 @@ from ModelCatalog import get_smallest_cpu_servable_aim, get_smallest_deployable_
 
 
 def _aim(aim_id: str, resource_name: str, status: str = "Ready") -> dict:
-    return {"metadata": {"name": resource_name}, "status": {"aimId": aim_id, "status": status}}
+    return {
+        "metadata": {"name": resource_name},
+        "status": {"aimId": aim_id, "status": status, "imageMetadata": {"model": {"tags": ["chat"]}}},
+    }
 
 
 def _profile(
@@ -233,3 +236,32 @@ def test_cpu_servable_picks_smallest_by_params_when_counts_tie():
         "gemma-cpu",
         "EPYC_ZEN4",
     )
+
+
+def test_generic_cpu_profile_is_selectable_when_collector_restriction_is_dropped():
+    aims = [_aim("org/Small-3B", "cpu-aim")]
+    profiles = [_profile("org/Small-3B", "cpu", 8, name="generic", accelerator_model="CPU")]
+    assert get_smallest_cpu_servable_aim(aims, profiles, collector_only=False)[:2] == ("cpu-aim", "generic")
+    with pytest.raises(ValueError):
+        get_smallest_cpu_servable_aim(aims, profiles)
+
+
+def test_cpu_servable_error_does_not_blame_epyc_when_the_restriction_is_off():
+    aims = [_aim("org/Gpu-3B", "gpu-aim")]
+    profiles = [_profile("org/Gpu-3B", accelerator_type="gpu", accelerator_count=1)]
+    with pytest.raises(ValueError, match="No Ready profile with acceleratorType=cpu") as excinfo:
+        get_smallest_cpu_servable_aim(aims, profiles, collector_only=False)
+    assert "EPYC" not in str(excinfo.value)
+
+
+def test_cpu_servable_require_chat_skips_a_smaller_transcription_only_model():
+    asr = _aim("org/Asr-0.6B", "asr")
+    asr["status"]["imageMetadata"] = {"model": {"tags": ["automatic-speech-recognition"]}}
+    chat = _aim("org/Chat-3B", "chat")
+    chat["status"]["imageMetadata"] = {"model": {"tags": ["chat"]}}
+    profiles = [
+        _profile("org/Asr-0.6B", accelerator_type="cpu", accelerator_count=0, accelerator_model="CPU", name="asr-p"),
+        _profile("org/Chat-3B", accelerator_type="cpu", accelerator_count=0, accelerator_model="CPU", name="chat-p"),
+    ]
+    assert get_smallest_cpu_servable_aim([asr, chat], profiles, collector_only=False)[0] == "asr"
+    assert get_smallest_cpu_servable_aim([asr, chat], profiles, collector_only=False, require_chat=True)[0] == "chat"

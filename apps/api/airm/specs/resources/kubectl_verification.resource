@@ -8,6 +8,7 @@ Documentation       Kubectl-based verification keywords for Kubernetes resources
 ...                 were actually created and have the expected status.
 ...                 This is the lowest layer - direct kubectl commands.
 Library             Process
+Library             ../libraries/ProjectDeletion.py
 Library             Collections
 Library             String
 Library             BuiltIn
@@ -39,6 +40,18 @@ Namespace should not exist in cluster
     Wait Until Keyword Succeeds    2 min    2 sec
     ...    Verify namespace does not exist    ${namespace}
 
+Cluster queue should not exist
+    [Documentation]    Passes once the named Kueue ClusterQueue has stayed gone for the settle window, because the
+    ...    queue operator can re-create it after its namespace is deleted.
+    [Arguments]    ${queue}
+
+    Cluster Queue Should Settle Absent    ${queue}
+
+Queue configuration should be ready in cluster
+    [Documentation]    Passes once the Kaiwo queue configuration has stayed READY for the settle window; a leftover queue turns it FAILED.
+
+    Queue Configuration Should Settle Ready
+
 Verify namespace does not exist
     [Documentation]    Helper keyword to verify namespace doesn't exist (used with polling)
     [Arguments]    ${namespace}
@@ -47,10 +60,13 @@ Verify namespace does not exist
     ${result}=    Run Process    kubectl    get    namespace    ${namespace}
     ...    stdout=DEVNULL    stderr=PIPE
 
-    # values=False because the bare comparison Robot appends ("0 == 0") says nothing to a reader:
-    # the number is a kubectl exit code, and rc 0 simply means the namespace was still found.
+    # Only a NotFound answer for this namespace proves deletion: any other failure
+    # (expired TLS, auth, network, or an unrelated NotFound) must fail the poll.
     Should Not Be Equal As Integers    ${result.rc}    0
-    ...    msg=Namespace ${namespace} still exists in cluster (kubectl get returned rc=${result.rc})
+    ...    msg=Namespace ${namespace} still exists in cluster
+    ...    values=False
+    Should Contain    ${result.stderr}    namespaces "${namespace}" not found
+    ...    msg=Cannot confirm namespace ${namespace} is deleted, kubectl failed with: ${result.stderr}
     ...    values=False
     Log    Namespace ${namespace} does not exist in cluster (verified)    INFO
 

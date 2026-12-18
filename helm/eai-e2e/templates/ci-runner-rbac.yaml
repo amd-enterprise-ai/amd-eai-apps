@@ -1,0 +1,1862 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+
+{{- if .Values.ciRunner.enabled }}
+{{- /* The test user as the cluster names it, under both OIDC prefix spellings the chart binds. */}}
+{{- $testUser := include "eai-e2e.username" . }}
+{{- $testUserNames := list (printf "oidc%s" $testUser) (printf "oidc:%s" $testUser) | toJson }}
+{{- /* The namespace each of the test user's Roles belongs in. */}}
+{{- $testUserRoleNamespaces := dict "e2e-dependency-outage-provider" .Values.disruptiveTests.identityProviderNamespace "e2e-dependency-outage-api" .Values.disruptiveTests.apiNamespace "e2e-startup-aiwb-api" .Values.disruptiveTests.aiwbApiNamespace | toJson }}
+{{- /* The rules of each test-user role exactly as aim-test-rbac.yaml renders them, the disruptive Roles only
+       when disruptiveTests.enabled, with every field present so the policies can compare them. */}}
+{{- $testUserRules := dict }}
+{{- range (include (print $.Template.BasePath "/aim-test-rbac.yaml") . | splitList "\n---\n") }}
+{{- $role := fromYaml . }}
+{{- if and $role (has $role.kind (list "Role" "ClusterRole")) }}
+{{- $rules := list }}
+{{- range $role.rules }}
+{{- $rules = append $rules (dict "apiGroups" (.apiGroups | default list) "resources" (.resources | default list) "verbs" .verbs "resourceNames" (.resourceNames | default list)) }}
+{{- end }}
+{{- $_ := set $testUserRules $role.metadata.name $rules }}
+{{- end }}
+{{- end }}
+{{- $testUserRules = $testUserRules | toJson }}
+{{- $rulesAsRendered := printf "object.?rules.orValue([]).all(r, !has(r.nonResourceURLs) && (object.metadata.name in %[1]s ? %[1]s[object.metadata.name] : []).exists(e, r.?apiGroups.orValue([]) == e.apiGroups && r.?resources.orValue([]) == e.resources && r.verbs == e.verbs && r.?resourceNames.orValue([]) == e.resourceNames))" $testUserRules }}
+# The identity the E2E workflows drive the cluster as, in place of a cluster-admin certificate. Every rule below names its resources and verbs;
+# none is a wildcard.
+#
+# It holds neither `escalate` nor `bind`. The workflows still create RBAC — the e2e-aim-test-author
+# ClusterRole, the disruptive-suite Roles and the cluster-forge watchdog's Roles — and Kubernetes
+# lets an identity without those verbs create a role only when it already holds every rule the role
+# grants. So each of those roles' rules is covered here, and widening one of them means widening
+# this identity too; tooling/test_eai_e2e_ci_runner_rbac.py fails until both agree. The same holds
+# for the lane-evidence collector's RBAC, which every lane applies.
+#
+# Namespace and Service values (teamMember.namespace, disruptiveTests.*) must match what the
+# workflows act on: the E2E_IDENTITY_PROVIDER_*, E2E_AIRM_API_NAMESPACE and E2E_AIWB_API_NAMESPACE
+# repository variables, which default to the same values as this chart.
+#
+# Not rendered by setup_e2e_prerequisites.py, which applies only the templates it names: the CI
+# identity cannot reconcile its own grants. A cluster administrator applies this template, then
+# mints the kubeconfig from the token Secret below; see helm/INSTALL.md.
+#
+# Least privilege, not a security boundary against the workflows themselves: patching the
+# cluster-forge Application is what the cluster-forge override does, and an Argo CD Application can
+# deploy anything. What this removes is the ability to write to everything else directly. The
+# admission policies at the end confine the writes RBAC cannot name, including the RBAC this identity
+# creates, so it cannot hand its grants to an account no policy matches.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ .Values.ciRunner.name }}
+  namespace: e2e-test-runner
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+---
+# A long-lived token for the kubeconfig held in the CI secret. Revoke by deleting this Secret.
+apiVersion: v1
+kind: Secret
+type: kubernetes.io/service-account-token
+metadata:
+  name: {{ .Values.ciRunner.name }}-token
+  namespace: e2e-test-runner
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+  annotations:
+    kubernetes.io/service-account.name: {{ .Values.ciRunner.name }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ .Values.ciRunner.name }}
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+rules:
+  # Read-only observation across the cluster: the health gate, the stuck-workload evidence and the
+  # pod samplers look in every namespace, and some namespaces (project namespaces, the GPU
+  # exporter's, the metrics backend's) are only known at run time. Secrets are not here.
+  - apiGroups: [""]
+    resources: [namespaces, nodes, pods, services, endpoints, events, persistentvolumeclaims]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [pods/log]
+    verbs: [get]
+  # GET-only HTTP through the API server to the AIRM/AIWB APIs, the issuer and the metrics backend.
+  # A POST through the proxy would need `create`.
+  - apiGroups: [""]
+    resources: [services/proxy]
+    verbs: [get]
+  - apiGroups: [apps]
+    resources: [deployments, replicasets]
+    verbs: [get, list, watch]
+  # The slot-start reset recognises a GitHub runner on its controller's pod template, wherever it runs.
+  - apiGroups: [apps]
+    resources: [statefulsets]
+    verbs: [get, list]
+  # The restore of a GitHub runner pool creates again the autoscaler the slot-start reset removed from it,
+  # only in a project namespace (see the runner-autoscalers-in-projects-only policy).
+  - apiGroups: [autoscaling]
+    resources: [horizontalpodautoscalers]
+    verbs: [get, list, create]
+  - apiGroups: [keda.sh]
+    resources: [scaledobjects]
+    verbs: [get, create]
+  - apiGroups: [apps]
+    resources: [daemonsets]
+    verbs: [get, list]
+  - apiGroups: [""]
+    resources: [persistentvolumes]
+    verbs: [get, list]
+  - apiGroups: [batch]
+    resources: [jobs]
+    verbs: [get, list, watch]
+  - apiGroups: [batch]
+    resources: [cronjobs]
+    verbs: [get, list]
+  - apiGroups: [discovery.k8s.io]
+    resources: [endpointslices]
+    verbs: [list]
+  - apiGroups: [argoproj.io]
+    resources: [applications]
+    verbs: [get, list, watch]
+  - apiGroups: [apiextensions.k8s.io]
+    resources: [customresourcedefinitions]
+    verbs: [get, list]
+  - apiGroups: [storage.k8s.io]
+    resources: [storageclasses, csidrivers, csinodes]
+    verbs: [get, list]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [list]
+  - apiGroups: [longhorn.io]
+    resources: [volumes, nodes]
+    verbs: [get, list]
+  - apiGroups: [external-secrets.io]
+    resources: [externalsecrets]
+    verbs: [get, list]
+  - apiGroups: [external-secrets.io]
+    resources: [clustersecretstores]
+    verbs: [get]
+  - apiGroups: [kueue.x-k8s.io]
+    resources: [clusterqueues, localqueues, workloads]
+    verbs: [get, list, watch]
+  - apiGroups: [kaiwo.silogen.ai]
+    resources: [kaiwoqueueconfigs]
+    verbs: [get, list]
+  # The health gate's repairs, each confined by an admission policy below to what the repair touches:
+  # the storage probe's namespace, claim, pod and volume, and the namespaces, queue entries and
+  # volumes of finished CI runs. RBAC cannot name these by prefix or by owner, so the policies do.
+  - apiGroups: [""]
+    resources: [namespaces]
+    verbs: [create, delete]
+  - apiGroups: [""]
+    resources: [persistentvolumeclaims, pods]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [persistentvolumes]
+    verbs: [delete]
+  - apiGroups: [kaiwo.silogen.ai]
+    resources: [kaiwoqueueconfigs]
+    resourceNames: [kaiwo]
+    verbs: [patch]
+  # The slot-start reset frees the GPUs and the project namespaces for a run: it scales controllers to zero,
+  # deletes any other owner of a workload in the way, and ends pods with a short grace period; the GitHub
+  # runner restore scales the runners back. Only the kinds listed can be reset; any other owner in the way
+  # is refused and fails the reset. The reset-in-projects-only and pod-delete-own-only policies keep all of
+  # it to project namespaces.
+  - apiGroups: [apps]
+    resources: [deployments/scale, statefulsets/scale, replicasets/scale]
+    verbs: [get, patch, update]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [delete]
+  - apiGroups: [apps]
+    resources: [daemonsets]
+    verbs: [delete]
+  - apiGroups: [batch]
+    resources: [jobs, cronjobs]
+    verbs: [delete]
+  - apiGroups: [kueue.x-k8s.io]
+    resources: [workloads]
+    verbs: [delete]
+  - apiGroups: [autoscaling]
+    resources: [horizontalpodautoscalers]
+    verbs: [delete]
+  - apiGroups: [keda.sh]
+    resources: [scaledobjects]
+    verbs: [delete]
+  - apiGroups: [aim.eai.amd.com]
+    resources: [aimprofilecaches]
+    verbs: [delete]
+  # An AIM service runs its model through a KServe InferenceService, which the reset reads on the way up
+  # the owner chain, and deletes when nothing above it remains.
+  - apiGroups: [serving.kserve.io]
+    resources: [inferenceservices]
+    verbs: [get, delete]
+  - apiGroups: [gateway.networking.k8s.io]
+    resources: [gateways, httproutes, grpcroutes]
+    verbs: [get, list]
+  - apiGroups: [gateway.envoyproxy.io]
+    resources: [securitypolicies]
+    verbs: [list]
+  - apiGroups: [aigateway.envoyproxy.io]
+    resources: [aigatewayroutes]
+    verbs: [list]
+  - apiGroups: [aim.eai.amd.com]
+    resources: [aimclustermodels, aimclusterprofiles, aimclusterruntimeconfigs, aimprofilecaches, aimprofiles]
+    verbs: [get, list, watch]
+  # The AIM authoring the e2e-aim-test-author ClusterRole grants the test user, held here so this
+  # identity can create that ClusterRole. The health gate also asks whether aimartifacts can be
+  # created, as itself, and reports the cluster unhealthy when the answer is no.
+  - apiGroups: [aim.eai.amd.com]
+    resources: [aimartifacts]
+    verbs: [get, list, create, patch, delete]
+  - apiGroups: [aim.eai.amd.com]
+    resources: [aimmodels, aimservices]
+    verbs: [get, list, watch, create, patch, delete]
+  - apiGroups: [aim.eai.amd.com]
+    resources: [aimmodels/status]
+    verbs: [get, patch]
+  # The access reviews the e2e-aim-test-author ClusterRole grants the test user. A review reports an
+  # authorization decision and changes nothing.
+  - apiGroups: [authorization.k8s.io]
+    resources: [subjectaccessreviews]
+    verbs: [create]
+  # Reconcile the test user's ClusterRole and binding. `create` cannot be confined by name; without
+  # escalate/bind it can only create roles whose rules this identity already holds.
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [clusterroles, clusterrolebindings]
+    verbs: [create]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [clusterroles, clusterrolebindings]
+    resourceNames: [e2e-aim-test-author]
+    verbs: [get, patch, update, delete]
+  # The lane-evidence collector's read-only ClusterRole and its binding, applied by every lane.
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [clusterroles, clusterrolebindings]
+    resourceNames: [e2e-lane-evidence-reader]
+    verbs: [get, patch]
+  # The prerequisite setup revokes leftover disruptive-suite grants by label in every namespace;
+  # the delete itself is granted only where those Roles live.
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [roles, rolebindings]
+    verbs: [get, list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ .Values.ciRunner.name }}
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ .Values.ciRunner.name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Values.ciRunner.name }}
+    namespace: e2e-test-runner
+---
+# The cross-run cluster lock. `create` cannot be confined by name; the lock is created on first use.
+# The slot schedule is read before the lock is taken and is never written by a run. The GitHub runner record
+# is written by the slot-start reset and deleted by the restore once the runners are back.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ .Values.ciRunner.name }}-lock
+  namespace: default
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+    e2e.silogen.ai/ci-runner: "true"
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [e2e-cluster-lock]
+    verbs: [get, update, patch]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [e2e-github-runner-restore]
+    verbs: [get, update, patch, delete]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [{{ .Values.ciRunner.slotSchedule | quote }}]
+    verbs: [get]
+---
+{{ include "eai-e2e.ciRunnerRoleBinding" (list . "lock" "default") }}
+---
+# The suites run in a pod here: started, followed, harvested with `kubectl cp`, and reaped. The
+# runner's Keycloak config, ExternalSecrets and per-pod passthrough Secrets live here too, and so do
+# the lane-evidence collector's ServiceAccount, Role, binding, volumes and pods. `create` cannot be
+# confined by name; updating the collector's RBAC is.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ .Values.ciRunner.name }}-runner
+  namespace: e2e-test-runner
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+    e2e.silogen.ai/ci-runner: "true"
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [create, patch, delete]
+  - apiGroups: [""]
+    resources: [pods/exec]
+    verbs: [create]
+  # The health check's in-cluster gateway probe runs in a pod of its own here and reads its answer
+  # over attach.
+  - apiGroups: [""]
+    resources: [pods/attach]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [configmaps, secrets]
+    verbs: [get, list, create, patch, delete]
+  - apiGroups: [external-secrets.io]
+    resources: [externalsecrets]
+    verbs: [create, patch]
+  - apiGroups: [""]
+    resources: [persistentvolumeclaims]
+    verbs: [create, patch, delete]
+  - apiGroups: [""]
+    resources: [serviceaccounts]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [serviceaccounts]
+    resourceNames: [lane-evidence]
+    verbs: [get, patch]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [roles, rolebindings]
+    verbs: [create]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [roles, rolebindings]
+    resourceNames: [lane-evidence-runner-results]
+    verbs: [get, patch]
+---
+{{ include "eai-e2e.ciRunnerRoleBinding" (list . "runner" "e2e-test-runner") }}
+---
+# The image pull Secret, the cluster-forge watchdog's Role and the health gate's AIRM API access, in a
+# namespace the workflows name literally.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ .Values.ciRunner.name }}-airm
+  namespace: airm
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+    e2e.silogen.ai/ci-runner: "true"
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [regcred]
+    verbs: [get, patch]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [roles, rolebindings]
+    verbs: [create, patch, delete]
+  # The health gate reaches the AIRM API through a port-forward to list and delete finished runs'
+  # projects.
+  - apiGroups: [""]
+    resources: [pods/portforward]
+    verbs: [create]
+---
+{{ include "eai-e2e.ciRunnerRoleBinding" (list . "airm" "airm") }}
+---
+# The team-member provisioning Job, its ConfigMap and the grant-check pod, wherever the provisioning
+# Job lives: the prerequisite setup adopts that namespace from the Job it finds. The pod-delete
+# admission policy below confines the delete to the grant-check pods, so the AIRM API pods that may
+# share this namespace stay out of reach.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ .Values.ciRunner.name }}-team-member
+  namespace: {{ .Values.teamMember.namespace | quote }}
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+    e2e.silogen.ai/ci-runner: "true"
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [get, create, patch]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [create, delete]
+  - apiGroups: [""]
+    resources: [pods/attach]
+    verbs: [create]
+  - apiGroups: [batch]
+    resources: [jobs]
+    verbs: [create, patch, delete]
+---
+{{ include "eai-e2e.ciRunnerRoleBinding" (list . "team-member" .Values.teamMember.namespace) }}
+---
+# The image pull Secret and the watchdog's Role.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ .Values.ciRunner.name }}-aiwb
+  namespace: aiwb
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+    e2e.silogen.ai/ci-runner: "true"
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [regcred]
+    verbs: [get, patch]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [roles, rolebindings]
+    verbs: [create, patch, delete]
+---
+{{ include "eai-e2e.ciRunnerRoleBinding" (list . "aiwb" "aiwb") }}
+---
+{{- if .Values.ciRunner.optionalNamespaces.aimSystem }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ .Values.ciRunner.name }}-aim
+  namespace: aim-system
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+    e2e.silogen.ai/ci-runner: "true"
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [regcred]
+    verbs: [get, patch]
+---
+{{ include "eai-e2e.ciRunnerRoleBinding" (list . "aim" "aim-system") }}
+---
+{{- end }}
+# The cluster-forge override and the service-image patches: the Applications they patch, the Argo CD
+# repository credential, the override snapshot and its watchdog (ServiceAccount, Role, Job).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ .Values.ciRunner.name }}-argocd
+  namespace: argocd
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+    e2e.silogen.ai/ci-runner: "true"
+rules:
+  - apiGroups: [argoproj.io]
+    resources: [applications]
+    resourceNames: [cluster-forge, airm, aiwb, keycloak]
+    verbs: [patch]
+  - apiGroups: [""]
+    resources: [configmaps, secrets, serviceaccounts]
+    verbs: [get, list, create, patch, delete]
+  - apiGroups: [batch]
+    resources: [jobs]
+    verbs: [create, patch, delete]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [roles, rolebindings]
+    verbs: [create, patch, delete]
+---
+{{ include "eai-e2e.ciRunnerRoleBinding" (list . "argocd" "argocd") }}
+---
+# The port-forward the prerequisite setup falls back to when the identity provider is not reachable
+# directly, and the repair of its Service when a dead disruptive run left it cut off. Every e2e-tests.yml
+# run, disruptive or not, recovers an expired identity-provider pause before it authenticates, so the
+# repair cannot wait for disruptiveTests.enabled. The service-repair-only admission policy below confines
+# this patch to removing the outage marker from a Service that already carries it: a Service update
+# by this identity can end an outage, never start one. That also makes it the only Service patch this identity needs: the disruptive suite
+# cuts the Service as the test user, and the grant the identity must hold to create that user's Role is
+# this same rule.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ .Values.ciRunner.name }}-identity-provider
+  namespace: {{ .Values.disruptiveTests.identityProviderNamespace | quote }}
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+    e2e.silogen.ai/ci-runner: "true"
+rules:
+  - apiGroups: [""]
+    resources: [pods/portforward]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [services]
+    resourceNames: [{{ .Values.disruptiveTests.identityProviderService | quote }}]
+    verbs: [patch]
+---
+{{ include "eai-e2e.ciRunnerRoleBinding" (list . "identity-provider" .Values.disruptiveTests.identityProviderNamespace) }}
+---
+# What the disruptive-suite Roles grant the test user, so this identity may create them. Kept apart
+# from the literal-namespace Roles above: these namespaces are values, so their Roles and bindings get
+# their own names.
+#
+# The pod deletes in these Roles are rendered only with disruptiveTests.enabled, exactly like the grants they mirror:
+# restarting an API is acceptable only on a cluster a run owns. The identity itself never restarts one —
+# the pod-delete admission policy below keeps its deletes to its own pods — it holds the rule only to
+# create the test user's Role. The roles/rolebindings rule stays unconditional, because every run
+# without the disruptive suites deletes the grants an earlier one left behind.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ .Values.ciRunner.name }}-disruptive-provider
+  namespace: {{ .Values.disruptiveTests.identityProviderNamespace | quote }}
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+    e2e.silogen.ai/ci-runner: "true"
+rules:
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [roles, rolebindings]
+    verbs: [create, patch, delete]
+---
+{{ include "eai-e2e.ciRunnerRoleBinding" (list . "disruptive-provider" .Values.disruptiveTests.identityProviderNamespace) }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ .Values.ciRunner.name }}-disruptive-api
+  namespace: {{ .Values.disruptiveTests.apiNamespace | quote }}
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+    e2e.silogen.ai/ci-runner: "true"
+rules:
+  {{- if .Values.disruptiveTests.enabled }}
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [delete]
+  {{- end }}
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [roles, rolebindings]
+    verbs: [create, patch, delete]
+---
+{{ include "eai-e2e.ciRunnerRoleBinding" (list . "disruptive-api" .Values.disruptiveTests.apiNamespace) }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ .Values.ciRunner.name }}-disruptive-aiwb
+  namespace: {{ .Values.disruptiveTests.aiwbApiNamespace | quote }}
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+    e2e.silogen.ai/ci-runner: "true"
+rules:
+  {{- if .Values.disruptiveTests.enabled }}
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [delete]
+  {{- end }}
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [roles, rolebindings]
+    verbs: [create, patch, delete]
+---
+{{ include "eai-e2e.ciRunnerRoleBinding" (list . "disruptive-aiwb" .Values.disruptiveTests.aiwbApiNamespace) }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ .Values.ciRunner.name }}-kube-system
+  namespace: kube-system
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+    e2e.silogen.ai/ci-runner: "true"
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [cilium-config]
+    verbs: [get]
+---
+{{ include "eai-e2e.ciRunnerRoleBinding" (list . "kube-system" "kube-system") }}
+---
+{{- if .Values.ciRunner.optionalNamespaces.seaweedfs }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ .Values.ciRunner.name }}-storage
+  namespace: seaweedfs-instance
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+    e2e.silogen.ai/ci-runner: "true"
+rules:
+  # The health check asks the masters for their raft leader; the repair restarts the masters, filers
+  # and S3 gateways when they have none (the pod-delete policy below keeps it to those).
+  - apiGroups: [""]
+    resources: [pods/exec]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [delete]
+---
+{{ include "eai-e2e.ciRunnerRoleBinding" (list . "storage" "seaweedfs-instance") }}
+---
+{{- end }}
+{{- if .Values.ciRunner.optionalNamespaces.longhorn }}
+# The Longhorn repair: restarting components that are not Ready and share-managers stuck on a finished
+# run's volume, and deleting finished runs' and the storage probe's volumes. The pod-delete and
+# volume-delete policies below confine both.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ .Values.ciRunner.name }}-longhorn
+  namespace: longhorn
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+    e2e.silogen.ai/ci-runner: "true"
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [delete]
+  - apiGroups: [longhorn.io]
+    resources: [volumes]
+    verbs: [delete]
+---
+{{ include "eai-e2e.ciRunnerRoleBinding" (list . "longhorn" "longhorn") }}
+---
+{{- end }}
+# This identity patches Services only to repair a dependency outage; the suite that causes one runs as
+# the test user, not as this identity. RBAC cannot say "remove this one selector key", so this policy
+# does: any Service update by this identity must find the outage marker already in the selector and
+# leave exactly that selector minus the marker, with the rest of the spec and the labels,
+# annotations, finalizers and owners unchanged.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ .Values.ciRunner.name }}-service-repair-only
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["UPDATE"]
+        resources: ["services"]
+  matchConditions:
+    - name: ci-runner
+      expression: request.userInfo.username == {{ printf "system:serviceaccount:e2e-test-runner:%s" .Values.ciRunner.name | quote }}
+  variables:
+    - name: marker
+      expression: '"e2e.silogen.ai/dependency-outage"'
+    - name: before
+      expression: 'has(oldObject.spec.selector) ? oldObject.spec.selector : {}'
+    - name: after
+      expression: 'has(object.spec.selector) ? object.spec.selector : {}'
+  validations:
+    - expression: variables.marker in variables.before
+      message: the E2E CI identity may only change a Service a dependency outage left cut off
+    - expression: >-
+        size(variables.after) > 0 &&
+        variables.after.all(k, k != variables.marker && k in variables.before && variables.after[k] == variables.before[k]) &&
+        variables.before.all(k, k == variables.marker || k in variables.after)
+      message: the E2E CI identity may only remove the dependency-outage marker from the selector
+    # Every other ServiceSpec field, by name: CEL type-checks `object` against the Service schema, which
+    # rejects iterating over spec generically. Optional selection compares an unset field equal to an
+    # unset one. A field added to ServiceSpec later is not covered until it is listed here.
+    - expression: >-
+        {{- range $i, $field := list "allocateLoadBalancerNodePorts" "clusterIP" "clusterIPs" "externalIPs" "externalName" "externalTrafficPolicy" "healthCheckNodePort" "internalTrafficPolicy" "ipFamilies" "ipFamilyPolicy" "loadBalancerClass" "loadBalancerIP" "loadBalancerSourceRanges" "ports" "publishNotReadyAddresses" "sessionAffinity" "sessionAffinityConfig" "trafficDistribution" "type" }}
+        {{ if $i }}&& {{ end }}object.spec.?{{ $field }} == oldObject.spec.?{{ $field }}
+        {{- end }}
+      message: the E2E CI identity may change nothing in a Service's spec but the outage marker
+    - expression: >-
+        {{- range $i, $field := list "labels" "annotations" "finalizers" "ownerReferences" }}
+        {{ if $i }}&& {{ end }}object.metadata.?{{ $field }} == oldObject.metadata.?{{ $field }}
+        {{- end }}
+      message: the E2E CI identity may not change a Service's labels, annotations, finalizers or owners
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ .Values.ciRunner.name }}-service-repair-only
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  policyName: {{ .Values.ciRunner.name }}-service-repair-only
+  validationActions: [Deny]
+---
+# The identity deletes pods only to reap the suite pods in its own runner namespace, the grant-check pods
+# the team-member provisioning starts, the storage components the health gate's repair restarts, and
+# the pods the slot-start reset ends in project namespaces.
+# Its pod-delete grants in the API namespaces exist because Role creation requires holding them (the
+# disruptive suites restart the APIs as the test user); this policy keeps the identity itself from
+# restarting an API.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ .Values.ciRunner.name }}-pod-delete-own-only
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["DELETE"]
+        resources: ["pods"]
+  matchConditions:
+    - name: ci-runner
+      expression: request.userInfo.username == {{ printf "system:serviceaccount:e2e-test-runner:%s" .Values.ciRunner.name | quote }}
+  validations:
+    - expression: >-
+        request.namespace == "e2e-test-runner" ||
+        (request.namespace == {{ .Values.teamMember.namespace | quote }} &&
+         oldObject.metadata.name.startsWith("e2e-team-member-grant-")) ||
+        (request.namespace == "longhorn" &&
+         (oldObject.metadata.name.startsWith("share-manager-") ||
+          oldObject.metadata.?labels[?"app"].orValue("") in ["longhorn-manager", "longhorn-csi-plugin"] ||
+          oldObject.metadata.?labels[?"longhorn.io/component"].orValue("") == "instance-manager")) ||
+        (request.namespace == "seaweedfs-instance" &&
+         oldObject.metadata.?labels[?"app.kubernetes.io/component"].orValue("") in ["master", "filer", "s3"]) ||
+        namespaceObject.metadata.?labels.orValue({}).exists(k, k == "airm.silogen.ai/project-id")
+      message: >-
+        the E2E CI identity may delete only its own suite pods, team-member grant-check pods, the
+        Longhorn and SeaweedFS components the health gate restarts, and pods in project namespaces
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ .Values.ciRunner.name }}-pod-delete-own-only
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  policyName: {{ .Values.ciRunner.name }}-pod-delete-own-only
+  validationActions: [Deny]
+---
+# The health gate's repairs create and remove namespaces, claims, pods and volumes, which RBAC cannot
+# confine by name prefix or owner, so one policy per kind does: the storage probe's
+# (e2e-preflight-storage) and finished CI runs' (e2e-ci<run>-) objects only. One kind per policy,
+# because each expression is type-checked against every kind its policy matches.
+# Create only the storage probe's namespace; delete only it and CI runs' namespaces.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ .Values.ciRunner.name }}-namespaces-own-only
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "DELETE"]
+        resources: ["namespaces"]
+  matchConditions:
+    - name: ci-runner
+      expression: request.userInfo.username == {{ printf "system:serviceaccount:e2e-test-runner:%s" .Values.ciRunner.name | quote }}
+  validations:
+    - expression: >-
+        request.operation == "CREATE" ? object.metadata.name == "e2e-preflight-storage" :
+        oldObject.metadata.name == "e2e-preflight-storage" || oldObject.metadata.name.matches("^e2e-ci[0-9]+-")
+      message: the E2E CI identity may create only the storage probe namespace, and delete only it and CI runs' namespaces
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ .Values.ciRunner.name }}-namespaces-own-only
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  policyName: {{ .Values.ciRunner.name }}-namespaces-own-only
+  validationActions: [Deny]
+---
+# Pods and claims only in the runner, storage probe and team-member namespaces.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ .Values.ciRunner.name }}-creates-where-it-works
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["pods", "persistentvolumeclaims"]
+  matchConditions:
+    - name: ci-runner
+      expression: request.userInfo.username == {{ printf "system:serviceaccount:e2e-test-runner:%s" .Values.ciRunner.name | quote }}
+  validations:
+    - expression: >-
+        request.namespace in ["e2e-test-runner", "e2e-preflight-storage", {{ .Values.teamMember.namespace | quote }}]
+      message: the E2E CI identity may create pods and claims only in the runner, storage probe and team-member namespaces
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ .Values.ciRunner.name }}-creates-where-it-works
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  policyName: {{ .Values.ciRunner.name }}-creates-where-it-works
+  validationActions: [Deny]
+---
+# Delete only the storage probe's PersistentVolumes.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ .Values.ciRunner.name }}-volume-delete-own-only
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["DELETE"]
+        resources: ["persistentvolumes"]
+  matchConditions:
+    - name: ci-runner
+      expression: request.userInfo.username == {{ printf "system:serviceaccount:e2e-test-runner:%s" .Values.ciRunner.name | quote }}
+  validations:
+    - expression: >-
+        oldObject.spec.?claimRef.?namespace.orValue("") == "e2e-preflight-storage"
+      message: the E2E CI identity may delete only the storage probe's volume
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ .Values.ciRunner.name }}-volume-delete-own-only
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  policyName: {{ .Values.ciRunner.name }}-volume-delete-own-only
+  validationActions: [Deny]
+---
+# Delete only the storage probe's and CI runs' Longhorn volumes.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ .Values.ciRunner.name }}-longhorn-volume-delete-own-only
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["longhorn.io"]
+        apiVersions: ["*"]
+        operations: ["DELETE"]
+        resources: ["volumes"]
+  matchConditions:
+    - name: ci-runner
+      expression: request.userInfo.username == {{ printf "system:serviceaccount:e2e-test-runner:%s" .Values.ciRunner.name | quote }}
+  validations:
+    - expression: >-
+        oldObject.?status.?kubernetesStatus.?namespace.orValue("") == "e2e-preflight-storage" ||
+        oldObject.?status.?kubernetesStatus.?namespace.orValue("").matches("^e2e-ci[0-9]+-")
+      message: the E2E CI identity may delete only the storage probe's and CI runs' Longhorn volumes
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ .Values.ciRunner.name }}-longhorn-volume-delete-own-only
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  policyName: {{ .Values.ciRunner.name }}-longhorn-volume-delete-own-only
+  validationActions: [Deny]
+---
+# The finished-run cleanup removes CI runs' entries from the Kaiwo queue configuration. This identity may
+# only remove entries named for a CI run; it may not add, change or reorder anything else.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ .Values.ciRunner.name }}-queue-cleanup-only
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["kaiwo.silogen.ai"]
+        apiVersions: ["*"]
+        operations: ["UPDATE"]
+        resources: ["kaiwoqueueconfigs"]
+  matchConditions:
+    - name: ci-runner
+      expression: request.userInfo.username == {{ printf "system:serviceaccount:e2e-test-runner:%s" .Values.ciRunner.name | quote }}
+  variables:
+    - name: before
+      expression: 'oldObject.spec.?clusterQueues.orValue([])'
+    - name: after
+      expression: 'object.spec.?clusterQueues.orValue([])'
+  validations:
+    # The retained entries, in their order and number, must be exactly the original minus some CI runs'
+    # entries: no addition, change, duplication or reordering.
+    - expression: >-
+        variables.after == variables.before.filter(e, e in variables.after) &&
+        variables.before.all(e, e in variables.after || e.name.matches("^e2e-ci[0-9]+-"))
+      message: the E2E CI identity may only remove CI runs' entries from the queue configuration
+    - expression: >-
+        {{- range $i, $field := list "resourceFlavors" "topologies" "workloadPriorityClasses" }}
+        {{ if $i }}&& {{ end }}object.spec.?{{ $field }} == oldObject.spec.?{{ $field }}
+        {{- end }}
+      message: the E2E CI identity may change nothing in the queue configuration but CI runs' entries
+    - expression: >-
+        {{- range $i, $field := list "labels" "annotations" "finalizers" "ownerReferences" }}
+        {{ if $i }}&& {{ end }}object.metadata.?{{ $field }} == oldObject.metadata.?{{ $field }}
+        {{- end }}
+      message: the E2E CI identity may not change the queue configuration's labels, annotations, finalizers or owners
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ .Values.ciRunner.name }}-queue-cleanup-only
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  policyName: {{ .Values.ciRunner.name }}-queue-cleanup-only
+  validationActions: [Deny]
+---
+# Without `bind` this identity can still bind any role whose rules it holds, its own included, to a
+# ServiceAccount it creates, and act as that account where none of these policies match. So the RBAC it
+# writes is confined to the objects the workflows create: the test user's roles bound to the test user,
+# the lane-evidence collector's read-only roles bound to its ServiceAccount, and the cluster-forge
+# watchdog's name-confined Roles bound to its own ServiceAccount. It may not mint ServiceAccount tokens.
+# ClusterRoles: only the test user's and the lane-evidence collector's, the latter read-only.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ .Values.ciRunner.name }}-cluster-roles-own-only
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["rbac.authorization.k8s.io"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["clusterroles"]
+  matchConditions:
+    - name: ci-runner
+      expression: request.userInfo.username == {{ printf "system:serviceaccount:e2e-test-runner:%s" .Values.ciRunner.name | quote }}
+  validations:
+    - expression: >-
+        object.metadata.name in ["e2e-aim-test-author", "e2e-lane-evidence-reader"]
+      message: the E2E CI identity may write only the test user's and the lane-evidence collector's ClusterRoles
+    - expression: >-
+        object.metadata.name != "e2e-lane-evidence-reader" || object.?rules.orValue([]).all(r, r.verbs.all(v, v in ["get", "list", "watch"]))
+      message: the lane-evidence collector's ClusterRole must stay read-only
+    # Without this the identity could add any rule it holds, a pod create among them, to the test user's
+    # ClusterRole and act as the test user. An aggregation label would copy its rules into a built-in
+    # role such as view, and so to everyone bound to it.
+    - expression: >-
+        !has(object.aggregationRule) &&
+        !object.metadata.?labels.orValue({}).exists(k, k.startsWith("rbac.authorization.k8s.io/aggregate-to-")) &&
+        (object.metadata.name != "e2e-aim-test-author" || {{ $rulesAsRendered }})
+      message: the test user's ClusterRole may grant only the rules the chart renders for it
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ .Values.ciRunner.name }}-cluster-roles-own-only
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  policyName: {{ .Values.ciRunner.name }}-cluster-roles-own-only
+  validationActions: [Deny]
+---
+# ClusterRoleBindings: each to the ClusterRole of its name, for the test user or the lane-evidence collector.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ .Values.ciRunner.name }}-cluster-role-bindings-own-only
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["rbac.authorization.k8s.io"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["clusterrolebindings"]
+  matchConditions:
+    - name: ci-runner
+      expression: request.userInfo.username == {{ printf "system:serviceaccount:e2e-test-runner:%s" .Values.ciRunner.name | quote }}
+  validations:
+    - expression: >-
+        object.roleRef.kind == "ClusterRole" && object.roleRef.name == object.metadata.name && ((object.metadata.name == "e2e-aim-test-author" && object.?subjects.orValue([]).all(s, s.kind == "User" && s.name in {{ $testUserNames }})) || (object.metadata.name == "e2e-lane-evidence-reader" && object.?subjects.orValue([]).all(s, s.kind == "ServiceAccount" && s.name == "lane-evidence" && s.?namespace.orValue("") == "e2e-test-runner")))
+      message: the E2E CI identity may bind only the test user's and the lane-evidence collector's ClusterRoles, to them
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ .Values.ciRunner.name }}-cluster-role-bindings-own-only
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  policyName: {{ .Values.ciRunner.name }}-cluster-role-bindings-own-only
+  validationActions: [Deny]
+---
+# Roles: the test user's, the lane-evidence collector's (log read and exec only) and the watchdog's, whose every rule names its resources.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ .Values.ciRunner.name }}-roles-own-only
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["rbac.authorization.k8s.io"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["roles"]
+  matchConditions:
+    - name: ci-runner
+      expression: request.userInfo.username == {{ printf "system:serviceaccount:e2e-test-runner:%s" .Values.ciRunner.name | quote }}
+  validations:
+    - expression: >-
+        (object.metadata.name in {{ $testUserRules }} && object.metadata.name in {{ $testUserRoleNamespaces }} && {{ $testUserRoleNamespaces }}[object.metadata.name] == request.namespace) || (request.namespace == "e2e-test-runner" && object.metadata.name == "lane-evidence-runner-results") || (request.namespace in ["argocd", "airm", "aiwb"] && object.metadata.name.startsWith("e2e-cf-override-"))
+      message: the E2E CI identity may write only the test user's, the lane-evidence collector's and the watchdog's Roles
+    - expression: >-
+        object.metadata.name != "lane-evidence-runner-results" || object.?rules.orValue([]).all(r, r.resources.all(x, x in ["pods/log", "pods/exec"]))
+      message: the lane-evidence collector's Role may grant only log reads and exec
+    - expression: >-
+        !(object.metadata.name in {{ $testUserRoleNamespaces }}) || {{ $rulesAsRendered }}
+      message: the test user's Roles may grant only the rules the chart renders for them, and only with disruptiveTests.enabled
+    - expression: >-
+        !object.metadata.name.startsWith("e2e-cf-override-") || object.?rules.orValue([]).all(r, size(r.?resourceNames.orValue([])) > 0 &&
+          ((request.namespace == "argocd" &&
+            ((r.?apiGroups.orValue([]) == ["argoproj.io"] && r.?resources.orValue([]) == ["applications"] && r.verbs.all(v, v in ["get", "patch"]) &&
+              r.resourceNames.all(n, n in ["cluster-forge", "airm", "aiwb"])) ||
+             (r.?apiGroups.orValue([]) == [""] && r.?resources.orValue([]) == ["configmaps"] && r.verbs.all(v, v in ["get", "patch"]) &&
+              r.resourceNames == [object.metadata.name]) ||
+             (r.?apiGroups.orValue([]) == [""] && r.?resources.orValue([]) == ["secrets"] && r.verbs == ["delete"] &&
+              r.resourceNames == [object.metadata.name]))) ||
+           (request.namespace in ["airm", "aiwb"] && r.?apiGroups.orValue([]) == ["apps"] && r.?resources.orValue([]) == ["deployments"] && r.verbs == ["get"] &&
+            r.resourceNames.all(n, n in (request.namespace == "airm" ? ["airm-api", "airm-ui", "airm-agent"] : ["aiwb-api", "aiwb-ui"])))))
+      message: the watchdog's Roles may grant only what it uses - its Applications, its own snapshot and credential in argocd, and reads of the product Deployments
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ .Values.ciRunner.name }}-roles-own-only
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  policyName: {{ .Values.ciRunner.name }}-roles-own-only
+  validationActions: [Deny]
+---
+# RoleBindings: each to the Role of its name, for the test user, the lane-evidence collector or the watchdog.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ .Values.ciRunner.name }}-role-bindings-own-only
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["rbac.authorization.k8s.io"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["rolebindings"]
+  matchConditions:
+    - name: ci-runner
+      expression: request.userInfo.username == {{ printf "system:serviceaccount:e2e-test-runner:%s" .Values.ciRunner.name | quote }}
+  validations:
+    - expression: >-
+        object.roleRef.kind == "Role" && object.roleRef.name == object.metadata.name && ((object.metadata.name in ["e2e-dependency-outage-provider", "e2e-dependency-outage-api", "e2e-startup-aiwb-api"] && {{ $testUserRoleNamespaces }}[object.metadata.name] == request.namespace && object.?subjects.orValue([]).all(s, s.kind == "User" && s.name in {{ $testUserNames }})) || (request.namespace == "e2e-test-runner" && object.metadata.name == "lane-evidence-runner-results" && object.?subjects.orValue([]).all(s, s.kind == "ServiceAccount" && s.name == "lane-evidence" && s.?namespace.orValue("") == "e2e-test-runner")) || (request.namespace in ["argocd", "airm", "aiwb"] && object.metadata.name.startsWith("e2e-cf-override-") && object.?subjects.orValue([]).all(s, s.kind == "ServiceAccount" && s.name == object.metadata.name && s.?namespace.orValue("") == "argocd")))
+      message: the E2E CI identity may bind only the test user's, the lane-evidence collector's and the watchdog's Roles, to them
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ .Values.ciRunner.name }}-role-bindings-own-only
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  policyName: {{ .Values.ciRunner.name }}-role-bindings-own-only
+  validationActions: [Deny]
+---
+# ServiceAccounts: only the lane-evidence collector's and the watchdog's.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ .Values.ciRunner.name }}-service-accounts-own-only
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["serviceaccounts"]
+  matchConditions:
+    - name: ci-runner
+      expression: request.userInfo.username == {{ printf "system:serviceaccount:e2e-test-runner:%s" .Values.ciRunner.name | quote }}
+  validations:
+    - expression: >-
+        (request.namespace == "e2e-test-runner" && object.metadata.name == "lane-evidence") || (request.namespace == "argocd" && object.metadata.name.startsWith("e2e-cf-override-"))
+      message: the E2E CI identity may create only the lane-evidence collector's and the watchdog's ServiceAccounts
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ .Values.ciRunner.name }}-service-accounts-own-only
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  policyName: {{ .Values.ciRunner.name }}-service-accounts-own-only
+  validationActions: [Deny]
+---
+# No ServiceAccount token Secrets.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ .Values.ciRunner.name }}-no-token-secrets
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["secrets"]
+  matchConditions:
+    - name: ci-runner
+      expression: request.userInfo.username == {{ printf "system:serviceaccount:e2e-test-runner:%s" .Values.ciRunner.name | quote }}
+  validations:
+    - expression: >-
+        object.?type.orValue("") != "kubernetes.io/service-account-token"
+      message: the E2E CI identity may not create ServiceAccount tokens
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ .Values.ciRunner.name }}-no-token-secrets
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  policyName: {{ .Values.ciRunner.name }}-no-token-secrets
+  validationActions: [Deny]
+---
+{{- /* The chart's ExternalSecrets by name: the store each reads, the Secret it writes and its [secretKey, key, property] entries. */}}
+{{- $esStores := dict }}{{- $esTargets := dict }}{{- $esData := dict }}
+{{- range (include (print $.Template.BasePath "/e2e-testing-resources.yaml") . | splitList "\n---\n") }}
+{{- $es := fromYaml . }}
+{{- if and $es (eq ($es.kind | default "") "ExternalSecret") }}
+{{- $data := list }}
+{{- range $es.spec.data }}
+{{- $data = append $data (list .secretKey .remoteRef.key (.remoteRef.property | default "")) }}
+{{- end }}
+{{- $_ := set $esStores $es.metadata.name (list $es.spec.secretStoreRef.kind $es.spec.secretStoreRef.name) }}
+{{- $_ := set $esTargets $es.metadata.name $es.spec.target.name }}
+{{- $_ := set $esData $es.metadata.name $data }}
+{{- end }}
+{{- end }}
+# The secret store holds every product credential, and the External Secrets controller, not this
+# identity, writes the Secret an ExternalSecret asks for. So the identity may create only the chart's
+# ExternalSecrets as the chart renders them, pulling the same keys from the same store into the same
+# Secret, and may change nothing in them afterwards but metadata, which is how it forces a re-sync.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ .Values.ciRunner.name }}-external-secrets-pinned
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["external-secrets.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["externalsecrets"]
+  matchConditions:
+    - name: ci-runner
+      expression: request.userInfo.username == {{ printf "system:serviceaccount:e2e-test-runner:%s" .Values.ciRunner.name | quote }}
+  variables:
+    - name: stores
+      expression: {{ $esStores | toJson | quote }}
+    - name: targets
+      expression: {{ $esTargets | toJson | quote }}
+    - name: data
+      expression: {{ $esData | toJson | quote }}
+  validations:
+    - expression: >-
+        request.operation == "UPDATE" ? object.spec == oldObject.spec :
+        (request.namespace == "e2e-test-runner" && object.metadata.name in variables.targets &&
+         !has(object.spec.dataFrom) && !has(object.spec.target.template) &&
+         [object.spec.secretStoreRef.?kind.orValue(""), object.spec.secretStoreRef.name] == variables.stores[object.metadata.name] &&
+         object.spec.target.?name.orValue("") == variables.targets[object.metadata.name] &&
+         object.spec.?data.orValue([]).all(d, !has(d.sourceRef)) &&
+         object.spec.?data.orValue([]).map(d, [d.secretKey, d.remoteRef.key, d.remoteRef.?property.orValue("")]) == variables.data[object.metadata.name])
+      message: the E2E CI identity may create only the chart's ExternalSecrets as it renders them, and change only their metadata
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ .Values.ciRunner.name }}-external-secrets-pinned
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  policyName: {{ .Values.ciRunner.name }}-external-secrets-pinned
+  validationActions: [Deny]
+---
+# In the product namespaces the workflows write only the image pull Secret; RBAC cannot name a create.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ .Values.ciRunner.name }}-pull-secret-only
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: In
+          values: [airm, aiwb, aim-system]
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["secrets"]
+  matchConditions:
+    - name: ci-runner
+      expression: request.userInfo.username == {{ printf "system:serviceaccount:e2e-test-runner:%s" .Values.ciRunner.name | quote }}
+  validations:
+    - expression: >-
+        object.metadata.name == "regcred" && object.?type.orValue("") == "kubernetes.io/dockerconfigjson"
+      message: the E2E CI identity may write only the regcred image pull Secret here
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ .Values.ciRunner.name }}-pull-secret-only
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  policyName: {{ .Values.ciRunner.name }}-pull-secret-only
+  validationActions: [Deny]
+---
+# The provisioner mounts its script from this ConfigMap, so the script is pinned to the chart's.
+{{- $script := .Files.Get "files/provision-team-member.py" }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ .Values.ciRunner.name }}-provisioner-script-pinned
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: In
+          values: [{{ .Values.teamMember.namespace | quote }}]
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["configmaps"]
+  matchConditions:
+    - name: ci-runner
+      expression: request.userInfo.username == {{ printf "system:serviceaccount:e2e-test-runner:%s" .Values.ciRunner.name | quote }}
+  validations:
+    - expression: >-
+        object.metadata.name != "e2e-team-member-provisioner" ||
+        (!has(object.binaryData) && size(object.?data.orValue({})) == 1 &&
+         object.data["provision-team-member.py"] == {{ $script | toJson }})
+      message: the E2E CI identity may write the team-member provisioner's script only as the chart renders it
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ .Values.ciRunner.name }}-provisioner-script-pinned
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  policyName: {{ .Values.ciRunner.name }}-provisioner-script-pinned
+  validationActions: [Deny]
+---
+# RBAC cannot name a create, and the workflows' objects in these namespaces are named per run, so the
+# grants there are unnamed. Every write is confined to the workflows' own names: in argocd the
+# cluster-forge override's objects and the Argo CD repository credential, in the team-member
+# namespace the provisioner's script and Jobs, and in default the cluster lock. Without this the identity could rewrite the product's
+# configuration or Argo CD's own Secrets. A team-member namespace that is also a project keeps the slot-start
+# reset's Job deletes, which reset-in-projects-only confines.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ .Values.ciRunner.name }}-writes-own-names-only
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: In
+          values: ["default", "argocd"{{ if ne .Values.teamMember.namespace "e2e-test-runner" }}, {{ .Values.teamMember.namespace | quote }}{{ end }}]
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["configmaps", "secrets", "serviceaccounts"]
+      - apiGroups: ["batch"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["jobs"]
+  matchConditions:
+    - name: ci-runner
+      expression: request.userInfo.username == {{ printf "system:serviceaccount:e2e-test-runner:%s" .Values.ciRunner.name | quote }}
+    # Outside argocd the identity's only Secret grant is the product namespaces' image pull Secret,
+    # which has its own policy.
+    - name: secrets-only-in-argocd
+      expression: >-
+        request.resource.resource != "secrets" || request.namespace == "argocd"
+  variables:
+    - name: name
+      expression: >-
+        request.operation == "DELETE" ? oldObject.metadata.name : object.metadata.name
+  validations:
+    - expression: >-
+        (request.namespace == "default" &&
+          request.resource.resource == "configmaps" &&
+          (variables.name == "e2e-cluster-lock" || variables.name == "e2e-github-runner-restore")) ||
+        (request.namespace == "argocd" &&
+          (variables.name.startsWith("e2e-cf-override-") ||
+           (request.resource.resource == "secrets" && variables.name == "argocd-repo-github-silogen-core"))) ||
+        (request.namespace == {{ .Values.teamMember.namespace | quote }} &&
+          ((request.resource.resource == "configmaps" && variables.name == "e2e-team-member-provisioner") ||
+           (request.resource.resource == "jobs" && variables.name.startsWith("e2e-team-member-")))) ||
+        (request.operation == "DELETE" && request.resource.resource == "jobs" &&
+          namespaceObject.metadata.?labels.orValue({}).exists(k, k == "airm.silogen.ai/project-id"))
+      message: the E2E CI identity may write here only the workflows' own objects
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ .Values.ciRunner.name }}-writes-own-names-only
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  policyName: {{ .Values.ciRunner.name }}-writes-own-names-only
+  validationActions: [Deny]
+---
+# RBAC cannot name a delete it grants by label, so Role and RoleBinding deletes are confined to the
+# workflows' own: the test user's grants, the lane-evidence collector's and the watchdog's.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ .Values.ciRunner.name }}-rbac-deletes-own-only
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["rbac.authorization.k8s.io"]
+        apiVersions: ["v1"]
+        operations: ["DELETE"]
+        resources: ["roles", "rolebindings"]
+  matchConditions:
+    - name: ci-runner
+      expression: request.userInfo.username == {{ printf "system:serviceaccount:e2e-test-runner:%s" .Values.ciRunner.name | quote }}
+  validations:
+    - expression: >-
+        oldObject.metadata.name in ["e2e-dependency-outage-provider", "e2e-dependency-outage-api", "e2e-startup-aiwb-api"] ||
+        oldObject.metadata.name == "lane-evidence-runner-results" || oldObject.metadata.name.startsWith("e2e-cf-override-")
+      message: the E2E CI identity may delete only the test user's, the lane-evidence collector's and the watchdog's Roles and bindings
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ .Values.ciRunner.name }}-rbac-deletes-own-only
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  policyName: {{ .Values.ciRunner.name }}-rbac-deletes-own-only
+  validationActions: [Deny]
+---
+# A shell in another namespace's pod acts with that pod's ServiceAccount. Outside the runner namespace the
+# identity runs only the health gate's read-only SeaweedFS commands: the master's status, its volume list
+# and the volume servers' disk use.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ .Values.ciRunner.name }}-exec-own-commands
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CONNECT"]
+        resources: ["pods/exec"]
+  matchConditions:
+    - name: ci-runner
+      expression: request.userInfo.username == {{ printf "system:serviceaccount:e2e-test-runner:%s" .Values.ciRunner.name | quote }}
+  validations:
+    - expression: >-
+        request.namespace == "e2e-test-runner" ||
+        (request.namespace == "seaweedfs-instance" &&
+          (object.?command.orValue([]) == ["wget", "-qO-", "http://127.0.0.1:9333/cluster/status"] ||
+           object.?command.orValue([]) == ["sh", "-c", "echo volume.list | weed shell"] ||
+           (size(object.?command.orValue([])) == 3 && object.command[0] == "df" && object.command[1] == "-P" &&
+            object.command[2].matches("^/[A-Za-z0-9/_.-]*$"))))
+      message: outside the runner namespace the E2E CI identity may run only the health gate's SeaweedFS commands
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ .Values.ciRunner.name }}-exec-own-commands
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  policyName: {{ .Values.ciRunner.name }}-exec-own-commands
+  validationActions: [Deny]
+---
+# The suite pod's inotify init container is the one privileged container the identity may start, and a
+# shell or attach in it while it runs would run any command with that privilege. The identity can act
+# as more than itself here: as the lane-evidence collector, whose Role grants exec across the namespace,
+# and as the E2E users, whose passwords it holds and whose platform role grants exec cluster-wide. So the
+# refusal holds for every requester rather than a list of them; an administrator who needs a shell there
+# removes this policy's binding first.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ .Values.ciRunner.name }}-no-shell-in-privileged
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: In
+          values: ["e2e-test-runner"]
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CONNECT"]
+        resources: ["pods/exec", "pods/attach"]
+  validations:
+    - expression: >-
+        object.?container.orValue("") != "increase-inotify-limits"
+      message: no one may open a shell in or attach to the privileged inotify init container
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ .Values.ciRunner.name }}-no-shell-in-privileged
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  policyName: {{ .Values.ciRunner.name }}-no-shell-in-privileged
+  validationActions: [Deny]
+---
+# The identity holds the test user's AIM authoring only so it can create the test user's ClusterRole; it
+# never creates or changes AIM resources itself, and deletes AIM services and artifacts only in project
+# namespaces, in the slot-start reset. Their controllers run pods that read the Secrets the resource names,
+# so a resource in a product namespace could send, say, the realm admin client's secret to an endpoint of
+# the writer's choosing. The test user, whose password the identity holds, authors them only in project
+# namespaces, which hold only what a project member reaches anyway.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ .Values.ciRunner.name }}-aim-in-projects-only
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["aim.eai.amd.com"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["aimartifacts", "aimmodels", "aimmodels/status", "aimservices"]
+  matchConditions:
+    - name: ci-runner-or-test-user
+      expression: request.userInfo.username == {{ printf "system:serviceaccount:e2e-test-runner:%s" .Values.ciRunner.name | quote }} || request.userInfo.username in {{ $testUserNames }}
+  validations:
+    - expression: >-
+        (request.userInfo.username != {{ printf "system:serviceaccount:e2e-test-runner:%s" .Values.ciRunner.name | quote }} ||
+         (request.operation == "DELETE" && request.resource.resource in ["aimservices", "aimartifacts"])) &&
+        namespaceObject.metadata.?labels.orValue({}).exists(k, k == "airm.silogen.ai/project-id")
+      message: >-
+        AIM resources may be written only by the test user, and only in project namespaces; the E2E CI
+        identity only deletes AIM services and artifacts there, in the slot-start reset
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ .Values.ciRunner.name }}-aim-in-projects-only
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  policyName: {{ .Values.ciRunner.name }}-aim-in-projects-only
+  validationActions: [Deny]
+---
+# The slot-start reset and the GitHub runner restore scale and delete workloads only in project namespaces.
+# The CI identity's own Jobs in argocd and the team-member namespace are confined by name elsewhere.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ .Values.ciRunner.name }}-reset-in-projects-only
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["apps"]
+        apiVersions: ["*"]
+        operations: ["UPDATE"]
+        resources: ["deployments/scale", "statefulsets/scale", "replicasets/scale"]
+      - apiGroups: ["apps"]
+        apiVersions: ["*"]
+        operations: ["DELETE"]
+        resources: ["daemonsets"]
+      - apiGroups: ["batch"]
+        apiVersions: ["*"]
+        operations: ["DELETE"]
+        resources: ["jobs", "cronjobs"]
+      - apiGroups: ["kueue.x-k8s.io"]
+        apiVersions: ["*"]
+        operations: ["DELETE"]
+        resources: ["workloads"]
+      - apiGroups: ["autoscaling"]
+        apiVersions: ["*"]
+        operations: ["DELETE"]
+        resources: ["horizontalpodautoscalers"]
+      - apiGroups: ["keda.sh"]
+        apiVersions: ["*"]
+        operations: ["DELETE"]
+        resources: ["scaledobjects"]
+      - apiGroups: ["aim.eai.amd.com"]
+        apiVersions: ["*"]
+        operations: ["DELETE"]
+        resources: ["aimprofilecaches"]
+      - apiGroups: ["serving.kserve.io"]
+        apiVersions: ["*"]
+        operations: ["DELETE"]
+        resources: ["inferenceservices"]
+  matchConditions:
+    - name: ci-runner
+      expression: request.userInfo.username == {{ printf "system:serviceaccount:e2e-test-runner:%s" .Values.ciRunner.name | quote }}
+  validations:
+    - expression: >-
+        namespaceObject.metadata.?labels.orValue({}).exists(k, k == "airm.silogen.ai/project-id") ||
+        (request.resource.resource == "jobs" && request.namespace in ["argocd", {{ .Values.teamMember.namespace | quote }}])
+      message: the E2E CI identity may scale and delete workloads only in project namespaces, where the slot-start reset frees them
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ .Values.ciRunner.name }}-reset-in-projects-only
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  policyName: {{ .Values.ciRunner.name }}-reset-in-projects-only
+  validationActions: [Deny]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ .Values.ciRunner.name }}-runner-autoscalers-in-projects-only
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["autoscaling"]
+        apiVersions: ["*"]
+        operations: ["CREATE"]
+        resources: ["horizontalpodautoscalers"]
+      - apiGroups: ["keda.sh"]
+        apiVersions: ["*"]
+        operations: ["CREATE"]
+        resources: ["scaledobjects"]
+  matchConditions:
+    - name: ci-runner
+      expression: request.userInfo.username == {{ printf "system:serviceaccount:e2e-test-runner:%s" .Values.ciRunner.name | quote }}
+  validations:
+    - expression: >-
+        namespaceObject.metadata.?labels.orValue({}).exists(k, k == "airm.silogen.ai/project-id")
+      message: the E2E CI identity may create autoscalers only in project namespaces, where it puts back a GitHub runner pool
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ .Values.ciRunner.name }}-runner-autoscalers-in-projects-only
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  policyName: {{ .Values.ciRunner.name }}-runner-autoscalers-in-projects-only
+  validationActions: [Deny]
+---
+# A pod or Job runs as the ServiceAccount it names, so naming another account would act as that account
+# where no policy applies; a Secret it mounts or reads into its environment, or a node path or
+# namespace it shares, hands it another account's credentials the same way. The workflows' pods run as the namespace default, the lane-evidence collector
+# as its own account, and the cluster-forge watchdog's Job as its own account.
+# Pods: the namespace default account, or the lane-evidence collector's in the runner namespace.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ .Values.ciRunner.name }}-pods-own-accounts
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  matchConditions:
+    - name: ci-runner
+      expression: request.userInfo.username == {{ printf "system:serviceaccount:e2e-test-runner:%s" .Values.ciRunner.name | quote }}
+  variables:
+    - name: spec
+      expression: object.spec
+    - name: labels
+      expression: object.metadata.?labels.orValue({})
+    - name: containers
+      expression: variables.spec.containers + variables.spec.?initContainers.orValue([])
+    - name: volumes
+      expression: variables.spec.?volumes.orValue([])
+    # Outside the CI-owned namespaces a workload reads only the team-member provisioning Secrets.
+    - name: anySecret
+      expression: request.namespace in ["e2e-test-runner", "e2e-preflight-storage"]
+    - name: secrets
+      expression: >-
+        [{{ .Values.teamMember.adminClientSecret.name | quote }}, {{ .Values.teamMember.userCredentialsSecret.name | quote }}]
+    - name: readsSecrets
+      expression: >-
+        variables.volumes.exists(v, has(v.secret) || (has(v.projected) && v.projected.?sources.orValue([]).exists(p, has(p.secret)))) ||
+        variables.containers.exists(c, has(c.envFrom) || c.?env.orValue([]).exists(e, has(e.valueFrom) && has(e.valueFrom.secretKeyRef)))
+    - name: provisioner
+      expression: >-
+        {{- include "eai-e2e.ciRunnerProvisionerCheck" . | nindent 8 }}
+  validations:
+    - expression: >-
+        variables.spec.?serviceAccountName.orValue("default") == "default" || (request.namespace == "e2e-test-runner" && variables.spec.serviceAccountName == "lane-evidence")
+      message: the E2E CI identity may run pods only as the namespace default account or the lane-evidence collector's
+    - expression: >-
+        !variables.spec.?hostNetwork.orValue(false) && !variables.spec.?hostPID.orValue(false) && !variables.spec.?hostIPC.orValue(false)
+      message: the E2E CI identity may not run workloads in the node's namespaces
+    - expression: >-
+        variables.volumes.all(v, !has(v.hostPath))
+      message: the E2E CI identity may not mount node paths
+    # The kubelet expands $(VAR) in a mount's subPathExpr before it checks the path, and reports a path it
+    # cannot use in the pod's status and events, so a mount could echo a Secret-backed variable where the
+    # identity reads it. No workflow uses one.
+    - expression: >-
+        variables.containers.all(c, c.?volumeMounts.orValue([]).all(m, !has(m.subPathExpr)))
+      message: the E2E CI identity may not use subPathExpr mounts
+    # Outside its own namespaces a workload mounts only what the workflows use there, so it cannot read or
+    # change a product's data through its claims, or reach storage of the identity's choosing.
+    - expression: >-
+        variables.anySecret || variables.volumes.all(v,
+          has(v.configMap) || has(v.emptyDir) || has(v.downwardAPI) || has(v.projected) || has(v.secret))
+      message: outside its own namespaces the E2E CI identity may mount only ConfigMaps, scratch space and the permitted Secrets
+    # The one exception is the suite pod's init container that raises the node's inotify limits: a plain
+    # init container, which runs once and exits, pinned to exactly that command, with no hook or probe,
+    # no restart policy (which would make it a long-running sidecar) and no mount but the injected account
+    # token (a mount over its binary would run other code privileged), so the privilege buys nothing else.
+    # Updates are matched too, so a later image patch cannot keep the privilege.
+    - expression: >-
+        variables.spec.containers.all(c, !has(c.securityContext) ||
+          (!c.securityContext.?privileged.orValue(false) &&
+           (!has(c.securityContext.capabilities) || size(c.securityContext.capabilities.?add.orValue([])) == 0))) &&
+        variables.spec.?initContainers.orValue([]).all(c, !has(c.securityContext) ||
+          (!c.securityContext.?privileged.orValue(false) &&
+           (!has(c.securityContext.capabilities) || size(c.securityContext.capabilities.?add.orValue([])) == 0)) ||
+          (request.namespace == "e2e-test-runner" && c.name == "increase-inotify-limits" && c.image == "busybox:1.37.0" &&
+           c.?command.orValue([]) == ["sysctl", "-w", "fs.inotify.max_user_watches=524288", "fs.inotify.max_user_instances=512"] &&
+           !has(c.args) && !has(c.envFrom) && !has(c.env) && !has(c.restartPolicy) && !has(c.lifecycle) &&
+           !has(c.livenessProbe) && !has(c.readinessProbe) && !has(c.startupProbe) &&
+           !has(c.workingDir) && !has(c.volumeDevices) &&
+           c.?volumeMounts.orValue([]).all(m, m.mountPath == "/var/run/secrets/kubernetes.io/serviceaccount" && m.?readOnly.orValue(false))))
+      message: the E2E CI identity may not run privileged containers or add capabilities
+    - expression: >-
+        variables.anySecret ||
+        (variables.volumes.all(v,
+          (!has(v.secret) || v.secret.?secretName.orValue("") in variables.secrets) &&
+          (!has(v.projected) || v.projected.?sources.orValue([]).all(p, !has(p.secret) || p.secret.?name.orValue("") in variables.secrets))) &&
+        variables.containers.all(c,
+          c.?env.orValue([]).all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef) || e.valueFrom.secretKeyRef.?name.orValue("") in variables.secrets) &&
+          c.?envFrom.orValue([]).all(f, !has(f.secretRef) || f.secretRef.?name.orValue("") in variables.secrets)))
+      message: outside its own namespaces the E2E CI identity may give a workload only the team-member provisioning Secrets
+    # Outside its own namespaces a workload as the namespace default account carries no token: what that
+    # account may do there is not this identity's to decide. A projected token volume would mint one
+    # without automounting, so that is refused as well.
+    - expression: >-
+        variables.anySecret || variables.spec.?serviceAccountName.orValue("default") != "default" ||
+        (variables.spec.?automountServiceAccountToken.orValue(true) == false &&
+         !variables.volumes.exists(v, has(v.projected) && v.projected.?sources.orValue([]).exists(p, has(p.serviceAccountToken))))
+      message: outside its own namespaces the E2E CI identity may run a workload as the default account only without its token
+    - expression: >-
+        variables.anySecret || !variables.readsSecrets || variables.provisioner
+      message: outside its own namespaces only the chart's team-member provisioner may read the provisioning Secrets
+    # A Service selects pods by label, so a workload labelled like a product's pods would join that
+    # Service's endpoints and receive its traffic, the users' tokens included. Outside its own namespaces
+    # a workload carries only the workflows' labels: an allowlist, so a new product Service cannot reopen
+    # this. `run` is the label `kubectl run` sets to the pod's own name.
+    - expression: >-
+        variables.anySecret || variables.labels.all(k,
+          k.startsWith("e2e.silogen.ai/") ||
+          (k == "run" && variables.labels[k] == object.metadata.?name.orValue("") && variables.labels[k].startsWith("e2e-")) ||
+          (k == "app.kubernetes.io/name" && variables.labels[k] == "eai-e2e") ||
+          (k == "app.kubernetes.io/managed-by" && variables.labels[k] == "Helm") ||
+          (k == "helm.sh/chart" && variables.labels[k].startsWith("eai-e2e-")))
+      message: outside its own namespaces the E2E CI identity may label a workload only with the workflows' labels
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ .Values.ciRunner.name }}-pods-own-accounts
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  policyName: {{ .Values.ciRunner.name }}-pods-own-accounts
+  validationActions: [Deny]
+---
+# Jobs: the namespace default account, or the watchdog's own account in argocd.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ .Values.ciRunner.name }}-jobs-own-accounts
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["batch"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["jobs"]
+  matchConditions:
+    - name: ci-runner
+      expression: request.userInfo.username == {{ printf "system:serviceaccount:e2e-test-runner:%s" .Values.ciRunner.name | quote }}
+  variables:
+    - name: spec
+      expression: object.spec.template.spec
+    - name: labels
+      expression: >-
+        has(object.spec.template.metadata) ? object.spec.template.metadata.?labels.orValue({}) : {}
+    - name: containers
+      expression: variables.spec.containers + variables.spec.?initContainers.orValue([])
+    - name: volumes
+      expression: variables.spec.?volumes.orValue([])
+    # Outside the CI-owned namespaces a workload reads only the team-member provisioning Secrets.
+    - name: anySecret
+      expression: request.namespace in ["e2e-test-runner", "e2e-preflight-storage"]
+    - name: secrets
+      expression: >-
+        [{{ .Values.teamMember.adminClientSecret.name | quote }}, {{ .Values.teamMember.userCredentialsSecret.name | quote }}]
+    - name: readsSecrets
+      expression: >-
+        variables.volumes.exists(v, has(v.secret) || (has(v.projected) && v.projected.?sources.orValue([]).exists(p, has(p.secret)))) ||
+        variables.containers.exists(c, has(c.envFrom) || c.?env.orValue([]).exists(e, has(e.valueFrom) && has(e.valueFrom.secretKeyRef)))
+    - name: provisioner
+      expression: >-
+        {{- include "eai-e2e.ciRunnerProvisionerCheck" . | nindent 8 }}
+  validations:
+    - expression: >-
+        variables.spec.?serviceAccountName.orValue("default") == "default" || (request.namespace == "argocd" && variables.spec.serviceAccountName.startsWith("e2e-cf-override-"))
+      message: the E2E CI identity may run Jobs only as the namespace default account or the watchdog's
+    - expression: >-
+        !variables.spec.?hostNetwork.orValue(false) && !variables.spec.?hostPID.orValue(false) && !variables.spec.?hostIPC.orValue(false)
+      message: the E2E CI identity may not run workloads in the node's namespaces
+    - expression: >-
+        variables.volumes.all(v, !has(v.hostPath))
+      message: the E2E CI identity may not mount node paths
+    # The kubelet expands $(VAR) in a mount's subPathExpr before it checks the path, and reports a path it
+    # cannot use in the pod's status and events, so a mount could echo a Secret-backed variable where the
+    # identity reads it. No workflow uses one.
+    - expression: >-
+        variables.containers.all(c, c.?volumeMounts.orValue([]).all(m, !has(m.subPathExpr)))
+      message: the E2E CI identity may not use subPathExpr mounts
+    # Outside its own namespaces a workload mounts only what the workflows use there, so it cannot read or
+    # change a product's data through its claims, or reach storage of the identity's choosing.
+    - expression: >-
+        variables.anySecret || variables.volumes.all(v,
+          has(v.configMap) || has(v.emptyDir) || has(v.downwardAPI) || has(v.projected) || has(v.secret))
+      message: outside its own namespaces the E2E CI identity may mount only ConfigMaps, scratch space and the permitted Secrets
+    # No exception here: the suite runs as a bare pod, and a Job's pods are created by its controller,
+    # which the pod policy does not match.
+    - expression: >-
+        variables.spec.containers.all(c, !has(c.securityContext) ||
+          (!c.securityContext.?privileged.orValue(false) &&
+           (!has(c.securityContext.capabilities) || size(c.securityContext.capabilities.?add.orValue([])) == 0))) &&
+        variables.spec.?initContainers.orValue([]).all(c, !has(c.securityContext) ||
+          (!c.securityContext.?privileged.orValue(false) &&
+           (!has(c.securityContext.capabilities) || size(c.securityContext.capabilities.?add.orValue([])) == 0)))
+      message: the E2E CI identity may not run privileged containers or add capabilities
+    - expression: >-
+        variables.anySecret ||
+        (variables.volumes.all(v,
+          (!has(v.secret) || v.secret.?secretName.orValue("") in variables.secrets) &&
+          (!has(v.projected) || v.projected.?sources.orValue([]).all(p, !has(p.secret) || p.secret.?name.orValue("") in variables.secrets))) &&
+        variables.containers.all(c,
+          c.?env.orValue([]).all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef) || e.valueFrom.secretKeyRef.?name.orValue("") in variables.secrets) &&
+          c.?envFrom.orValue([]).all(f, !has(f.secretRef) || f.secretRef.?name.orValue("") in variables.secrets)))
+      message: outside its own namespaces the E2E CI identity may give a workload only the team-member provisioning Secrets
+    # Outside its own namespaces a workload as the namespace default account carries no token: what that
+    # account may do there is not this identity's to decide. A projected token volume would mint one
+    # without automounting, so that is refused as well.
+    - expression: >-
+        variables.anySecret || variables.spec.?serviceAccountName.orValue("default") != "default" ||
+        (variables.spec.?automountServiceAccountToken.orValue(true) == false &&
+         !variables.volumes.exists(v, has(v.projected) && v.projected.?sources.orValue([]).exists(p, has(p.serviceAccountToken))))
+      message: outside its own namespaces the E2E CI identity may run a workload as the default account only without its token
+    - expression: >-
+        variables.anySecret || !variables.readsSecrets || variables.provisioner
+      message: outside its own namespaces only the chart's team-member provisioner may read the provisioning Secrets
+    # A Service selects pods by label, so a workload labelled like a product's pods would join that
+    # Service's endpoints and receive its traffic, the users' tokens included. Outside its own namespaces
+    # a workload carries only the workflows' labels: an allowlist, so a new product Service cannot reopen
+    # this. The Job controller adds its own selector labels to the template.
+    - expression: >-
+        variables.anySecret || variables.labels.all(k,
+          k.startsWith("e2e.silogen.ai/") ||
+          (k == "run" && variables.labels[k] == object.metadata.?name.orValue("") && variables.labels[k].startsWith("e2e-")) ||
+          (k == "app.kubernetes.io/name" && variables.labels[k] == "eai-e2e") ||
+          (k == "app.kubernetes.io/managed-by" && variables.labels[k] == "Helm") ||
+          (k == "helm.sh/chart" && variables.labels[k].startsWith("eai-e2e-")) ||
+          (k in ["job-name", "batch.kubernetes.io/job-name"] && variables.labels[k] == object.metadata.?name.orValue("")) ||
+          k in ["controller-uid", "batch.kubernetes.io/controller-uid"])
+      message: outside its own namespaces the E2E CI identity may label a workload only with the workflows' labels
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ .Values.ciRunner.name }}-jobs-own-accounts
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+spec:
+  policyName: {{ .Values.ciRunner.name }}-jobs-own-accounts
+  validationActions: [Deny]
+{{- end }}

@@ -1,0 +1,22 @@
+{
+  "get volumes.longhorn.io -A -o json": [
+    0,
+    "{\"items\": [{\"metadata\": {\"name\": \"old-demo\"}, \"status\": {\"robustness\": \"faulted\", \"state\": \"detached\", \"kubernetesStatus\": {\"namespace\": \"demo\"}}}]}",
+    ""
+  ],
+  "get configmap cilium-config -n kube-system -o json": [
+    0,
+    "{\"data\":{}}",
+    ""
+  ],
+  "get aimmodels.aim.eai.amd.com -A -o json": [
+    0,
+    "{\"items\": [{\"metadata\": {\"namespace\": \"demo\", \"name\": \"old\"}, \"status\": {\"status\": \"Failed\"}}]}",
+    ""
+  ],
+  "get pods -A --field-selector=status.phase=Pending -o json": [
+    0,
+    "{\"items\": [{\"metadata\": {\"namespace\": \"demo\", \"name\": \"stuck\"}, \"status\": {\"conditions\": [{\"type\": \"PodScheduled\", \"status\": \"False\", \"message\": \"unbound immediate PersistentVolumeClaims\"}]}}]}",
+    ""
+  ]
+}

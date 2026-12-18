@@ -660,3 +660,43 @@ async def test_delete_development_workspace_missing_workload(db_session: AsyncSe
             )
 
         mock_delete.assert_not_called()
+
+
+_ROUTED_MANIFEST = (
+    "apiVersion: v1\nkind: Service\nmetadata:\n  name: svc\n"
+    "---\napiVersion: gateway.networking.k8s.io/v1\nkind: HTTPRoute\nmetadata:\n  name: route\n"
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("routing_enabled", [True, False])
+async def test_create_development_workspace_publishes_a_route_only_when_routing_is_on(
+    db_session: AsyncSession, mock_kube_client: AsyncMock, routing_enabled: bool
+) -> None:
+    chart_name = workspace_type_chart_name_mapping[WorkspaceType.VSCODE]
+    await factory.create_chart(db_session, name=chart_name, chart_type=WorkloadType.WORKSPACE)
+    request = DevelopmentWorkspaceRequest(
+        workspace_type=WorkspaceType.VSCODE, gpus=1, memory_per_gpu=64.0, cpu_per_gpu=8.0
+    )
+
+    with (
+        patch("app.workspaces.service.AIM_ROUTING_ENABLED", routing_enabled),
+        patch("app.workspaces.utils.get_workspaces_hostname", return_value="workspaces.test.example"),
+        patch("app.workspaces.service.render_helm_template", autospec=True, return_value=_ROUTED_MANIFEST),
+        patch("app.workspaces.service.apply_manifest", autospec=True) as mock_apply,
+    ):
+        result = await create_development_workspace(
+            session=db_session,
+            kube_client=mock_kube_client,
+            submitter="test@example.com",
+            namespace="test-namespace",
+            request=request,
+            workspace_type=WorkspaceType.VSCODE,
+        )
+
+    # What is applied and what is stored must agree: the external address is read from the stored copy.
+    assert mock_apply.await_args is not None
+    applied = mock_apply.await_args.args[1]
+    assert applied == result.manifest
+    assert ("kind: HTTPRoute" in applied) is routing_enabled
+    assert ("workspaces.test.example" in applied) is routing_enabled

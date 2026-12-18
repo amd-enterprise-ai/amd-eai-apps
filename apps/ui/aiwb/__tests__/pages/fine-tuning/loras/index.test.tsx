@@ -21,9 +21,16 @@ import {
   vi,
 } from 'vitest';
 
+import {
+  AiwbDocsPage,
+  aiwbDocumentationMapping,
+} from '@amdenterpriseai/components';
+
 import wrapper from '@/__tests__/ProviderWrapper';
 import {
+  AdapterExportRefusedError,
   deleteAdapterArtifact,
+  exportAdapterArtifact,
   getAdapterArtifact,
   listAllAdapterArtifacts,
   waitForAdapterArtifactRemoval,
@@ -31,11 +38,25 @@ import {
 import { listInferenceDeployments } from '@/lib/app/inference';
 import { cancelFineTuningJob, getFinetunableModels } from '@/lib/app/models';
 import { listAllWorkloads } from '@/lib/app/workloads';
+import { EXPORT_COOLDOWN_MS } from '@/hooks/useAdapterExport';
 import LorasPage from '@/pages/[project]/fine-tuning/loras';
 import { AIM_MODEL_TRAINING_OUTPUT_ANNOTATION } from '@/types/aims';
 
+const { mockRelevantDocs } = vi.hoisted(() => ({
+  mockRelevantDocs: vi.fn(),
+}));
 const mockToastSuccess = vi.fn();
 const mockToastError = vi.fn();
+const mockPush = vi.fn();
+
+vi.mock('next/router', () => ({
+  useRouter: () => ({
+    push: mockPush,
+    query: {},
+    pathname: '/',
+    asPath: '/project1/fine-tuning/loras',
+  }),
+}));
 
 vi.mock('next-i18next', () => ({
   useTranslation: () => ({
@@ -43,7 +64,9 @@ vi.mock('next-i18next', () => ({
       key === 'list.compatibleWithMoreCount' &&
       typeof options?.count === 'number'
         ? `+${options.count} more`
-        : key,
+        : key === 'actions.export.notification.retryAfter'
+          ? `${key}:${options?.count}`
+          : key,
   }),
   Trans: ({ children }: { children?: React.ReactNode }) => children ?? null,
 }));
@@ -53,6 +76,10 @@ vi.mock('@amdenterpriseai/components', async (importOriginal) => {
     await importOriginal<typeof import('@amdenterpriseai/components')>();
   return {
     ...actual,
+    RelevantDocs: (props: { docs: unknown }) => {
+      mockRelevantDocs(props);
+      return <div data-testid="relevant-docs" />;
+    },
     Tooltip: ({
       children,
       content,
@@ -84,10 +111,15 @@ vi.mock('@amdenterpriseai/hooks', async (importOriginal) => {
   };
 });
 
-vi.mock('@/lib/app/artifacts', () => ({
+vi.mock('@/lib/app/artifacts', async (importOriginal) => ({
+  // The page tells a refusal apart by its class, so the real one must survive the mock.
+  AdapterExportRefusedError: (
+    await importOriginal<typeof import('@/lib/app/artifacts')>()
+  ).AdapterExportRefusedError,
   listAllAdapterArtifacts: vi.fn(),
   getAdapterArtifact: vi.fn(),
   deleteAdapterArtifact: vi.fn(),
+  exportAdapterArtifact: vi.fn(),
   waitForAdapterArtifactRemoval: vi.fn(),
 }));
 
@@ -130,6 +162,47 @@ vi.mock('@/components/features/loras/AttachLoraModal', () => ({
     isOpen ? (
       <div data-testid="attach-lora-modal">{adapter?.displayName}</div>
     ) : null,
+}));
+
+// The real modal's folder picker and parser are exercised by its own tests. Here we only
+// need proof the page starts an upload with whatever submission it's given.
+vi.mock('@/components/features/loras/OnboardLoraModal', () => ({
+  OnboardLoraModal: ({
+    isOpen,
+    onSubmit,
+  }: {
+    isOpen: boolean;
+    onSubmit: (submission: unknown) => void;
+  }) =>
+    isOpen ? (
+      <div data-testid="onboard-lora-modal">
+        <button
+          type="button"
+          onClick={() =>
+            onSubmit({
+              files: [],
+              createRequest: { displayName: 'New Adapter' },
+            })
+          }
+        >
+          submit onboard
+        </button>
+      </div>
+    ) : null,
+}));
+
+const mockStartUpload = vi.fn();
+const mockCancelUpload = vi.fn();
+const mockRetryCleanup = vi.fn();
+let mockUploadJobs: unknown[] = [];
+
+vi.mock('@/contexts/LoraUploadsContext', () => ({
+  useLoraUploads: () => ({
+    jobs: mockUploadJobs,
+    startUpload: mockStartUpload,
+    cancelUpload: mockCancelUpload,
+    retryCleanup: mockRetryCleanup,
+  }),
 }));
 
 const adapter = {
@@ -224,9 +297,11 @@ describe('LoRAs page', () => {
     (getAdapterArtifact as Mock).mockResolvedValue(adapterDetails);
     (deleteAdapterArtifact as Mock).mockResolvedValue(undefined);
     (waitForAdapterArtifactRemoval as Mock).mockResolvedValue(undefined);
+    (exportAdapterArtifact as Mock).mockResolvedValue(undefined);
     (cancelFineTuningJob as Mock).mockResolvedValue(undefined);
     (getFinetunableModels as Mock).mockResolvedValue([]);
     (listInferenceDeployments as Mock).mockResolvedValue(pageOfDeployments([]));
+    mockUploadJobs = [];
   });
 
   it('lists adapter compatibility and readiness information', async () => {
@@ -316,6 +391,39 @@ describe('LoRAs page', () => {
     expect(
       within(tooltipContent).getByText('example-org/third-model'),
     ).toBeInTheDocument();
+  });
+
+  it('shows the same relevant documentation as the Fine-tuned models page', async () => {
+    render(<LorasPage />, { wrapper });
+
+    expect(await screen.findByTestId('relevant-docs')).toBeInTheDocument();
+    expect(mockRelevantDocs).toHaveBeenCalledWith({
+      docs: aiwbDocumentationMapping[AiwbDocsPage.MODELS],
+    });
+  });
+
+  it('sorts rows by name by default, like the other model tables', async () => {
+    // The name-first adapter is the middle one by creation time, so neither oldest-first
+    // nor newest-first order matches the order by name; two adapters cannot do that.
+    (listAllAdapterArtifacts as Mock).mockResolvedValue([
+      { ...adapter, createdAt: '2026-08-10T12:31:31Z' },
+      {
+        ...adapter,
+        id: 'adapter-uid-3',
+        name: 'adapter-3',
+        displayName: 'Marketing LoRA',
+        createdAt: '2026-08-12T12:31:31Z',
+      },
+      { ...otherAdapter, createdAt: '2026-08-11T12:31:31Z' },
+    ]);
+    render(<LorasPage />, { wrapper });
+
+    await screen.findByText('Legal LoRA');
+    const names = screen
+      .getAllByRole('row')
+      .slice(1)
+      .map((row) => within(row).queryByText(/LoRA$/)?.textContent);
+    expect(names).toEqual(['Legal LoRA', 'Marketing LoRA', 'Support LoRA']);
   });
 
   it('requests all adapters for the active project', async () => {
@@ -458,6 +566,47 @@ describe('LoRAs page', () => {
     ).toBeInTheDocument();
   });
 
+  it.each(['Pending', 'Starting', 'Running', 'Failed'] as const)(
+    'opens fine-tuning job details from the row actions for a %s job',
+    async (status) => {
+      (listAllAdapterArtifacts as Mock).mockResolvedValue([]);
+      (listAllWorkloads as Mock).mockResolvedValue([
+        { ...loraWorkload, id: `workload-${status}`, status },
+      ]);
+      render(<LorasPage />, { wrapper });
+
+      const row = (
+        await screen.findByText('Customer support training')
+      ).closest('tr');
+      fireEvent.click(within(row!).getByLabelText('list.actions.label'));
+      // The job row uses the Dashboard's own details string, not the LoRA
+      // adapter modal's "actions.details" — the two actions navigate to the
+      // same workload details page and must stay worded identically.
+      fireEvent.click(await screen.findByText('list.actions.details.label'));
+
+      expect(mockPush).toHaveBeenCalledWith({
+        pathname: `/project1/workloads/workload-${status}`,
+        query: { ref: '/project1/fine-tuning/loras' },
+      });
+    },
+  );
+
+  it('offers the job details action instead of the adapter details modal action', async () => {
+    (listAllAdapterArtifacts as Mock).mockResolvedValue([]);
+    (listAllWorkloads as Mock).mockResolvedValue([loraWorkload]);
+    render(<LorasPage />, { wrapper });
+
+    const row = (await screen.findByText('Customer support training')).closest(
+      'tr',
+    );
+    fireEvent.click(within(row!).getByLabelText('list.actions.label'));
+
+    expect(
+      await screen.findByText('list.actions.details.label'),
+    ).toBeInTheDocument();
+    expect(screen.queryByText('actions.details')).not.toBeInTheDocument();
+  });
+
   it('cancels a running LoRA fine-tuning job after confirmation', async () => {
     (listAllAdapterArtifacts as Mock).mockResolvedValue([]);
     (listAllWorkloads as Mock).mockResolvedValue([loraWorkload]);
@@ -535,7 +684,8 @@ describe('LoRAs page', () => {
     render(<LorasPage />, { wrapper });
 
     await screen.findByText('Support LoRA');
-    fireEvent.click(screen.getByTestId('loras-finetune'));
+    fireEvent.click(screen.getByTestId('loras-actions'));
+    fireEvent.click(await screen.findByTestId('loras-finetune'));
 
     expect(await screen.findByTestId('finetune-wizard')).toBeInTheDocument();
 
@@ -543,6 +693,15 @@ describe('LoRAs page', () => {
 
     expect(await screen.findByTestId('delete')).toBeInTheDocument();
     expect(screen.queryByTestId('finetune')).not.toBeInTheDocument();
+  });
+
+  it('keeps the toolbar actions disabled while the list is loading', async () => {
+    (listAllAdapterArtifacts as Mock).mockImplementation(
+      () => new Promise(() => {}),
+    );
+    render(<LorasPage />, { wrapper });
+
+    expect(await screen.findByTestId('loras-actions')).toBeDisabled();
   });
 
   it('opens adapter details from the row actions', async () => {
@@ -557,6 +716,9 @@ describe('LoRAs page', () => {
     ).toBeInTheDocument();
     expect(screen.getByTestId('lora-details-modal')).toBeInTheDocument();
     expect(getAdapterArtifact).toHaveBeenCalledWith('project1', 'adapter-1');
+    // An adapter's Details opens the modal in place — unlike the job row's
+    // Details, it never navigates away.
+    expect(mockPush).not.toHaveBeenCalled();
   });
   it('opens the attach modal for the selected Ready adapter from the row actions', async () => {
     (listAllAdapterArtifacts as Mock).mockResolvedValue([readyAdapter]);
@@ -570,6 +732,191 @@ describe('LoRAs page', () => {
       'Support LoRA',
     );
   });
+  describe('exporting an adapter', () => {
+    const openExportAction = async (displayName = 'Support LoRA') => {
+      const row = (await screen.findByText(displayName)).closest('tr');
+      fireEvent.click(within(row!).getByLabelText('list.actions.label'));
+      return screen.findByTestId('export');
+    };
+    // Pressing is wrapped so the hook's state updates after the export settles land inside act.
+    const press = async (action: HTMLElement) => {
+      await act(async () => {
+        fireEvent.click(action);
+      });
+    };
+    const exportFrom = async (displayName?: string) => {
+      await press(await openExportAction(displayName));
+    };
+
+    beforeEach(() => {
+      (listAllAdapterArtifacts as Mock).mockResolvedValue([readyAdapter]);
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it('exports a Ready adapter from the row actions', async () => {
+      render(<LorasPage />, { wrapper });
+
+      await exportFrom();
+
+      expect(exportAdapterArtifact).toHaveBeenCalledWith(
+        'project1',
+        'adapter-1',
+      );
+    });
+
+    it('says the export started once the API has accepted it', async () => {
+      render(<LorasPage />, { wrapper });
+
+      await exportFrom();
+
+      await waitFor(() => {
+        expect(mockToastSuccess).toHaveBeenCalledWith(
+          'actions.export.notification.started',
+        );
+      });
+      expect(mockToastError).not.toHaveBeenCalled();
+    });
+
+    it('shows the API message when the export is refused', async () => {
+      (exportAdapterArtifact as Mock).mockRejectedValue(
+        new AdapterExportRefusedError('Artifact is not ready', 409),
+      );
+      render(<LorasPage />, { wrapper });
+
+      await exportFrom();
+
+      await waitFor(() => {
+        expect(mockToastError).toHaveBeenCalledWith('Artifact is not ready');
+      });
+      expect(mockToastSuccess).not.toHaveBeenCalled();
+    });
+
+    it('adds how long to wait when the API is busy', async () => {
+      (exportAdapterArtifact as Mock).mockRejectedValue(
+        new AdapterExportRefusedError('Too many exports', 429, 30),
+      );
+      render(<LorasPage />, { wrapper });
+
+      await exportFrom();
+
+      await waitFor(() => {
+        expect(mockToastError).toHaveBeenCalledWith(
+          'Too many exports actions.export.notification.retryAfter:30',
+        );
+      });
+    });
+
+    it('shows a generic message when the export fails without an API answer', async () => {
+      (exportAdapterArtifact as Mock).mockRejectedValue(
+        new TypeError('Failed to fetch'),
+      );
+      render(<LorasPage />, { wrapper });
+
+      await exportFrom();
+
+      await waitFor(() => {
+        expect(mockToastError).toHaveBeenCalledWith(
+          'actions.export.notification.error',
+        );
+      });
+    });
+
+    it('ignores a second click while the first export is still being checked', async () => {
+      let finishProbe: () => void = () => {};
+      (exportAdapterArtifact as Mock).mockReturnValue(
+        new Promise<void>((resolve) => {
+          finishProbe = resolve;
+        }),
+      );
+      render(<LorasPage />, { wrapper });
+
+      await exportFrom();
+      const secondTry = await openExportAction();
+      expect(secondTry).toHaveAttribute('aria-disabled', 'true');
+      await press(secondTry);
+
+      expect(exportAdapterArtifact).toHaveBeenCalledTimes(1);
+      finishProbe();
+      await waitFor(() => {
+        expect(mockToastSuccess).toHaveBeenCalledTimes(1);
+      });
+    });
+
+    it('keeps other adapters exportable while one export is in flight', async () => {
+      (listAllAdapterArtifacts as Mock).mockResolvedValue([
+        readyAdapter,
+        { ...otherAdapter, readiness: 'Ready' as const },
+      ]);
+      (exportAdapterArtifact as Mock).mockReturnValue(new Promise(() => {}));
+      render(<LorasPage />, { wrapper });
+
+      await exportFrom('Support LoRA');
+      const otherAction = await openExportAction('Legal LoRA');
+      expect(otherAction).not.toHaveAttribute('aria-disabled', 'true');
+      await press(otherAction);
+
+      expect(exportAdapterArtifact).toHaveBeenCalledTimes(2);
+      expect(exportAdapterArtifact).toHaveBeenLastCalledWith(
+        'project1',
+        'adapter-2',
+      );
+    });
+
+    it('lets the user retry at once after a refused export', async () => {
+      (exportAdapterArtifact as Mock).mockRejectedValueOnce(
+        new AdapterExportRefusedError('Too many exports', 429, 30),
+      );
+      render(<LorasPage />, { wrapper });
+
+      await exportFrom();
+      await waitFor(() => {
+        expect(mockToastError).toHaveBeenCalledTimes(1);
+      });
+      const retry = await openExportAction();
+      expect(retry).not.toHaveAttribute('aria-disabled', 'true');
+      await press(retry);
+
+      expect(exportAdapterArtifact).toHaveBeenCalledTimes(2);
+    });
+
+    it('allows exporting the same adapter again once the cooldown ends', async () => {
+      render(<LorasPage />, { wrapper });
+      await screen.findByText('Support LoRA');
+      vi.useFakeTimers();
+      const openAction = () => {
+        const row = screen.getByText('Support LoRA').closest('tr');
+        fireEvent.click(within(row!).getByLabelText('list.actions.label'));
+        return screen.getByTestId('export');
+      };
+
+      fireEvent.click(openAction());
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(EXPORT_COOLDOWN_MS - 1);
+      });
+      expect(openAction()).toHaveAttribute('aria-disabled', 'true');
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
+
+      expect(openAction()).not.toHaveAttribute('aria-disabled', 'true');
+    });
+  });
+
+  it('keeps export disabled for an adapter whose files are not all stored yet', async () => {
+    render(<LorasPage />, { wrapper });
+
+    const row = (await screen.findByText('Support LoRA')).closest('tr');
+    fireEvent.click(within(row!).getByLabelText('list.actions.label'));
+
+    expect(await screen.findByTestId('export')).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
+  });
+
   it('disables deletion for an adapter used by a deployment', async () => {
     (listInferenceDeployments as Mock).mockResolvedValue(
       pageOfDeployments([
@@ -725,5 +1072,195 @@ describe('LoRAs page', () => {
     await waitFor(() => {
       expect(listAllAdapterArtifacts).toHaveBeenCalledTimes(2);
     });
+  });
+
+  it('opens the onboard modal from the toolbar and starts an upload on submit', async () => {
+    render(<LorasPage />, { wrapper });
+
+    await screen.findByText('Support LoRA');
+    fireEvent.click(screen.getByTestId('loras-actions'));
+    fireEvent.click(await screen.findByTestId('loras-onboard'));
+
+    fireEvent.click(
+      within(screen.getByTestId('onboard-lora-modal')).getByText(
+        'submit onboard',
+      ),
+    );
+
+    expect(mockStartUpload).toHaveBeenCalledWith(
+      'project1',
+      expect.objectContaining({
+        createRequest: expect.objectContaining({ displayName: 'New Adapter' }),
+      }),
+    );
+    expect(screen.queryByTestId('onboard-lora-modal')).not.toBeInTheDocument();
+  });
+
+  it('shows an in-progress upload as its own row with a Cancel upload action', async () => {
+    mockUploadJobs = [
+      {
+        id: 'pending-upload-1',
+        project: 'project1',
+        displayName: 'Uploading Adapter',
+        folderName: 'uploading-adapter',
+        status: 'uploading',
+        progress: { bytesUploaded: 50, bytesTotal: 100 },
+        createdAt: '2026-01-01T00:00:00.000Z',
+      },
+    ];
+    render(<LorasPage />, { wrapper });
+
+    await screen.findByText('Uploading Adapter');
+    expect(
+      screen.getByText('onboard.upload.status.uploading'),
+    ).toBeInTheDocument();
+
+    const row = screen.getByText('Uploading Adapter').closest('tr');
+    fireEvent.click(within(row!).getByLabelText('list.actions.label'));
+    fireEvent.click(await screen.findByText('onboard.upload.cancel.action'));
+
+    expect(screen.getByTestId('confirmation-modal')).toBeInTheDocument();
+    expect(mockCancelUpload).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId('confirm-button'));
+    expect(mockCancelUpload).toHaveBeenCalledWith('pending-upload-1');
+  });
+
+  it.each([
+    ['creating', 'onboard.upload.status.creating', true],
+    ['uploading', 'onboard.upload.status.uploading', true],
+    ['cancelling', 'onboard.upload.status.cancelling', true],
+    ['cancellationFailed', 'onboard.upload.status.cancellationFailed', false],
+    ['cleanupFailed', 'onboard.upload.status.cleanupFailed', false],
+  ] as const)(
+    'shows the status label and spinner for an upload row in the %s state (%s, spinner: %s)',
+    async (status, label, spins) => {
+      mockUploadJobs = [
+        {
+          id: 'pending-upload-1',
+          project: 'project1',
+          displayName: 'Uploading Adapter',
+          status,
+          progress: { bytesUploaded: 50, bytesTotal: 100 },
+          createdAt: '2026-01-01T00:00:00.000Z',
+        },
+      ];
+      render(<LorasPage />, { wrapper });
+
+      const row = (await screen.findByText('Uploading Adapter')).closest('tr');
+
+      expect(within(row!).getByText(label)).toBeInTheDocument();
+      expect(within(row!).queryByRole('progressbar')).not.toBeInTheDocument();
+      expect(Boolean(row!.querySelector('.animate-spin'))).toBe(spins);
+    },
+  );
+
+  it.each(['cancellationFailed', 'cleanupFailed'] as const)(
+    'offers a retry action instead of cancel for an upload left in the %s state',
+    async (status) => {
+      mockUploadJobs = [
+        {
+          id: 'adapter-cleanup-failed',
+          project: 'project1',
+          displayName: 'Stuck Adapter',
+          folderName: 'stuck-adapter',
+          status,
+          progress: { bytesUploaded: 50, bytesTotal: 100 },
+          createdAt: '2026-01-01T00:00:00.000Z',
+        },
+      ];
+      render(<LorasPage />, { wrapper });
+
+      await screen.findByText('Stuck Adapter');
+      const row = screen.getByText('Stuck Adapter').closest('tr');
+      fireEvent.click(within(row!).getByLabelText('list.actions.label'));
+      fireEvent.click(
+        await screen.findByText('onboard.upload.actions.retryCleanup'),
+      );
+
+      expect(mockRetryCleanup).toHaveBeenCalledWith('adapter-cleanup-failed');
+      expect(
+        screen.queryByTestId('confirmation-modal'),
+      ).not.toBeInTheDocument();
+    },
+  );
+
+  it('does not double-list an artifact that already has an active upload job', async () => {
+    mockUploadJobs = [
+      {
+        id: 'upload-1',
+        artifactName: 'adapter-1',
+        project: 'project1',
+        displayName: 'Support LoRA (uploading)',
+        folderName: 'support-lora',
+        status: 'uploading',
+        progress: { bytesUploaded: 10, bytesTotal: 100 },
+        createdAt: '2026-01-01T00:00:00.000Z',
+      },
+    ];
+    render(<LorasPage />, { wrapper });
+
+    await screen.findByText('Support LoRA (uploading)');
+    expect(screen.queryByText('Support LoRA')).not.toBeInTheDocument();
+  });
+
+  it('does not hide an adapter on the strength of an upload job that has no artifact yet', async () => {
+    mockUploadJobs = [
+      {
+        id: 'adapter-1',
+        project: 'project1',
+        displayName: 'Still Creating',
+        status: 'creating',
+        progress: { bytesUploaded: 0, bytesTotal: 100 },
+        createdAt: '2026-01-01T00:00:00.000Z',
+      },
+    ];
+    render(<LorasPage />, { wrapper });
+
+    expect(await screen.findByText('Still Creating')).toBeInTheDocument();
+    expect(await screen.findByText('Support LoRA')).toBeInTheDocument();
+  });
+
+  it("lists only the active project's upload jobs", async () => {
+    mockUploadJobs = [
+      {
+        id: 'pending-here',
+        project: 'project1',
+        displayName: 'Local Upload',
+        status: 'uploading',
+        progress: { bytesUploaded: 10, bytesTotal: 100 },
+        createdAt: '2026-01-01T00:00:00.000Z',
+      },
+      {
+        id: 'pending-elsewhere',
+        project: 'other-project',
+        displayName: 'Foreign Upload',
+        status: 'uploading',
+        progress: { bytesUploaded: 10, bytesTotal: 100 },
+        createdAt: '2026-01-01T00:00:00.000Z',
+      },
+    ];
+    render(<LorasPage />, { wrapper });
+
+    expect(await screen.findByText('Local Upload')).toBeInTheDocument();
+    expect(screen.queryByText('Foreign Upload')).not.toBeInTheDocument();
+  });
+
+  it('still lists an adapter whose name matches an upload job from another project', async () => {
+    mockUploadJobs = [
+      {
+        id: 'upload-2',
+        artifactName: 'adapter-1',
+        project: 'other-project',
+        displayName: 'Foreign Upload',
+        status: 'uploading',
+        progress: { bytesUploaded: 10, bytesTotal: 100 },
+        createdAt: '2026-01-01T00:00:00.000Z',
+      },
+    ];
+    render(<LorasPage />, { wrapper });
+
+    expect(await screen.findByText('Support LoRA')).toBeInTheDocument();
+    expect(screen.queryByText('Foreign Upload')).not.toBeInTheDocument();
   });
 });

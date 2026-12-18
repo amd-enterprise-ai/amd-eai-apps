@@ -20,7 +20,7 @@ Library             Collections
 GPU utilization metrics return per-GPU utilization, VRAM, and temperature
     [Documentation]    Verify that querying GPU utilization metrics for a node returns
     ...    per-GPU utilization, VRAM usage, and temperature data for each GPU device.
-    [Tags]    nodes    metrics    gpu    smoke
+    [Tags]    nodes    metrics    requires-gpu    smoke
 
     Given a cluster exists in system
     And cluster nodes exist in system
@@ -31,7 +31,7 @@ GPU utilization metrics return per-GPU utilization, VRAM, and temperature
 
 GPU core utilization metrics return valid response
     [Documentation]    Verify the GPU core utilization endpoint returns 200 with expected structure.
-    [Tags]    nodes    metrics    gpu
+    [Tags]    nodes    metrics    requires-gpu
 
     Given a cluster exists in system
     And cluster nodes exist in system
@@ -42,7 +42,7 @@ GPU core utilization metrics return valid response
 
 GPU memory utilization metrics return valid response
     [Documentation]    Verify the GPU VRAM utilization endpoint returns 200 with expected structure.
-    [Tags]    nodes    metrics    gpu    vram
+    [Tags]    nodes    metrics    requires-gpu    vram
 
     Given a cluster exists in system
     And cluster nodes exist in system
@@ -53,7 +53,7 @@ GPU memory utilization metrics return valid response
 
 Junction temperature metrics return valid response
     [Documentation]    Verify the GPU junction temperature endpoint returns 200 with expected structure.
-    [Tags]    nodes    metrics    temperature    gpu
+    [Tags]    nodes    metrics    temperature    requires-gpu
 
     Given a cluster exists in system
     And cluster nodes exist in system
@@ -64,7 +64,7 @@ Junction temperature metrics return valid response
 
 Power usage metrics return valid response
     [Documentation]    Verify the GPU power usage endpoint returns 200 with expected structure.
-    [Tags]    nodes    metrics    power    gpu
+    [Tags]    nodes    metrics    power    requires-gpu
 
     Given a cluster exists in system
     And cluster nodes exist in system
@@ -75,7 +75,7 @@ Power usage metrics return valid response
 
 GPU clock speed metrics return valid response
     [Documentation]    Verify the GPU clock speed endpoint returns 200 with expected structure.
-    [Tags]    nodes    metrics    gpu
+    [Tags]    nodes    metrics    requires-gpu
 
     Given a cluster exists in system
     And cluster nodes exist in system
@@ -86,7 +86,7 @@ GPU clock speed metrics return valid response
 
 Memory temperature metrics return valid response
     [Documentation]    Verify the GPU memory temperature endpoint returns 200 with expected structure.
-    [Tags]    nodes    metrics    temperature    gpu
+    [Tags]    nodes    metrics    temperature    requires-gpu
 
     Given a cluster exists in system
     And cluster nodes exist in system
@@ -97,7 +97,7 @@ Memory temperature metrics return valid response
 
 PCIe bandwidth metrics return valid response
     [Documentation]    Verify the PCIe bandwidth endpoint returns 200 with expected structure.
-    [Tags]    nodes    metrics    pcie    gpu
+    [Tags]    nodes    metrics    pcie    requires-gpu
 
     Given a cluster exists in system
     And cluster nodes exist in system
@@ -108,7 +108,7 @@ PCIe bandwidth metrics return valid response
 
 PCIe efficiency metrics return valid response
     [Documentation]    Verify the PCIe efficiency endpoint returns 200 with expected structure.
-    [Tags]    nodes    metrics    pcie    gpu
+    [Tags]    nodes    metrics    pcie    requires-gpu
 
     Given a cluster exists in system
     And cluster nodes exist in system
@@ -125,7 +125,7 @@ PCIe efficiency metrics return valid response
 Per-node details return CPU, memory, and GPU metrics
     [Documentation]    Verify that requesting a specific node's details via the API returns
     ...    node-level metrics including CPU cores, memory, GPU count, and GPU info.
-    [Tags]    nodes    details    gpu    smoke
+    [Tags]    nodes    details    requires-gpu    smoke
 
     Given a cluster exists in system
     And multiple nodes with GPUs exist in cluster
@@ -136,7 +136,7 @@ Per-node details return CPU, memory, and GPU metrics
 
 Node list returns nodes with GPU information
     [Documentation]    Verify that listing cluster nodes returns nodes with GPU counts.
-    [Tags]    nodes    list    gpu
+    [Tags]    nodes    list    requires-gpu
 
     Given a cluster exists in system
     And cluster nodes exist in system
@@ -145,7 +145,7 @@ Node list returns nodes with GPU information
 
 Single node detail includes GPU info fields
     [Documentation]    Verify that a single node response contains gpuInfo with vendor and name.
-    [Tags]    nodes    details    gpu
+    [Tags]    nodes    details    requires-gpu
 
     Given a cluster exists in system
     And multiple nodes with GPUs exist in cluster
@@ -162,7 +162,7 @@ Per-workload GPU metrics return per-GPU device data
     [Documentation]    Verify that requesting workload metrics on a node returns per-GPU
     ...    utilization metrics for each workload, including gpuId and hostname.
     ...    Note: This endpoint requires platform administrator access.
-    [Tags]    nodes    workloads    gpu    admin    smoke
+    [Tags]    nodes    workloads    requires-gpu    admin    smoke
 
     Given a cluster exists in system
     And cluster nodes exist in system

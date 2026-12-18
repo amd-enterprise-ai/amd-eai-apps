@@ -2,18 +2,25 @@
 //
 // SPDX-License-Identifier: MIT
 
+import { APIRequestError } from '@amdenterpriseai/utils/app';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  completeMultipartUpload,
+  createAdapterArtifact,
   deleteAdapterArtifact,
+  exportAdapterArtifact,
   getAdapterArtifact,
   getAdapterArtifacts,
   listAllAdapterArtifacts,
   listAdapterArtifacts,
+  signMultipartParts,
+  startMultipartUpload,
   waitForAdapterArtifactRemoval,
 } from '@/lib/app/artifacts';
 
 const mockGET = vi.fn();
+const mockPOST = vi.fn();
 const mockDELETE = vi.fn();
 
 vi.mock('@/lib/api-client', async (importOriginal) => {
@@ -22,6 +29,7 @@ vi.mock('@/lib/api-client', async (importOriginal) => {
     ...actual,
     apiClient: {
       GET: (...args: unknown[]) => mockGET(...args),
+      POST: (...args: unknown[]) => mockPOST(...args),
       DELETE: (...args: unknown[]) => mockDELETE(...args),
     },
   };
@@ -371,6 +379,241 @@ describe('deleteAdapterArtifact', () => {
   });
 });
 
+describe('createAdapterArtifact', () => {
+  it('creates an adapter and returns its upload URLs', async () => {
+    mockPOST.mockResolvedValue(
+      okData({
+        ...artifact,
+        uploads: [
+          {
+            path: 'adapter_config.json',
+            method: 'PUT',
+            url: 'https://storage/adapter_config.json',
+            expiresAt: '2099-01-01T00:00:00Z',
+          },
+        ],
+      }),
+    );
+    const request = {
+      type: 'adapter' as const,
+      source: { type: 'upload' as const },
+      modelId: 'example-org/my-adapter',
+      compatibleWith: ['example-org/example-model'],
+      files: ['adapter_config.json'],
+    };
+
+    const result = await createAdapterArtifact('project', request);
+
+    expect(mockPOST).toHaveBeenCalledWith('/api/projects/{project}/artifacts', {
+      params: { path: { project: 'project' } },
+      body: request,
+    });
+    expect(result.uploads).toHaveLength(1);
+  });
+
+  it('throws when adapter creation fails', async () => {
+    mockPOST.mockResolvedValue({
+      data: undefined,
+      error: { detail: 'Validation failed' },
+      response: { status: 400, statusText: 'Bad Request' } as Response,
+    });
+
+    await expect(
+      createAdapterArtifact('project', {
+        type: 'adapter',
+        source: { type: 'upload' },
+        modelId: 'example-org/my-adapter',
+        compatibleWith: ['example-org/example-model'],
+      }),
+    ).rejects.toThrow('Failed to create adapter: Validation failed');
+  });
+});
+
+describe('startMultipartUpload', () => {
+  it('starts a multipart upload for one file', async () => {
+    mockPOST.mockResolvedValue(okData({ uploadId: 'upload-1' }));
+
+    const result = await startMultipartUpload('project', 'adapter-1', {
+      path: 'adapter_model.safetensors',
+    });
+
+    expect(mockPOST).toHaveBeenCalledWith(
+      '/api/projects/{project}/artifacts/{name}/multipart',
+      {
+        params: { path: { project: 'project', name: 'adapter-1' } },
+        body: { path: 'adapter_model.safetensors' },
+      },
+    );
+    expect(result).toEqual({ uploadId: 'upload-1' });
+  });
+
+  it('throws when starting the upload fails', async () => {
+    mockPOST.mockResolvedValue({
+      data: undefined,
+      error: { detail: 'No storage prefix' },
+      response: { status: 400, statusText: 'Bad Request' } as Response,
+    });
+
+    await expect(
+      startMultipartUpload('project', 'adapter-1', {
+        path: 'adapter_model.safetensors',
+      }),
+    ).rejects.toThrow('Failed to start multipart upload: No storage prefix');
+  });
+});
+
+describe('signMultipartParts', () => {
+  it('signs a batch of part numbers', async () => {
+    mockPOST.mockResolvedValue(
+      okData({
+        parts: [
+          {
+            partNumber: 1,
+            method: 'PUT',
+            url: 'https://storage/part-1',
+            expiresAt: '2099-01-01T00:00:00Z',
+          },
+        ],
+      }),
+    );
+
+    const result = await signMultipartParts('project', 'adapter-1', {
+      path: 'adapter_model.safetensors',
+      uploadId: 'upload-1',
+      partNumbers: [1],
+    });
+
+    expect(mockPOST).toHaveBeenCalledWith(
+      '/api/projects/{project}/artifacts/{name}/multipart/parts',
+      {
+        params: { path: { project: 'project', name: 'adapter-1' } },
+        body: {
+          path: 'adapter_model.safetensors',
+          uploadId: 'upload-1',
+          partNumbers: [1],
+        },
+      },
+    );
+    expect(result.parts).toHaveLength(1);
+  });
+
+  it('throws when signing fails', async () => {
+    mockPOST.mockResolvedValue({
+      data: undefined,
+      error: { detail: 'Endpoint unreachable' },
+      response: { status: 503, statusText: 'Service Unavailable' } as Response,
+    });
+
+    await expect(
+      signMultipartParts('project', 'adapter-1', {
+        path: 'adapter_model.safetensors',
+        uploadId: 'upload-1',
+        partNumbers: [1],
+      }),
+    ).rejects.toThrow('Failed to sign multipart parts: Endpoint unreachable');
+  });
+});
+
+describe('completeMultipartUpload', () => {
+  it('completes a multipart upload', async () => {
+    mockPOST.mockResolvedValue({
+      error: undefined,
+      response: { ok: true, status: 204 } as Response,
+    });
+
+    await completeMultipartUpload('project', 'adapter-1', {
+      path: 'adapter_model.safetensors',
+      uploadId: 'upload-1',
+      parts: [{ number: 1, etag: '"abc"' }],
+    });
+
+    expect(mockPOST).toHaveBeenCalledWith(
+      '/api/projects/{project}/artifacts/{name}/multipart/complete',
+      {
+        params: { path: { project: 'project', name: 'adapter-1' } },
+        body: {
+          path: 'adapter_model.safetensors',
+          uploadId: 'upload-1',
+          parts: [{ number: 1, etag: '"abc"' }],
+        },
+      },
+    );
+  });
+
+  it('throws when completion fails', async () => {
+    mockPOST.mockResolvedValue({
+      error: { detail: 'uploadId unknown' },
+      response: { ok: false, status: 404 } as Response,
+    });
+
+    await expect(
+      completeMultipartUpload('project', 'adapter-1', {
+        path: 'adapter_model.safetensors',
+        uploadId: 'upload-1',
+        parts: [],
+      }),
+    ).rejects.toThrow('Failed to complete multipart upload: uploadId unknown');
+  });
+});
+
+describe('cancellable requests', () => {
+  it.each([
+    [
+      'getAdapterArtifact',
+      mockGET,
+      okData(artifact),
+      (signal: AbortSignal) =>
+        getAdapterArtifact('project', 'adapter-1', { signal }),
+    ],
+    [
+      'startMultipartUpload',
+      mockPOST,
+      okData({ uploadId: 'upload-1' }),
+      (signal: AbortSignal) =>
+        startMultipartUpload(
+          'project',
+          'adapter-1',
+          { path: 'a.bin' },
+          { signal },
+        ),
+    ],
+    [
+      'signMultipartParts',
+      mockPOST,
+      okData({ parts: [] }),
+      (signal: AbortSignal) =>
+        signMultipartParts(
+          'project',
+          'adapter-1',
+          { path: 'a.bin', uploadId: 'upload-1', partNumbers: [1] },
+          { signal },
+        ),
+    ],
+    [
+      'completeMultipartUpload',
+      mockPOST,
+      { error: undefined, response: { ok: true, status: 204 } as Response },
+      (signal: AbortSignal) =>
+        completeMultipartUpload(
+          'project',
+          'adapter-1',
+          { path: 'a.bin', uploadId: 'upload-1', parts: [] },
+          { signal },
+        ),
+    ],
+  ])(
+    '%s hands the caller signal to the request',
+    async (_name, mock, result, call) => {
+      mock.mockResolvedValue(result);
+      const { signal } = new AbortController();
+
+      await call(signal);
+
+      expect(mock.mock.calls[0][1].signal).toBe(signal);
+    },
+  );
+});
+
 describe('waitForAdapterArtifactRemoval', () => {
   beforeEach(() => {
     vi.useFakeTimers();
@@ -415,5 +658,282 @@ describe('waitForAdapterArtifactRemoval', () => {
     const assertion = expect(removal).rejects.toThrow('Service unavailable');
     await vi.runAllTimersAsync();
     await assertion;
+  });
+});
+
+describe('adapter export', () => {
+  const exportUrl = '/api/projects/my-project/artifacts/my-adapter/export';
+  /** An archive stream that records whether anyone read from it or cancelled it. */
+  const archiveStream = () => {
+    const state = { pulls: 0, cancelled: false };
+    const body = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          state.pulls += 1;
+          controller.enqueue(new Uint8Array(8));
+        },
+        cancel() {
+          state.cancelled = true;
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    return { state, response: new Response(body, { status: 200 }) };
+  };
+  const spyOnLink = () =>
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+  // The API's real error envelope: the reason is under `detail`, beside `additional_info`.
+  const refusal = (status: number, message: string, headers?: HeadersInit) =>
+    Response.json(
+      { detail: message, additional_info: 'Not shown to the user.' },
+      { status, headers },
+    );
+  const failureOf = (response: Response) => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(response);
+    return exportAdapterArtifact('my-project', 'my-adapter').catch(
+      (error: unknown) => error,
+    );
+  };
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('keeps an unusual name inside its own path segment', async () => {
+    const click = spyOnLink();
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(archiveStream().response);
+
+    await exportAdapterArtifact('my-project', 'a/b');
+
+    const anchor = click.mock.contexts[0] as HTMLAnchorElement;
+    const expectedPath = '/api/projects/my-project/artifacts/a%2Fb/export';
+    expect(anchor.getAttribute('href')).toBe(expectedPath);
+    expect(fetchSpy.mock.calls[0][0]).toBe(expectedPath);
+  });
+
+  it('probes first, then hands the export to the browser as a download link', async () => {
+    const click = spyOnLink();
+    const archive = archiveStream();
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(archive.response);
+
+    await exportAdapterArtifact('my-project', 'my-adapter');
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(fetchSpy.mock.calls[0][0]).toBe(exportUrl);
+    expect(click).toHaveBeenCalledTimes(1);
+    const anchor = click.mock.contexts[0] as HTMLAnchorElement;
+    expect(anchor.getAttribute('href')).toBe(exportUrl);
+    expect(anchor.hasAttribute('download')).toBe(true);
+    // The temporary link must not linger in the page.
+    expect(document.body.contains(anchor)).toBe(false);
+  });
+
+  it('never downloads the archive during the probe and releases the connection', async () => {
+    spyOnLink();
+    const archive = archiveStream();
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(archive.response);
+
+    await exportAdapterArtifact('my-project', 'my-adapter');
+
+    const { signal } = fetchSpy.mock.calls[0][1] as RequestInit;
+    expect(archive.state.pulls).toBe(0);
+    expect(archive.state.cancelled).toBe(true);
+    expect(signal?.aborted).toBe(true);
+  });
+
+  it('does not report its own cancellation as a failure', async () => {
+    const click = spyOnLink();
+    const response = new Response(null, { status: 200 });
+    Object.defineProperty(response, 'body', {
+      value: {
+        cancel: () => Promise.reject(new DOMException('aborted', 'AbortError')),
+      },
+    });
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(response);
+
+    await expect(
+      exportAdapterArtifact('my-project', 'my-adapter'),
+    ).resolves.toBeUndefined();
+    expect(click).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    [404, 'Artifact not found'],
+    [409, 'Artifact is not ready'],
+    [
+      409,
+      "Artifact 'my-adapter' is too large to export: its files hold 12000 MB and an export carries at most 10240 MB. Fetch its files with /download instead.",
+    ],
+    [401, 'Not authenticated'],
+  ])(
+    'refuses a %i without a link and carries the status',
+    async (status, message) => {
+      const click = spyOnLink();
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(refusal(status, message));
+
+      const failure = await exportAdapterArtifact(
+        'my-project',
+        'my-adapter',
+      ).catch((error: unknown) => error);
+
+      expect(failure).toBeInstanceOf(APIRequestError);
+      expect(failure).toMatchObject({ message, statusCode: status });
+      expect(click).not.toHaveBeenCalled();
+    },
+  );
+
+  it('names the adapter the way the API refuses it', async () => {
+    spyOnLink();
+    const message = "Artifact 'my-adapter' not found in namespace 'my-project'";
+
+    const failure = await failureOf(refusal(404, message));
+
+    expect(failure).toMatchObject({ message, statusCode: 404 });
+  });
+
+  it.each([
+    ['an `error` field', { error: 'From error' }, 'From error'],
+    ['a `message` field', { message: 'From message' }, 'From message'],
+    [
+      'a nested error message',
+      { error: { message: 'From nested' } },
+      'From nested',
+    ],
+  ])('also reads a refusal carried in %s', async (_label, body, message) => {
+    spyOnLink();
+
+    const failure = await failureOf(Response.json(body, { status: 409 }));
+
+    expect(failure).toMatchObject({ message, statusCode: 409 });
+  });
+
+  it.each([
+    [
+      'a plain-text body',
+      () =>
+        new Response('upstream connect error', {
+          status: 503,
+          statusText: 'Service Unavailable',
+        }),
+      'upstream connect error',
+    ],
+    [
+      'a gateway error page',
+      () =>
+        new Response('<html><body>502 Bad Gateway</body></html>', {
+          status: 502,
+          statusText: 'Bad Gateway',
+          headers: { 'Content-Type': 'text/html' },
+        }),
+      'Bad Gateway',
+    ],
+    [
+      'an empty body',
+      () => new Response('', { status: 409, statusText: 'Conflict' }),
+      'Conflict',
+    ],
+    [
+      'a JSON body with no reason',
+      () => Response.json({ foo: 1 }, { status: 409, statusText: 'Conflict' }),
+      'Conflict',
+    ],
+  ])(
+    'keeps what a refusal can still say for %s',
+    async (_label, makeResponse, message) => {
+      const click = spyOnLink();
+
+      const failure = await failureOf(makeResponse());
+
+      expect(failure).toBeInstanceOf(APIRequestError);
+      expect(failure).toMatchObject({ message });
+      expect(click).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ['no body', () => new Response('', { status: 429 })],
+    ['a JSON body with no reason', () => Response.json({}, { status: 429 })],
+    [
+      'a gateway page',
+      () =>
+        new Response('<html></html>', {
+          status: 429,
+          headers: { 'Content-Type': 'text/html' },
+        }),
+    ],
+  ])(
+    'leaves the message empty when %s and no status text come back',
+    async (_label, makeResponse) => {
+      // Behind HTTP/2 the status text is empty, and the hook replaces an empty message with its own text.
+      spyOnLink();
+
+      const failure = await failureOf(makeResponse());
+
+      expect(failure).toMatchObject({ message: '', statusCode: 429 });
+    },
+  );
+
+  it('tells a busy refusal how long to wait', async () => {
+    const click = spyOnLink();
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      refusal(429, 'Too many exports', { 'Retry-After': '30' }),
+    );
+
+    const failure = await exportAdapterArtifact(
+      'my-project',
+      'my-adapter',
+    ).catch((error: unknown) => error);
+
+    expect(failure).toBeInstanceOf(APIRequestError);
+    expect(failure).toMatchObject({
+      message: 'Too many exports',
+      statusCode: 429,
+      retryAfterSeconds: 30,
+    });
+    expect(click).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['missing', undefined],
+    ['non-numeric', 'soon'],
+    ['an HTTP date', 'Wed, 21 Oct 2026 07:28:00 GMT'],
+    ['zero', '0'],
+  ])(
+    'gives no wait hint when Retry-After is %s',
+    async (_label, retryAfter) => {
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        refusal(
+          429,
+          'Too many exports',
+          retryAfter === undefined ? undefined : { 'Retry-After': retryAfter },
+        ),
+      );
+
+      const failure = await exportAdapterArtifact(
+        'my-project',
+        'my-adapter',
+      ).catch((error: unknown) => error);
+
+      expect(failure).toMatchObject({ statusCode: 429 });
+      expect(failure).toHaveProperty('retryAfterSeconds', undefined);
+    },
+  );
+
+  it('rejects normally, without a link, when the network fails', async () => {
+    const click = spyOnLink();
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(
+      new TypeError('Failed to fetch'),
+    );
+
+    await expect(
+      exportAdapterArtifact('my-project', 'my-adapter'),
+    ).rejects.toThrow('Failed to fetch');
+    expect(click).not.toHaveBeenCalled();
   });
 });

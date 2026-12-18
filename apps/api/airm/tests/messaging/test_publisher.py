@@ -3,13 +3,31 @@
 # SPDX-License-Identifier: MIT
 
 import asyncio
+from unittest.mock import ANY, AsyncMock
 
 import pytest
+from aio_pika import DeliveryMode
 from aio_pika.exceptions import ChannelPreconditionFailed
 
 from app.messaging.connector import init_connection
 from app.messaging.publisher import publish_message_to_queue
 from app.messaging.queues import configure_queues
+
+
+@pytest.mark.asyncio
+async def test_publish_message_creates_channel_when_not_provided() -> None:
+    connection = AsyncMock()
+    channel = AsyncMock()
+    connection.channel.return_value = channel
+
+    await publish_message_to_queue(connection, "test-queue", "hello", "guest")
+
+    connection.channel.assert_awaited_once()
+    channel.default_exchange.publish.assert_awaited_once_with(ANY, routing_key="test-queue")
+    message = channel.default_exchange.publish.await_args.args[0]
+    assert message.body == b"hello"
+    assert message.user_id == "guest"
+    assert message.delivery_mode == DeliveryMode.PERSISTENT
 
 
 @pytest.mark.asyncio

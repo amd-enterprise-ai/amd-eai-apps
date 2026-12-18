@@ -7,6 +7,7 @@ import {
   FINE_TUNED_LABEL,
   NAMESPACE_AIM_MODEL_LABEL,
   ParsedAIM,
+  type AIMService,
 } from '@/types/aims';
 import type { Workload } from '@/types/workloads';
 import { APIRequestError, getErrorMessage } from '@amdenterpriseai/utils/app';
@@ -17,8 +18,11 @@ import {
   mapAIMServiceStatusToWorkloadWireStatus,
   resolveAIMServiceDisplay,
 } from './aims';
+import { listCustomModels } from './custom-models';
 import {
   customModelNamesFromServices,
+  customModelServiceCapabilities,
+  customModelServices,
   resolveCustomProfileDeployments,
 } from './custom-profiles';
 import { getInferenceModel, listAllInferenceDeployments } from './inference';
@@ -44,6 +48,38 @@ export type ChattableWorkloadsResult = {
   workloadDisplayInfo: Record<string, WorkloadDisplayInfo>;
 };
 
+/**
+ * Keeps only the custom deployments the custom-models list classifies as chat.
+ * The `capability=chat` listing already filters custom models by the
+ * capability recorded at onboarding; re-checking against the list the rest of
+ * the UI classifies from keeps the chat picker consistent with it. A custom
+ * deployment whose model is missing from the list is dropped: it could be
+ * speech-to-text. Best-effort: if the custom models cannot be read at all, the
+ * services pass through unchanged rather than blanking the chat picker.
+ */
+const keepChatCustomModels = async (
+  projectId: string,
+  services: AIMService[],
+): Promise<AIMService[]> => {
+  const customServices = new Set(customModelServices(services));
+  if (customServices.size === 0) {
+    return services;
+  }
+  try {
+    const capabilities = customModelServiceCapabilities(
+      services,
+      await listCustomModels(projectId),
+    );
+    return services.filter(
+      (s) =>
+        !customServices.has(s) || (!!s.id && capabilities.get(s.id) === 'chat'),
+    );
+  } catch (error) {
+    console.warn('Failed to classify custom models for chat:', error);
+    return services;
+  }
+};
+
 export const listChattableWorkloads = async (
   projectId: string,
 ): Promise<ChattableWorkloadsResult> => {
@@ -56,9 +92,13 @@ export const listChattableWorkloads = async (
   // The new equivalent is GET /v1/projects/{project}/inference?capability=chat,
   // which returns chat-ready AIM services only. Pre-deployment fine-tuning workloads
   // are no longer surfaced here — once finished and deployed they appear via inference.
-  const aimServices = await listAllInferenceDeployments(projectId, {
+  const chatCapableServices = await listAllInferenceDeployments(projectId, {
     capability: 'chat',
   });
+  const aimServices = await keepChatCustomModels(
+    projectId,
+    chatCapableServices,
+  );
 
   // Best-effort fetch of cluster-catalog models to resolve display names.
   // Namespace-scoped AIMModel services (fine-tuned and custom-imported) aren't

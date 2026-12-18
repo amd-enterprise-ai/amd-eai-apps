@@ -48,8 +48,6 @@ import {
   getFilteredData,
   dateComparator,
   isHttpUrl,
-  DOCS_RESOURCE_MANAGER_BASE,
-  WithDocumentationLink,
   APIRequestError,
   formatGpuAllocation,
   formatCpuAllocation,
@@ -121,10 +119,7 @@ interface Props {
   workloadsStats: WorkloadsStats;
 }
 
-const ClustersPage: React.FC<Props> & WithDocumentationLink = ({
-  clusters,
-  workloadsStats,
-}: Props) => {
+const ClustersPage: React.FC<Props> = ({ clusters, workloadsStats }: Props) => {
   const { t } = useTranslation('clusters');
   const { toast } = useSystemToast();
   const { isAdministrator } = useAccessControl();
@@ -415,7 +410,7 @@ const ClustersPage: React.FC<Props> & WithDocumentationLink = ({
           >
             <span>
               <ActionButton
-                aria-label={t('actions.connect.label') || ''}
+                aria-label={t('actions.connect.label')}
                 onPress={onAddClusterModalOpen}
                 isDisabled={!isAdministrator}
               >
@@ -510,8 +505,6 @@ const ClustersPage: React.FC<Props> & WithDocumentationLink = ({
     </div>
   );
 };
-
-ClustersPage.documentationLink = `${DOCS_RESOURCE_MANAGER_BASE}/clusters/overview.html`;
 
 export default ClustersPage;
 

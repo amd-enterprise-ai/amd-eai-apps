@@ -23,11 +23,16 @@ PACKAGE_DIR = Path(__file__).parent
 # Data is always inside the package
 DATA_DIR = PACKAGE_DIR / "data"
 
-# Repository configuration
-WORKLOADS_REPO = os.environ.get("WM_WORKLOADS_REPO", "git@github.com:silogen/ai-workloads.git")
+# Chart registry configuration
+# Each pinned chart is pulled from oci://<REGISTRY>/<REGISTRY_NAMESPACE>/<chart name>
+REGISTRY = os.environ.get("WM_REGISTRY", "registry-1.docker.io")
+REGISTRY_NAMESPACE = os.environ.get("WM_REGISTRY_NAMESPACE", "amdenterpriseai")
+REGISTRY_USERNAME = os.environ.get("WM_REGISTRY_USERNAME")
+REGISTRY_PASSWORD = os.environ.get("WM_REGISTRY_PASSWORD")
+
+# Local tree the pinned charts are unpacked into, and the patches applied on top of it
 WORKLOADS_DIR = os.environ.get("WM_WORKLOADS_DIR", str(DATA_DIR / "ai-workloads"))
 PATCHES_DIR = os.environ.get("WM_PATCHES_DIR", str(DATA_DIR / "patches"))
-MAIN_BRANCH = os.environ.get("WM_MAIN_BRANCH", "main")
 
 # API configuration
 API_BASE_URL = os.environ.get("WM_API_URL", "http://127.0.0.1:8001")

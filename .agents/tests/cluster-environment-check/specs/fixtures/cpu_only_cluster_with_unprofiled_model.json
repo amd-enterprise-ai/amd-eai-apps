@@ -1,0 +1,12 @@
+{
+  "get nodes -o json": [
+    0,
+    "{\"items\": [{\"metadata\": {\"labels\": {}}, \"status\": {\"capacity\": {\"cpu\": \"64\"}, \"allocatable\": {\"cpu\": \"64\"}}}]}",
+    ""
+  ],
+  "get aimclustermodels.aim.eai.amd.com -A -o json": [
+    0,
+    "{\"items\": [{\"metadata\": {\"name\": \"catalog-model\"}, \"status\": {\"status\": \"Ready\", \"conditions\": [{\"type\": \"ManagedProfilesReady\", \"status\": \"False\", \"reason\": \"NoSupportedProfiles\"}]}}]}",
+    ""
+  ]
+}

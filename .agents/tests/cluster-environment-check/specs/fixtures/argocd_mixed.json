@@ -1,0 +1,7 @@
+{
+  "get applications.argoproj.io -A -o json": [
+    0,
+    "{\"items\": [{\"metadata\": {\"name\": \"workbench\"}, \"spec\": {\"source\": {\"repoURL\": \"https://example.com/repo.git\", \"targetRevision\": \"release/v2.4.x\"}}, \"status\": {\"sync\": {\"status\": \"Synced\"}, \"health\": {\"status\": \"Healthy\"}}}, {\"metadata\": {\"name\": \"engine\"}, \"spec\": {\"source\": {\"repoURL\": \"https://example.com/repo.git\", \"targetRevision\": \"main\"}}, \"status\": {\"sync\": {\"status\": \"OutOfSync\"}, \"health\": {\"status\": \"Healthy\"}}}]}",
+    ""
+  ]
+}

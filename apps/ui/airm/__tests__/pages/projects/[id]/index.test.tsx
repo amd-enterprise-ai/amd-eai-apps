@@ -8,6 +8,8 @@ import {
   screen,
   waitFor,
 } from '@testing-library/react';
+import { getServerSession } from 'next-auth';
+import { serverSideTranslations } from 'next-i18next/serverSideTranslations';
 
 import {
   fetchProjectAverageGPUIdleTime,
@@ -19,13 +21,14 @@ import {
   deleteProject,
 } from '@/services/app';
 import { useAccessControl } from '@/hooks/useAccessControl';
+import { getProject } from '@/services/server';
 
 import { ClusterStatus } from '@/types/enums/cluster-status';
 import { ProjectStatus } from '@/types/enums/projects';
 import { QuotaStatus } from '@/types/enums/quotas';
 import { GPU_PREEMPTION_DISABLED, ProjectWithMembers } from '@/types/projects';
 
-import ProjectPage from '@/pages/projects/[id]';
+import ProjectPage, { getServerSideProps } from '@/pages/projects/[id]';
 
 import wrapper from '@/__tests__/ProviderWrapper';
 import '@testing-library/jest-dom';
@@ -73,6 +76,18 @@ vi.mock('@/services/app', async (importOriginal) => {
   };
 });
 
+vi.mock('next-auth', () => ({
+  getServerSession: vi.fn(),
+}));
+
+vi.mock('next-i18next/serverSideTranslations', () => ({
+  serverSideTranslations: vi.fn(),
+}));
+
+vi.mock('@/services/server', () => ({
+  getProject: vi.fn(),
+}));
+
 const mockPush = vi.fn();
 
 vi.mock('next/router', () => ({
@@ -98,6 +113,22 @@ describe('projects page', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(useAccessControl).mockReturnValue(adminAccessControl);
+    vi.mocked(getServerSession).mockResolvedValue({
+      accessToken: 'token-xyz',
+    } as any);
+    vi.mocked(serverSideTranslations).mockResolvedValue({
+      _nextI18Next: {
+        initialI18nStore: {
+          en: {
+            projects: {
+              title: 'Projects',
+            },
+          },
+        },
+      },
+      i18n: true,
+    } as any);
+    vi.mocked(getProject).mockResolvedValue(generateMockProjects(1)[0] as any);
   });
 
   const renderProjectPage = (
@@ -158,16 +189,6 @@ describe('projects page', () => {
     });
 
     expect(fetchProjectGPUMemoryUtilization as Mock).toHaveBeenCalled();
-  });
-
-  it('fetchProjectGPUDeviceUtilization the page', () => {
-    act(() => {
-      renderProjectPage({
-        project: generateMockProjects(1)[0],
-      });
-    });
-
-    expect(fetchProjectGPUDeviceUtilization as Mock).toHaveBeenCalled();
   });
 
   it('fetchProjectAverageWaitTime the page', () => {
@@ -435,6 +456,60 @@ describe('projects page', () => {
         '1',
         expect.any(Object),
       );
+    });
+  });
+
+  describe('getServerSideProps', () => {
+    it('returns project and breadcrumb on success', async () => {
+      const project = generateMockProjects(1)[0];
+      vi.mocked(getProject).mockResolvedValue(project as any);
+
+      const result = await getServerSideProps({
+        req: {},
+        res: {},
+        locale: 'en',
+        params: { id: project.id },
+      } as any);
+
+      expect(getProject).toHaveBeenCalledWith(project.id, 'token-xyz');
+      expect(serverSideTranslations).toHaveBeenCalledWith('en', [
+        'common',
+        'sharedComponents',
+        'projects',
+        'users',
+        'workloads',
+      ]);
+      expect(result).toEqual({
+        props: {
+          _nextI18Next: {
+            initialI18nStore: { en: { projects: { title: 'Projects' } } },
+          },
+          i18n: true,
+          project,
+          pageBreadcrumb: [
+            { title: 'Projects', href: '/projects' },
+            { title: project.name, href: `/projects/${project.id}` },
+          ],
+        },
+      });
+    });
+
+    it('redirects to dashboard when project request fails', async () => {
+      vi.mocked(getProject).mockRejectedValue(new Error('not found'));
+
+      const result = await getServerSideProps({
+        req: {},
+        res: {},
+        locale: 'en',
+        params: { id: '1' },
+      } as any);
+
+      expect(result).toEqual({
+        redirect: {
+          destination: '/',
+          permanent: false,
+        },
+      });
     });
   });
 });

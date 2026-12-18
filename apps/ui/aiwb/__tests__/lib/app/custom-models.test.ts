@@ -112,6 +112,7 @@ function buildCustomModel(
       artifactPhase: null,
       artifactLastError: null,
     },
+    capability: 'chat',
     profiles: [],
     ...overrides,
   };
@@ -146,6 +147,24 @@ beforeEach(() => {
 // ---------------------------------------------------------------------------
 
 describe('customModelToAggregatedAIM', () => {
+  it('drops non-string source tags from a hand-edited annotation', () => {
+    // The annotation is mutable on the CR; a malformed element must not break
+    // the list or capability classification.
+    const model = buildCustomModel();
+    model.metadata.annotations = {
+      ...model.metadata.annotations,
+      'aiwb.apps.eai.amd.com/source-tags': JSON.stringify([
+        'speech-to-text',
+        null,
+        3,
+      ]),
+    };
+
+    const { tags } = customModelToAggregatedAIM(model).aggregated;
+
+    expect(tags).toEqual(['speech-to-text']);
+  });
+
   it('sets isSupported and latestAim when phase.state is Ready', () => {
     const result = customModelToAggregatedAIM(buildCustomModel());
 
@@ -930,5 +949,21 @@ describe('collectExistingDisplayNames', () => {
 
     expect(names.has('gemma 3 1b it')).toBe(false);
     expect(names.has('qwen 0.6b')).toBe(true);
+  });
+});
+
+describe('custom model capability', () => {
+  it('carries the capability the server recorded, not one derived from tags', () => {
+    // Tags are editable after onboarding; the recorded capability follows the
+    // runtime the model was onboarded with.
+    const model = buildCustomModel({ capability: 'transcription' });
+    model.metadata.annotations = {
+      ...model.metadata.annotations,
+      'aiwb.apps.eai.amd.com/source-tags': JSON.stringify(['text-generation']),
+    };
+
+    expect(customModelToAggregatedAIM(model).aggregated.capability).toBe(
+      'transcription',
+    );
   });
 });

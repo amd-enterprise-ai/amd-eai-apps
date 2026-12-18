@@ -45,6 +45,11 @@ const (
 	// send on the header path.
 	BackendHeader = "x-ai-eg-backend"
 
+	// AnthropicVersionHeader is required by the Anthropic API and sent by every Anthropic SDK. It is
+	// how the ext_authz handler tells an Anthropic client's GET /v1/models from an OpenAI one: the
+	// path can't, because the gateway's Anthropic prefix is configurable and may be empty.
+	AnthropicVersionHeader = "anthropic-version"
+
 	// CatchAllRuleName is the name Envoy AI Gateway gives the catch-all rule it appends to every
 	// generated HTTPRoute (path:/, no header match) so its ext_proc can read the body of
 	// header-less requests. That rule is covered by the per-model apiKeyAuth (whole-route), which
@@ -158,7 +163,8 @@ func BuildCatchAllExtAuthSecurityPolicy(entry BackendEntry, authzService, authzN
 		// to disagree with every compliant parser downstream (RFC 2046 §5.1.1 preamble
 		// discarding). Drop this and audio requests stop being authorizable rather than being
 		// authorized wrongly, but drop it silently and that is a confusing outage.
-		"headersToExtAuth": []interface{}{"authorization", "content-type"},
+		// anthropic-version selects the Anthropic shape of the GET /v1/models reply.
+		"headersToExtAuth": []interface{}{"authorization", "content-type", AnthropicVersionHeader},
 		"http": map[string]interface{}{
 			"backendRefs": []interface{}{
 				map[string]interface{}{

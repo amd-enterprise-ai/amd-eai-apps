@@ -6,6 +6,7 @@ package common
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -17,6 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 )
@@ -187,6 +189,62 @@ func TestAddFinalizerIfNeeded(t *testing.T) {
 			"conflicted add must not persist the finalizer")
 		assert.Equal(t, "true", after.Labels["changed"],
 			"conflicted add must not clobber the concurrent change")
+	})
+
+	t.Run("adds a finalizer when the namespace exists and is live", func(t *testing.T) {
+		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "test-namespace"}}
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "test-pod", Namespace: ns.Name}}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ns, pod).Build()
+		getFresh(t, c, pod)
+
+		err := AddFinalizerIfNeeded(context.Background(), c, pod, testFinalizer)
+
+		require.NoError(t, err)
+		assert.True(t, controllerutil.ContainsFinalizer(pod, testFinalizer),
+			"a live namespace is where finalizers are added")
+	})
+
+	t.Run("does not add a finalizer while the namespace is terminating", func(t *testing.T) {
+		now := metav1.Now()
+		ns := &corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "test-namespace",
+				Finalizers:        []string{"keep"},
+				DeletionTimestamp: &now,
+			},
+		}
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-pod", Namespace: ns.Name},
+		}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ns, pod).Build()
+		getFresh(t, c, pod)
+
+		err := AddFinalizerIfNeeded(context.Background(), c, pod, testFinalizer)
+
+		require.NoError(t, err)
+		assert.False(t, controllerutil.ContainsFinalizer(pod, testFinalizer))
+	})
+
+	t.Run("an unreadable namespace is an error and adds nothing", func(t *testing.T) {
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-pod", Namespace: "test-namespace"},
+		}
+		unavailable := interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*corev1.Namespace); ok {
+					return fmt.Errorf("apiserver unavailable")
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pod).WithInterceptorFuncs(unavailable).Build()
+		getFresh(t, c, pod)
+
+		err := AddFinalizerIfNeeded(context.Background(), c, pod, testFinalizer)
+
+		require.Error(t, err)
+		assert.False(t, controllerutil.ContainsFinalizer(pod, testFinalizer),
+			"a failed namespace read is not evidence the namespace is live")
 	})
 }
 

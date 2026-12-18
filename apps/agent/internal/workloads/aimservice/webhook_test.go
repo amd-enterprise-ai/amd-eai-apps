@@ -56,7 +56,6 @@ func createNamespace(labels map[string]string) *corev1.Namespace {
 func setupWebhook(ns *corev1.Namespace) *Webhook {
 	scheme := runtime.NewScheme()
 	_ = corev1.AddToScheme(scheme)
-	_ = aimv1alpha1.AddToScheme(scheme)
 	_ = aimv1alpha2.AddToScheme(scheme)
 
 	client := fake.NewClientBuilder().
@@ -257,7 +256,6 @@ func TestAIMServiceWebhook_PreservesUnknownSpecFields(t *testing.T) {
 func TestAIMServiceWebhook_NamespaceNotFound(t *testing.T) {
 	scheme := runtime.NewScheme()
 	_ = corev1.AddToScheme(scheme)
-	_ = aimv1alpha1.AddToScheme(scheme)
 	_ = aimv1alpha2.AddToScheme(scheme)
 
 	client := fake.NewClientBuilder().
@@ -279,31 +277,13 @@ func TestAIMServiceWebhook_NamespaceNotFound(t *testing.T) {
 	assert.Equal(t, int32(500), resp.Result.Code)
 }
 
-// v1alpha1 admission requests must still flow through the webhook with workload-tracking
-// labels applied, since AIM Engine uses None conversion strategy and v1alpha1 clients
-// may keep sending until they migrate.
-func TestAIMServiceWebhook_V1Alpha1AdmissionRequest(t *testing.T) {
+// Retired v1alpha1 admission requests must be rejected explicitly once only v1alpha2 is served.
+func TestAIMServiceWebhook_V1Alpha1Rejected(t *testing.T) {
 	ns := createNamespace(map[string]string{agent.ProjectIDLabel: testProjectID})
 	wh := setupWebhook(ns)
 
-	svc := &aimv1alpha1.AIMService{
-		TypeMeta: metav1.TypeMeta{
-			APIVersion: "aim.eai.amd.com/v1alpha1",
-			Kind:       "AIMService",
-		},
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-aimservice-v1alpha1",
-			Namespace: testNamespace,
-		},
-		Spec: aimv1alpha1.AIMServiceSpec{
-			Model: &aimv1alpha1.AIMServiceModel{
-				Name: testutils.Ptr("test-model"),
-			},
-			Template: &aimv1alpha1.AIMServiceTemplateConfig{
-				Name: "test-template",
-			},
-		},
-	}
+	svc := createAIMService(nil)
+	svc.APIVersion = "aim.eai.amd.com/v1alpha1"
 	raw, err := json.Marshal(svc)
 	require.NoError(t, err)
 
@@ -313,18 +293,11 @@ func TestAIMServiceWebhook_V1Alpha1AdmissionRequest(t *testing.T) {
 	)
 	resp := wh.Handle(context.Background(), req)
 
-	expectedPatches := []testutils.ExpectedPatch{
-		testutils.AddMetadataLabels(map[string]interface{}{
-			agent.ProjectIDLabel:    testProjectID,
-			common.WorkloadIDLabel:  testutils.UUIDMatcher,
-			common.ComponentIDLabel: testutils.UUIDMatcher,
-		}),
-		testutils.AddMetadataAnnotations(map[string]interface{}{
-			agent.AutoDiscoveredAnnotation: "true",
-			agent.SubmitterAnnotation:      testUsername,
-		}),
-	}
-	testutils.AssertWebhookResponse(t, resp.Allowed, resp.Patches, expectedPatches)
+	require.False(t, resp.Allowed)
+	require.NotNil(t, resp.Result)
+	assert.Equal(t, int32(http.StatusBadRequest), resp.Result.Code)
+	assert.Contains(t, resp.Result.Message, "unsupported AIMService apiVersion")
+	assert.Contains(t, resp.Result.Message, "aim.eai.amd.com/v1alpha1")
 }
 
 // Unknown apiVersion must be rejected explicitly rather than silently defaulting to

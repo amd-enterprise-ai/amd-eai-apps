@@ -22,7 +22,7 @@ spec:
       restartPolicy: Never
       containers:
         - name: s3-writer
-          image: python:3.12-alpine
+          image: amazon/aws-cli:2.27.50
           # Environment variables will be injected by Robot Framework
           # TEST_DATA_KEY: S3 object key to write (e.g., e2e-test-storage-123/test-file.txt)
           # TEST_DATA_CONTENT: Content to write to the object
@@ -64,63 +64,33 @@ spec:
             - name: TEST_DATA_CONTENT
               value: "PLACEHOLDER"
           command:
-            - /bin/sh
+            - /bin/bash
             - -c
             - |
               set -e
               echo "=== S3 Writer Test Job ==="
-              echo "Installing boto3..."
-              pip install -q boto3
+              export AWS_DEFAULT_REGION=us-east-1
+              export AWS_EC2_METADATA_DISABLED=true
+              export AWS_REQUEST_CHECKSUM_CALCULATION=when_required
+              export AWS_RESPONSE_CHECKSUM_VALIDATION=when_required
+              BUCKET_URL="${BUCKET_URL%/}"
+              ENDPOINT="${BUCKET_URL%/*}"
+              BUCKET="${BUCKET_URL##*/}"
+              echo "Bucket: $BUCKET"
+              echo "Endpoint: $ENDPOINT"
+              echo "Object Key: $TEST_DATA_KEY"
 
-              echo "Writing test data to S3..."
-              python3 <<'EOF'
-              import os
-              import boto3
-              from urllib.parse import urlparse
+              if aws --endpoint-url "$ENDPOINT" s3api head-bucket --bucket "$BUCKET" >/dev/null 2>&1; then
+                echo "Bucket $BUCKET exists"
+              else
+                echo "Creating bucket $BUCKET"
+                aws --endpoint-url "$ENDPOINT" s3api create-bucket --bucket "$BUCKET"
+              fi
 
-              # Parse bucket URL
-              bucket_url = os.environ['BUCKET_URL']
-              parsed = urlparse(bucket_url)
-              bucket_name = parsed.path.lstrip('/')
-              endpoint_url = f"{parsed.scheme}://{parsed.netloc}"
-
-              print(f"Bucket: {bucket_name}")
-              print(f"Endpoint: {endpoint_url}")
-              print(f"Object Key: {os.environ['TEST_DATA_KEY']}")
-
-              # Create S3 client
-              s3 = boto3.client(
-                  's3',
-                  endpoint_url=endpoint_url,
-                  aws_access_key_id=os.environ['AWS_ACCESS_KEY_ID'],
-                  aws_secret_access_key=os.environ['AWS_SECRET_ACCESS_KEY'],
-                  # For Minio
-                  region_name='us-east-1'
-              )
-
-              # Create bucket if it doesn't exist
-              try:
-                  s3.head_bucket(Bucket=bucket_name)
-                  print(f"Bucket {bucket_name} exists")
-              except Exception:
-                  print(f"Creating bucket {bucket_name}")
-                  s3.create_bucket(Bucket=bucket_name)
-                  print(f"✓ Created bucket {bucket_name}")
-
-              # Write test data
-              test_key = os.environ['TEST_DATA_KEY']
-              test_content = os.environ['TEST_DATA_CONTENT']
-
-              s3.put_object(
-                  Bucket=bucket_name,
-                  Key=test_key,
-                  Body=test_content.encode('utf-8')
-              )
-
-              print(f"✓ Successfully wrote data to s3://{bucket_name}/{test_key}")
-              print(f"✓ Content: {test_content}")
-              EOF
-
+              printf '%s' "$TEST_DATA_CONTENT" > /tmp/body
+              aws --endpoint-url "$ENDPOINT" s3api put-object \
+                --bucket "$BUCKET" --key "$TEST_DATA_KEY" --body /tmp/body >/dev/null
+              echo "Successfully wrote data to s3://$BUCKET/$TEST_DATA_KEY"
               echo "=== S3 Write Complete ==="
           resources:
             requests:

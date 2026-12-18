@@ -6,6 +6,7 @@ import asyncio
 import os
 import re
 from collections.abc import Generator
+from uuid import UUID
 
 from fastapi import UploadFile
 from loguru import logger
@@ -122,24 +123,19 @@ async def sync_dataset_to_s3(dataset: Dataset, file: UploadFile, client: MinioCl
     return dataset_path
 
 
-def download_from_s3_stream(dataset: Dataset, client: MinioClient) -> Generator[bytes]:
+def download_from_s3_stream(object_key: str, dataset_id: UUID, client: MinioClient) -> Generator[bytes]:
     """
     Stream dataset from S3 in chunks without loading into memory.
 
-    Args:
-        dataset: Dataset model with path information
-        client: MinioClient instance
-
-    Yields:
-        bytes: Chunks of the dataset file (8KB each)
+    Takes plain values rather than the Dataset row: the body is streamed after the request's
+    database session has been committed and closed, when the row's attributes can no longer load.
     """
-    object_key = dataset.path
-    logger.info(f"Streaming dataset {dataset.id} from S3: {object_key}")
+    logger.info(f"Streaming dataset {dataset_id} from S3: {object_key}")
 
-    with handle_s3_operation("streaming dataset", f"s3://{MINIO_BUCKET}/{object_key}", dataset.id):
+    with handle_s3_operation("streaming dataset", f"s3://{MINIO_BUCKET}/{object_key}", str(dataset_id)):
         yield from client.stream_object(MINIO_BUCKET, object_key)
 
-    logger.info(f"Successfully streamed dataset {dataset.id} from S3")
+    logger.info(f"Successfully streamed dataset {dataset_id} from S3")
 
 
 @retry(

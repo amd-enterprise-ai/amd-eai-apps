@@ -30,7 +30,7 @@ validate_patched_workloads = _load_validator()
 
 @pytest.fixture
 def chart_dir(tmp_path: Path) -> Path:
-    """A helm chart directory laid out like a vendored ai-workloads checkout."""
+    """A helm chart directory laid out like the chart tree `wm init` builds."""
     helm_dir = tmp_path / "workloads" / "demo" / "helm"
     helm_dir.mkdir(parents=True)
     (helm_dir / "Chart.yaml").write_text("name: demo\nversion: 0.1.0\n")

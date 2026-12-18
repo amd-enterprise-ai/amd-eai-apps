@@ -19,9 +19,14 @@ CHART_ID_LABEL = f"{AIWB_METADATA_PREFIX}/chart-id"
 DISPLAY_NAME_ANNOTATION = f"{AIWB_METADATA_PREFIX}/display-name"
 DESCRIPTION_ANNOTATION = f"{AIWB_METADATA_PREFIX}/description"
 TRAINING_OUTPUT_ANNOTATION = f"{AIWB_METADATA_PREFIX}/training-output"
+TRAINING_HYPERPARAMETERS_ANNOTATION = f"{AIWB_METADATA_PREFIX}/training-hyperparameters"
+TRAINING_DATASETS_ANNOTATION = f"{AIWB_METADATA_PREFIX}/training-datasets"
 WORKLOAD_TYPE_LABEL = f"{EAI_APPS_METADATA_PREFIX}/workload-type"
 MODEL_SOURCE_TYPE_LABEL = f"{AIWB_METADATA_PREFIX}/model-source-type"
 
+# Charts are published under this prefix; generated workload names leave it out because it
+# carries no meaning there and would spend the 53-character name budget on every workload.
+PUBLISHED_CHART_NAME_PREFIX = "aiworkload-"
 
 # Workload resource kinds
 DEPLOYMENT_RESOURCE = "Deployment"
@@ -55,6 +60,17 @@ WORKLOAD_RESOURCES = [
     KubernetesResource("rbac.authorization.k8s.io/v1", "RoleBinding", "rolebindings"),
     KubernetesResource("v1", "ServiceAccount", "serviceaccounts"),
 ]
+
+# (API group, kind) a workload chart may create. Charts are applied with AIWB's own credentials,
+# so any other kind (Secrets, cluster-scoped kinds, other controllers' resources) is refused.
+# These are the kinds workload deletion removes, plus the Kaiwo wrappers a chart renders when it
+# reaches the cluster with kaiwo.enabled still true. A PersistentVolumeClaim is absent on purpose:
+# the project role grants create only when blueprints are enabled, so the manifest check admits a
+# claim from that flag rather than from this set.
+ALLOWED_WORKLOAD_KINDS = frozenset(
+    {(resource.api_version.rpartition("/")[0], resource.kind) for resource in WORKLOAD_RESOURCES}
+    | {("kaiwo.silogen.ai", "KaiwoJob"), ("kaiwo.silogen.ai", "KaiwoService")}
+)
 
 # Status filters for workloads (excludes DELETED)
 ACTIVE_WORKLOAD_STATUSES = [

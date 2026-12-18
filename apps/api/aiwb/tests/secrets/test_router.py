@@ -130,7 +130,7 @@ def test_get_secrets_rejects_page_size_zero():
             f"/v1/projects/{mock_project}/secrets",
             params={"pageSize": 0},
         )
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies(BASE_OVERRIDES)
@@ -142,7 +142,7 @@ def test_get_secrets_rejects_page_size_over_100():
             f"/v1/projects/{mock_project}/secrets",
             params={"pageSize": 101},
         )
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies(BASE_OVERRIDES)

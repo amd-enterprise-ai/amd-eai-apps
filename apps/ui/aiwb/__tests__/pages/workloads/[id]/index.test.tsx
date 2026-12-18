@@ -585,6 +585,34 @@ describe('WorkloadDetailsPage', () => {
       );
     });
 
+    it('offers no workspace button when the workspace is not published externally', async () => {
+      (getWorkload as Mock).mockResolvedValue({
+        ...mockWorkspaceWorkload,
+        endpoints: {
+          internal: 'http://workspace-1.default.svc.cluster.local',
+        },
+      });
+
+      await act(async () => {
+        render(<WorkloadDetailsPage />, { wrapper });
+      });
+
+      await waitFor(() => {
+        expect(
+          screen.getAllByText('Llama 7B Inference')[0],
+        ).toBeInTheDocument();
+      });
+      expect(
+        screen.queryByText('list.actions.openWorkspace.label'),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.getByText('details.fields.internalHost'),
+      ).toBeInTheDocument();
+      expect(
+        screen.queryByText('details.fields.externalHost'),
+      ).not.toBeInTheDocument();
+    });
+
     it('opens logs modal when logs button is clicked', async () => {
       (getWorkload as Mock).mockResolvedValue(mockWorkload);
 

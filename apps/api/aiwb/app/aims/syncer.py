@@ -47,8 +47,32 @@ async def sync_aim_services(session: AsyncSession, kube_client: KubernetesClient
     # Get all accessible namespaces (workbench namespaces with project-id label)
     # In standalone mode, this returns only the default namespace
     accessible_namespaces = await get_namespaces(kube_client)
-    service_lists = await asyncio.gather(*(list_aim_services(kube_client, ns.name) for ns in accessible_namespaces))
-    k8s_aim_services = [svc for sublist in service_lists for svc in sublist]
+    # A namespace that could not be read is not a namespace with no services, and step 5 below
+    # marks every DB service missing from this view Deleted. So a failed listing is isolated to
+    # its own namespace rather than aborting the tick: every namespace that answered is still
+    # reconciled, and the ones that did not are left exactly as they were for the next tick.
+    #
+    # Only namespaces that were ATTEMPTED AND FAILED are held back. A namespace that has been
+    # deleted from the cluster never appears here at all, and its services must still retire —
+    # conflating the two would leave them Running in the database forever.
+    service_lists = await asyncio.gather(
+        *(list_aim_services(kube_client, ns.name) for ns in accessible_namespaces),
+        return_exceptions=True,
+    )
+    unreadable_namespaces: set[str] = set()
+    k8s_aim_services = []
+    for namespace, services in zip(accessible_namespaces, service_lists, strict=True):
+        if isinstance(services, BaseException):
+            # Cancellation is not a namespace failure. asyncio.CancelledError derives from
+            # BaseException, so return_exceptions hands it back like any other result; isolating
+            # it would let a cancelled poll carry on reconciling and commit a partial sync while
+            # its shutdown waits. Only ordinary Exceptions describe an unreadable namespace.
+            if not isinstance(services, Exception):
+                raise services
+            unreadable_namespaces.add(namespace.name)
+            logger.error(f"Skipping namespace {namespace.name} this tick — could not list AIMServices: {services}")
+            continue
+        k8s_aim_services.extend(services)
 
     # Map by id from labels
     # Only process services that have been labeled by Kyverno/AIRM
@@ -125,12 +149,22 @@ async def sync_aim_services(session: AsyncSession, kube_client: KubernetesClient
             except Exception as e:
                 logger.error(f"Failed to create AIMService {service.metadata.name}: {e}")
 
-    # 5. Mark objects as deleted (exist in DB but not in K8s)
+    # 5. Mark objects as deleted (exist in DB but not in K8s), except where the namespace itself
+    # could not be listed this tick: absence from a namespace nobody could read says nothing
+    # about the service. A namespace that has vanished from the cluster is NOT in that set, so
+    # its services still retire here as they always did.
     for service_id, db_aim_service in db_services_by_id.items():
-        if service_id not in k8s_services_by_id:
-            logger.info(
-                f"Service {service_id} (namespace: {db_aim_service.namespace}) not found in K8s - marking as Deleted"
+        if service_id in k8s_services_by_id:
+            continue
+        if db_aim_service.namespace in unreadable_namespaces:
+            logger.debug(
+                f"Service {service_id} (namespace: {db_aim_service.namespace}) left unchanged — "
+                f"its namespace could not be listed this tick"
             )
-            await update_aim_service_status(session, db_aim_service, AIMServiceStatus.DELETED, updater="system")
+            continue
+        logger.info(
+            f"Service {service_id} (namespace: {db_aim_service.namespace}) not found in K8s - marking as Deleted"
+        )
+        await update_aim_service_status(session, db_aim_service, AIMServiceStatus.DELETED, updater="system")
 
     await session.commit()

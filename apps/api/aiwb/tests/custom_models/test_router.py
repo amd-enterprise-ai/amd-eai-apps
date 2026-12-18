@@ -161,7 +161,7 @@ def test_preview_s3_source_requires_s3_storage_name() -> None:
             PREVIEW_URL,
             json={"sourceType": "s3", "source": "s3://my-bucket/path/to/model"},
         )
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies(PREVIEW_OVERRIDES)
@@ -177,7 +177,7 @@ def test_preview_s3_source_rejects_hf_token_secret_name() -> None:
                 "hfTokenSecretName": "my-hf-secret",
             },
         )
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies(PREVIEW_OVERRIDES)
@@ -192,7 +192,7 @@ def test_preview_hf_source_rejects_s3_storage_name() -> None:
                 "s3StorageName": "my-s3-storage",
             },
         )
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies(PREVIEW_OVERRIDES)
@@ -212,7 +212,7 @@ def test_preview_missing_source_returns_422() -> None:
     """Request body without 'source' field is rejected with 422."""
     with TestClient(app) as client:
         response = client.post(PREVIEW_URL, json={})
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies(PREVIEW_OVERRIDES)
@@ -224,7 +224,7 @@ def test_preview_invalid_hf_token_secret_name_returns_422(mock_preview) -> None:
             PREVIEW_URL,
             json={"source": "org/model", "hfTokenSecretName": "Invalid_Secret"},
         )
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
     mock_preview.assert_not_called()
 
 
@@ -370,7 +370,7 @@ def test_onboard_s3_source_requires_s3_storage_name() -> None:
     }
     with TestClient(app) as client:
         response = client.post(ONBOARD_URL, json=body)
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies(ONBOARD_OVERRIDES)
@@ -387,7 +387,7 @@ def test_onboard_s3_source_rejects_hf_token_secret_name() -> None:
     }
     with TestClient(app) as client:
         response = client.post(ONBOARD_URL, json=body)
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies(ONBOARD_OVERRIDES)
@@ -398,7 +398,7 @@ def test_onboard_hf_source_rejects_s3_storage_name() -> None:
             ONBOARD_URL,
             json={**_ONBOARD_BODY, "sourceType": "huggingFace", "s3StorageName": "my-s3-storage"},
         )
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies(ONBOARD_OVERRIDES)
@@ -407,7 +407,7 @@ def test_onboard_missing_image_returns_422() -> None:
     body = {key: value for key, value in _ONBOARD_BODY.items() if key != "image"}
     with TestClient(app) as client:
         response = client.post(ONBOARD_URL, json=body)
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies(ONBOARD_OVERRIDES)
@@ -415,7 +415,7 @@ def test_onboard_empty_image_returns_422() -> None:
     """Empty image strings fail request validation."""
     with TestClient(app) as client:
         response = client.post(ONBOARD_URL, json={**_ONBOARD_BODY, "image": ""})
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies(ONBOARD_OVERRIDES)
@@ -679,7 +679,7 @@ def test_patch_display_name_conflict_returns_409(mock_patch) -> None:  # type: i
 def test_patch_empty_display_name_returns_422(mock_patch) -> None:  # type: ignore[misc, no-untyped-def]
     with TestClient(app) as client:
         response = client.patch(PATCH_URL, json={"displayName": ""})
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
     mock_patch.assert_not_called()
 
 
@@ -693,7 +693,7 @@ def test_patch_conflicting_image_refs_returns_422(mock_patch) -> None:  # type: 
             PATCH_URL,
             json={"image": "docker.io/x:1", "customProfile": {"image": "docker.io/y:2"}},
         )
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
     mock_patch.assert_not_called()
 
 

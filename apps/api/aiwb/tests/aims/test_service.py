@@ -14,7 +14,11 @@ from kubernetes_asyncio.client import ApiException
 from pydantic.alias_generators import to_camel
 
 from api_common.exceptions import ExternalServiceError, NotFoundException, ValidationException
-from app.aims.constants import AIM_COND_HTTP_ROUTE_READY, AIM_COND_INFERENCE_SERVICE_READY
+from app.aims.constants import (
+    AIM_COND_HTTP_ROUTE_READY,
+    AIM_COND_INFERENCE_SERVICE_READY,
+    AIM_PROFILE_SOURCE_MODEL_LABEL,
+)
 from app.aims.crds import (
     AIMModelProfilesDerivedFrom,
     AIMModelProfilesSpec,
@@ -25,6 +29,7 @@ from app.aims.crds import (
     AIMProfileResource,
     AIMProfileSpec,
     AIMProfileStatus,
+    AIMResourceRequirements,
     AIMServiceResource,
     AIMServiceSpec,
     AIMServiceStatusFields,
@@ -32,19 +37,23 @@ from app.aims.crds import (
     ProfileSelector,
     ResolvedRef,
 )
-from app.aims.enums import AcceleratorType, AIMModelStatus, AIMServiceStatus, OptimizationMetric
+from app.aims.enums import AcceleratorType, AIMModelStatus, AIMServiceStatus, OptimizationMetric, ResolutionScope
 from app.aims.schemas import AIMDeployRequest
 from app.aims.service import (
+    _apply_full_profile,
     _resolve_namespace_deploy_profile,
     deploy_aim,
     get_aim_by_resource_name,
     get_aim_cluster_profile,
+    get_aim_cluster_profile_yaml,
     get_aim_profile,
     get_aim_service,
+    get_aim_service_profile_yaml,
     list_aim_cluster_profiles,
     list_aim_services,
     list_aims,
     list_chattable_aim_services,
+    list_diffusion_aim_services,
     list_transcribable_aim_services,
     undeploy_aim,
 )
@@ -1412,6 +1421,54 @@ async def test_deploy_aim_with_camelcase_deploy_request(kube_client: MagicMock) 
     assert call_kwargs["deploy_request"].auto_scaling == {"metrics": []}
 
 
+def _versioned_catalog_profile(name: str, source_model: str) -> AIMProfileResource:
+    return AIMProfileResource.model_validate(
+        {
+            "metadata": {"name": name, "labels": {AIM_PROFILE_SOURCE_MODEL_LABEL: source_model}},
+            "spec": {
+                "aimId": "google/gemma-3-27b-it",
+                "engine": "vllm",
+                "acceleratorModel": "MI300X",
+                "acceleratorCount": 1,
+                "precision": "bf16",
+                "metric": "latency",
+                "primary": True,
+                "engineArgs": {"max-model-len": -1},
+                "engineEnv": {"VLLM_ROCM_USE_AITER": "1"},
+            },
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_deploy_with_profile_yaml_resolves_within_the_requested_model_version(kube_client: MagicMock) -> None:
+    """Versions of one model publish identical profiles under a shared aimId; the document names no
+    version, so the requested model decides which of them the YAML is based on."""
+    aim = make_aim_cluster_model(name="gemma-3-27b-0-13-0", aim_id="google/gemma-3-27b-it")
+    older = _versioned_catalog_profile("gemma-profile-0-11-1", source_model="gemma-3-27b-0-11-1")
+    requested = _versioned_catalog_profile("gemma-profile-0-13-0", source_model="gemma-3-27b-0-13-0")
+    req = AIMDeployRequest(
+        model="gemma-3-27b-0-13-0",
+        profileYaml="metadata: {engine: vllm, accelerator_model: MI300X, precision: bf16, metric: latency}\n"
+        "engine_args: {max-model-len: 8192}\n"
+        "env_vars: {VLLM_ROCM_USE_AITER: '1'}\n",
+    )
+
+    with (
+        patch("app.aims.service.get_aim_by_name", return_value=aim),
+        patch("app.aims.service.get_aim_cluster_profiles_from_k8s", return_value=[older, requested]),
+        patch("app.aims.service.get_aim_profile_from_k8s", return_value=None),
+        patch("app.aims.service.create_aim_service_in_k8s", return_value=make_aim_service_k8s()) as mock_create,
+    ):
+        await deploy_aim(kube_client, req, "ns", "user")
+
+    deployed = mock_create.call_args.kwargs["deploy_request"]
+    assert deployed.profile_name == "gemma-profile-0-13-0"
+    assert deployed.engine_args == {"max-model-len": 8192}
+    # The manifest builder marks the service as custom from this field, so it must survive the translation.
+    assert deployed.profile_yaml == req.profile_yaml
+
+
 @pytest.mark.asyncio
 async def test_undeploy_aim(kube_client: MagicMock) -> None:
     """Test undeploying an AIM."""
@@ -1581,3 +1638,448 @@ async def test_list_transcribable_aim_services(kube_client: MagicMock) -> None:
         result = await list_transcribable_aim_services(kube_client, "ns")
     assert len(result) == 1
     mock_list.assert_called_once_with(kube_client, "ns", capability=InferenceCapability.TRANSCRIPTION)
+
+
+@pytest.mark.asyncio
+async def test_list_diffusion_aim_services(kube_client: MagicMock) -> None:
+    """Diffusion lister requests the diffusion capability from the gateway."""
+    conditions = [
+        {"type": AIM_COND_INFERENCE_SERVICE_READY, "status": "True"},
+        {"type": AIM_COND_HTTP_ROUTE_READY, "status": "True"},
+    ]
+    svc = make_aim_service_k8s(conditions=conditions)
+    with patch("app.aims.service.get_aim_services_from_k8s", return_value=[svc]) as mock_list:
+        result = await list_diffusion_aim_services(kube_client, "ns")
+    assert len(result) == 1
+    mock_list.assert_called_once_with(kube_client, "ns", capability=InferenceCapability.DIFFUSION)
+
+
+_GEMMA_METADATA = "metadata: {engine: vllm, accelerator_model: MI300X, precision: bf16, metric: latency}\n"
+
+
+@pytest.mark.asyncio
+async def test_apply_full_profile_prefers_the_request_profile_name(kube_client: MagicMock) -> None:
+    """An explicit profileName beats both the file's base_profile and metadata matching."""
+    explicit = _versioned_catalog_profile("explicit", source_model="gemma-3-27b-0-13-0")
+    req = AIMDeployRequest(
+        model="gemma-3-27b-0-13-0",
+        profileName="explicit",
+        profileYaml="metadata: {base_profile: explicit}\nenv_vars: {VLLM_ROCM_USE_AITER: '1'}\n",
+    )
+
+    with (
+        patch("app.aims.service.get_aim_cluster_profile_from_k8s", return_value=explicit) as mock_get,
+        patch("app.aims.service.get_aim_cluster_profiles_from_k8s") as mock_list,
+    ):
+        updated, _, _ = await _apply_full_profile(kube_client, req, "google/gemma-3-27b-it", "gemma-3-27b-0-13-0")
+
+    mock_get.assert_awaited_once()
+    mock_list.assert_not_called()
+    assert updated.profile_name == "explicit"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pinned_by", ["profile_name", "file_base_profile", "metadata"])
+async def test_apply_full_profile_refuses_a_base_a_project_profile_shadows(
+    kube_client: MagicMock, pinned_by: str
+) -> None:
+    """The engine resolves a project profile before a catalog one of the same name, so the overrides would miss."""
+    catalog = _versioned_catalog_profile("shared-name", source_model="gemma-3-27b-0-13-0")
+    document = {
+        "profile_name": "env_vars: {VLLM_ROCM_USE_AITER: '1'}\n",
+        "file_base_profile": "metadata: {base_profile: shared-name}\nenv_vars: {VLLM_ROCM_USE_AITER: '1'}\n",
+        "metadata": f"{_GEMMA_METADATA}env_vars: {{VLLM_ROCM_USE_AITER: '1'}}\n",
+    }[pinned_by]
+    req = AIMDeployRequest(
+        model="gemma-3-27b-0-13-0",
+        profileYaml=document,
+        **({"profileName": "shared-name"} if pinned_by == "profile_name" else {}),
+    )
+
+    with (
+        patch("app.aims.service.get_aim_cluster_profile_from_k8s", return_value=catalog),
+        patch("app.aims.service.get_aim_cluster_profiles_from_k8s", return_value=[catalog]),
+        patch("app.aims.service.get_aim_profile_from_k8s", return_value=make_aim_cluster_profile(name="shared-name")),
+        pytest.raises(ValidationException, match="project has its own profile named 'shared-name'"),
+    ):
+        await _apply_full_profile(
+            kube_client, req, "google/gemma-3-27b-it", "gemma-3-27b-0-13-0", namespace="test-namespace"
+        )
+
+
+@pytest.mark.asyncio
+async def test_apply_full_profile_accepts_a_base_no_project_profile_shadows(kube_client: MagicMock) -> None:
+    catalog = _versioned_catalog_profile("catalog-only", source_model="gemma-3-27b-0-13-0")
+    req = AIMDeployRequest(
+        model="gemma-3-27b-0-13-0", profileName="catalog-only", profileYaml="env_vars: {VLLM_ROCM_USE_AITER: '1'}\n"
+    )
+
+    with (
+        patch("app.aims.service.get_aim_cluster_profile_from_k8s", return_value=catalog),
+        patch("app.aims.service.get_aim_profile_from_k8s", return_value=None) as mock_project,
+    ):
+        updated, _, _ = await _apply_full_profile(
+            kube_client, req, "google/gemma-3-27b-it", "gemma-3-27b-0-13-0", namespace="test-namespace"
+        )
+
+    mock_project.assert_awaited_once_with(kube_client, "test-namespace", "catalog-only")
+    assert updated.profile_name == "catalog-only"
+
+
+@pytest.mark.asyncio
+async def test_apply_full_profile_uses_the_file_base_profile(kube_client: MagicMock) -> None:
+    """A base_profile in the file pins the base even when several profiles match the metadata."""
+    first = _versioned_catalog_profile("first", source_model="gemma-3-27b-0-13-0")
+    second = _versioned_catalog_profile("second", source_model="gemma-3-27b-0-13-0")
+    req = AIMDeployRequest(
+        model="gemma-3-27b-0-13-0",
+        profileYaml="metadata: {base_profile: second, engine: vllm, accelerator_model: MI300X}\n"
+        "env_vars: {VLLM_ROCM_USE_AITER: '1'}\n",
+    )
+
+    with patch("app.aims.service.get_aim_cluster_profiles_from_k8s", return_value=[first, second]):
+        updated, translation, _ = await _apply_full_profile(
+            kube_client, req, "google/gemma-3-27b-it", "gemma-3-27b-0-13-0"
+        )
+
+    assert updated.profile_name == "second"
+    assert translation.request_update["profile_name"] == "second"
+
+
+@pytest.mark.asyncio
+async def test_apply_full_profile_matches_metadata_without_a_base_profile(kube_client: MagicMock) -> None:
+    """Without a named base, the profile matching the document's metadata is used."""
+    only = _versioned_catalog_profile("only", source_model="gemma-3-27b-0-13-0")
+    req = AIMDeployRequest(
+        model="gemma-3-27b-0-13-0", profileYaml=_GEMMA_METADATA + "env_vars: {VLLM_ROCM_USE_AITER: '1'}\n"
+    )
+
+    with patch("app.aims.service.get_aim_cluster_profiles_from_k8s", return_value=[only]):
+        updated, _, _ = await _apply_full_profile(kube_client, req, "google/gemma-3-27b-it", "gemma-3-27b-0-13-0")
+
+    assert updated.profile_name == "only"
+
+
+@pytest.mark.asyncio
+async def test_apply_full_profile_refuses_a_profile_name_that_differs_from_the_file_base(
+    kube_client: MagicMock,
+) -> None:
+    """Two different bases cannot both be honoured, so the conflict is refused rather than one winning."""
+    req = AIMDeployRequest(
+        model="gemma-3-27b-0-13-0", profileName="explicit", profileYaml="metadata: {base_profile: other}\n"
+    )
+
+    with (
+        patch("app.aims.service.get_aim_cluster_profile_from_k8s") as mock_get,
+        pytest.raises(ValidationException, match="explicit.*other"),
+    ):
+        await _apply_full_profile(kube_client, req, "google/gemma-3-27b-it", "gemma-3-27b-0-13-0")
+
+    mock_get.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_apply_full_profile_refuses_a_named_profile_of_another_model_version(kube_client: MagicMock) -> None:
+    """profileName is looked up catalog-wide, so it gets the model scoping the listed profiles get."""
+    foreign = _versioned_catalog_profile("foreign", source_model="gemma-3-27b-0-11-1")
+    req = AIMDeployRequest(
+        model="gemma-3-27b-0-13-0", profileName="foreign", profileYaml="env_vars: {VLLM_ROCM_USE_AITER: '1'}\n"
+    )
+
+    with (
+        patch("app.aims.service.get_aim_cluster_profile_from_k8s", return_value=foreign),
+        pytest.raises(ValidationException, match="foreign.*another version"),
+    ):
+        await _apply_full_profile(kube_client, req, "google/gemma-3-27b-it", "gemma-3-27b-0-13-0")
+
+
+@pytest.mark.asyncio
+async def test_apply_full_profile_accepts_a_named_profile_that_states_no_aim_id(kube_client: MagicMock) -> None:
+    """An unstamped profile is a gap in provenance, not evidence of belonging to another model."""
+    unstamped = _versioned_catalog_profile("unstamped", source_model="gemma-3-27b-0-13-0")
+    unstamped.spec.aim_id = ""
+    req = AIMDeployRequest(
+        model="gemma-3-27b-0-13-0", profileName="unstamped", profileYaml="env_vars: {VLLM_ROCM_USE_AITER: '1'}\n"
+    )
+
+    with patch("app.aims.service.get_aim_cluster_profile_from_k8s", return_value=unstamped):
+        updated, _, _ = await _apply_full_profile(kube_client, req, "google/gemma-3-27b-it", "gemma-3-27b-0-13-0")
+
+    assert updated.profile_name == "unstamped"
+
+
+@pytest.mark.asyncio
+async def test_apply_full_profile_accepts_a_named_profile_when_the_model_states_no_aim_id(
+    kube_client: MagicMock,
+) -> None:
+    """Without an aim_id on the model there is nothing to hold the profile's aim_id against."""
+    named = _versioned_catalog_profile("named", source_model="gemma-3-27b-0-13-0")
+    req = AIMDeployRequest(
+        model="gemma-3-27b-0-13-0", profileName="named", profileYaml="env_vars: {VLLM_ROCM_USE_AITER: '1'}\n"
+    )
+
+    with patch("app.aims.service.get_aim_cluster_profile_from_k8s", return_value=named):
+        updated, _, _ = await _apply_full_profile(kube_client, req, None, "gemma-3-27b-0-13-0")
+
+    assert updated.profile_name == "named"
+
+
+@pytest.mark.asyncio
+async def test_apply_full_profile_refuses_a_named_profile_of_another_model_when_the_file_omits_aim_id(
+    kube_client: MagicMock,
+) -> None:
+    """The requested model decides, so a file that leaves out aim_id cannot pin another model's profile."""
+    other = _versioned_catalog_profile("other", source_model="gemma-3-27b-0-13-0")
+    other.spec.aim_id = "meta-llama/llama-3-8b"
+    req = AIMDeployRequest(
+        model="gemma-3-27b-0-13-0", profileName="other", profileYaml="env_vars: {VLLM_ROCM_USE_AITER: '1'}\n"
+    )
+
+    with (
+        patch("app.aims.service.get_aim_cluster_profile_from_k8s", return_value=other),
+        pytest.raises(ValidationException, match="meta-llama/llama-3-8b.*google/gemma-3-27b-it"),
+    ):
+        await _apply_full_profile(kube_client, req, "google/gemma-3-27b-it", "gemma-3-27b-0-13-0")
+
+
+@pytest.mark.asyncio
+async def test_apply_full_profile_returns_the_base_with_the_added_features(kube_client: MagicMock) -> None:
+    base = _versioned_catalog_profile("base", source_model="gemma-3-27b-0-13-0")
+    req = AIMDeployRequest(
+        model="gemma-3-27b-0-13-0",
+        profileYaml=_GEMMA_METADATA + "features: [adapters]\nengine_args: {max-model-len: -1}\n"
+        "env_vars: {VLLM_ROCM_USE_AITER: '1'}\n",
+    )
+
+    with patch("app.aims.service.get_aim_cluster_profiles_from_k8s", return_value=[base]):
+        _, _, effective = await _apply_full_profile(kube_client, req, "google/gemma-3-27b-it", "gemma-3-27b-0-13-0")
+
+    assert effective.spec.features == [*base.spec.features, "adapters"]
+    assert base.spec.features == []
+
+
+@pytest.mark.asyncio
+async def test_deploy_with_profile_yaml_validates_adapters_against_the_effective_profile(
+    kube_client: MagicMock,
+) -> None:
+    """A file adding the adapters feature must pass the adapter check the base alone would fail."""
+    aim = make_aim_cluster_model(name="gemma-3-27b-0-13-0", aim_id="google/gemma-3-27b-it")
+    base = _versioned_catalog_profile("gemma-profile-0-13-0", source_model="gemma-3-27b-0-13-0")
+    req = AIMDeployRequest(
+        model="gemma-3-27b-0-13-0",
+        adapterMode="dynamic",
+        profileYaml="metadata: {base_profile: gemma-profile-0-13-0}\n"
+        "features: [adapters]\n"
+        "engine_args: {max-model-len: -1}\n"
+        "env_vars: {VLLM_ROCM_USE_AITER: '1'}\n",
+    )
+
+    with (
+        patch("app.aims.service.get_aim_by_name", return_value=aim),
+        patch("app.aims.service.get_aim_cluster_profiles_from_k8s", return_value=[base]),
+        patch("app.aims.service.get_aim_profile_from_k8s", return_value=None),
+        patch("app.aims.service._validate_deploy_adapters", return_value=None) as mock_validate,
+        patch("app.aims.service.create_aim_service_in_k8s", return_value=make_aim_service_k8s()),
+    ):
+        await deploy_aim(kube_client, req, "ns", "user")
+
+    pinned = mock_validate.call_args.kwargs["pinned_profile"]
+    assert pinned.metadata.name == "gemma-profile-0-13-0"
+    assert "adapters" in pinned.spec.features
+
+
+@pytest.mark.asyncio
+async def test_apply_full_profile_refuses_a_base_profile_of_another_model(kube_client: MagicMock) -> None:
+    """A base_profile the model does not offer is refused by name rather than silently ignored."""
+    mine = _versioned_catalog_profile("mine", source_model="gemma-3-27b-0-13-0")
+    foreign = _versioned_catalog_profile("foreign", source_model="gemma-3-27b-0-11-1")
+    req = AIMDeployRequest(model="gemma-3-27b-0-13-0", profileYaml="metadata: {base_profile: foreign}\n")
+
+    with (
+        patch("app.aims.service.get_aim_cluster_profiles_from_k8s", return_value=[mine, foreign]),
+        pytest.raises(ValidationException, match="foreign"),
+    ):
+        await _apply_full_profile(kube_client, req, "google/gemma-3-27b-it", "gemma-3-27b-0-13-0")
+
+
+@pytest.mark.asyncio
+async def test_deploy_with_profile_yaml_forwards_extra_overrides_and_resources(kube_client: MagicMock) -> None:
+    """Parts of the file with no request field reach the manifest builder through the gateway call."""
+    aim = make_aim_cluster_model(name="gemma-3-27b-0-13-0", aim_id="google/gemma-3-27b-it")
+    base = _versioned_catalog_profile("gemma-profile-0-13-0", source_model="gemma-3-27b-0-13-0")
+    req = AIMDeployRequest(
+        model="gemma-3-27b-0-13-0",
+        profileYaml="metadata: {base_profile: gemma-profile-0-13-0, accelerator_model: MI325X}\n"
+        "engine_args: {max-model-len: -1}\n"
+        "env_vars: {VLLM_ROCM_USE_AITER: '1'}\n"
+        "resources: {requests: {memory: 40Gi}}\n",
+    )
+
+    with (
+        patch("app.aims.service.get_aim_by_name", return_value=aim),
+        patch("app.aims.service.get_aim_cluster_profiles_from_k8s", return_value=[base]),
+        patch("app.aims.service.get_aim_profile_from_k8s", return_value=None),
+        patch("app.aims.service.create_aim_service_in_k8s", return_value=make_aim_service_k8s()) as mock_create,
+    ):
+        await deploy_aim(kube_client, req, "ns", "user")
+
+    kwargs = mock_create.call_args.kwargs
+    assert kwargs["extra_profile_overrides"]["acceleratorModel"] == "MI325X"
+    assert kwargs["resources"] == {"requests": {"memory": "40Gi"}}
+
+
+@pytest.mark.asyncio
+async def test_deploy_without_profile_yaml_forwards_no_extras(kube_client: MagicMock) -> None:
+    aim = make_aim_cluster_model()
+    req = AIMDeployRequest(model="meta-llama-3-8b")
+
+    with (
+        patch("app.aims.service.get_aim_by_name", return_value=aim),
+        patch("app.aims.service.create_aim_service_in_k8s", return_value=make_aim_service_k8s()) as mock_create,
+    ):
+        await deploy_aim(kube_client, req, "ns", "user")
+
+    assert mock_create.call_args.kwargs["extra_profile_overrides"] is None
+    assert mock_create.call_args.kwargs["resources"] is None
+
+
+@pytest.mark.asyncio
+async def test_get_aim_service_profile_yaml_passes_base_name_and_resources(kube_client: MagicMock) -> None:
+    """The download names the catalog profile the deployment was based on and carries its pod resources."""
+    svc = make_aim_service_k8s(profile_name="catalog-base")
+    svc.spec.resources = AIMResourceRequirements(requests={"memory": "40Gi"})
+    resolved = make_aim_cluster_profile(name="resolved-profile")
+
+    with (
+        patch("app.aims.service.get_aim_service_from_k8s", return_value=svc),
+        patch("app.aims.service.resolve_recorded_profile", return_value=resolved),
+        patch("app.aims.service.profile_yaml.profile_to_yaml", return_value="yaml") as mock_to_yaml,
+    ):
+        name, content = await get_aim_service_profile_yaml(kube_client, "ns", uuid4())
+
+    assert (name, content) == ("resolved-profile", "yaml")
+    mock_to_yaml.assert_called_once_with(resolved, base_name="catalog-base", resources=svc.spec.resources)
+
+
+@pytest.mark.asyncio
+async def test_get_aim_service_profile_yaml_without_base_or_resources(kube_client: MagicMock) -> None:
+    svc = make_aim_service_k8s()
+    resolved = make_aim_cluster_profile(name="resolved-profile")
+
+    with (
+        patch("app.aims.service.get_aim_service_from_k8s", return_value=svc),
+        patch("app.aims.service.resolve_recorded_profile", return_value=resolved),
+        patch("app.aims.service.profile_yaml.profile_to_yaml", return_value="yaml") as mock_to_yaml,
+    ):
+        await get_aim_service_profile_yaml(kube_client, "ns", uuid4())
+
+    mock_to_yaml.assert_called_once_with(resolved, base_name=None, resources=None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scope", "expected_base"),
+    [(ResolutionScope.CLUSTER, "resolved-profile"), (ResolutionScope.NAMESPACE, None)],
+)
+async def test_get_aim_service_profile_yaml_of_a_selector_deployment_pins_a_cluster_profile(
+    kube_client: MagicMock, scope: ResolutionScope, expected_base: str | None
+) -> None:
+    """A deployment that chose its profile by selector still downloads with the catalog profile it resolved to."""
+    svc = make_aim_service_k8s()
+    svc.status.resolved_profile = ResolvedRef(name="resolved-profile", scope=scope)
+    resolved = make_aim_cluster_profile(name="resolved-profile")
+
+    with (
+        patch("app.aims.service.get_aim_service_from_k8s", return_value=svc),
+        patch("app.aims.service.resolve_recorded_profile", return_value=resolved),
+        patch("app.aims.service.profile_yaml.profile_to_yaml", return_value="yaml") as mock_to_yaml,
+    ):
+        await get_aim_service_profile_yaml(kube_client, "ns", uuid4())
+
+    mock_to_yaml.assert_called_once_with(resolved, base_name=expected_base, resources=None)
+
+
+@pytest.mark.asyncio
+async def test_get_aim_cluster_profile_yaml_pins_the_profile_as_its_own_base(kube_client: MagicMock) -> None:
+    """An upload of the document picks the same catalog profile it was downloaded from."""
+    profile = make_aim_cluster_profile(name="catalog-profile")
+
+    with (
+        patch("app.aims.service.get_aim_cluster_profile_from_k8s", return_value=profile),
+        patch("app.aims.service.profile_yaml.profile_to_yaml", return_value="yaml") as mock_to_yaml,
+    ):
+        content = await get_aim_cluster_profile_yaml(kube_client, "catalog-profile")
+
+    assert content == "yaml"
+    mock_to_yaml.assert_called_once_with(profile, base_name="catalog-profile")
+
+
+@pytest.mark.asyncio
+async def test_get_aim_cluster_profile_yaml_unknown_profile_is_not_found(kube_client: MagicMock) -> None:
+    with (
+        patch("app.aims.service.get_aim_cluster_profile_from_k8s", return_value=None),
+        pytest.raises(NotFoundException),
+    ):
+        await get_aim_cluster_profile_yaml(kube_client, "missing")
+
+
+@pytest.mark.asyncio
+async def test_deploy_with_profile_yaml_is_refused_for_a_namespace_model(kube_client: MagicMock) -> None:
+    """Fine-tuned and custom models resolve their own profile, so a file has nothing to be based on."""
+    req = AIMDeployRequest(model="custom-model", profileYaml="env_vars: {VLLM_X: '1'}\n")
+
+    with (
+        patch("app.aims.service.get_aim_by_name", return_value=None),
+        patch("app.aims.service.get_aim_model_from_k8s", return_value=_make_custom_namespace_aim_model()),
+        patch("app.aims.service.create_namespace_aim_service_in_k8s", new_callable=AsyncMock) as mock_create,
+        pytest.raises(ValidationException, match="only supported for catalog models"),
+    ):
+        await deploy_aim(kube_client, req, "ns", "user")
+
+    mock_create.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_apply_full_profile_reports_an_unknown_requested_profile_as_not_found(kube_client: MagicMock) -> None:
+    req = AIMDeployRequest(model="gemma", profileName="missing", profileYaml="env_vars: {VLLM_X: '1'}\n")
+
+    with (
+        patch("app.aims.service.get_aim_cluster_profile_from_k8s", return_value=None),
+        pytest.raises(NotFoundException, match="'missing' not found"),
+    ):
+        await _apply_full_profile(kube_client, req, "google/gemma-3-27b-it", "gemma")
+
+
+@pytest.mark.asyncio
+async def test_apply_full_profile_lists_only_the_profiles_of_the_requested_model(kube_client: MagicMock) -> None:
+    """The catalog is read narrowed to the model's aimId, and left unnarrowed when the model has none yet."""
+    profile = _versioned_catalog_profile("gemma-profile", source_model="gemma")
+    req = AIMDeployRequest(model="gemma", profileYaml=_GEMMA_METADATA + "env_vars: {VLLM_ROCM_USE_AITER: '1'}\n")
+
+    with patch("app.aims.service.get_aim_cluster_profiles_from_k8s", return_value=[profile]) as mock_list:
+        await _apply_full_profile(kube_client, req, "google/gemma-3-27b-it", "gemma")
+        await _apply_full_profile(kube_client, req, None, "gemma")
+
+    assert [call.kwargs for call in mock_list.call_args_list] == [
+        {"aim_ids": ["google/gemma-3-27b-it"]},
+        {"aim_ids": None},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_get_aim_service_profile_yaml_unknown_service_is_not_found(kube_client: MagicMock) -> None:
+    with (
+        patch("app.aims.service.get_aim_service_from_k8s", return_value=None),
+        pytest.raises(NotFoundException, match="not found in Kubernetes"),
+    ):
+        await get_aim_service_profile_yaml(kube_client, "ns", uuid4())
+
+
+@pytest.mark.asyncio
+async def test_get_aim_service_profile_yaml_before_a_profile_resolves_is_not_found(kube_client: MagicMock) -> None:
+    with (
+        patch("app.aims.service.get_aim_service_from_k8s", return_value=make_aim_service_k8s()),
+        patch("app.aims.service.resolve_recorded_profile", return_value=None),
+        pytest.raises(NotFoundException, match="has not resolved a profile"),
+    ):
+        await get_aim_service_profile_yaml(kube_client, "ns", uuid4())

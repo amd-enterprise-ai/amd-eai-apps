@@ -14,7 +14,9 @@ Resource            resources/aiwb_chat.resource
 Resource            resources/aiwb_aims.resource
 Resource            resources/airm_keywords.resource
 Resource            resources/airm_projects.resource
-Suite Teardown      Clean Up All Tracked Resources
+Suite Teardown      Run Keywords    AIM deployments created by this suite are removed
+...                 AND    Clean Up All Tracked Resources
+...                 AND    Release quota held by shared projects
 
 
 *** Test Cases ***
@@ -22,7 +24,7 @@ Chattable AIM services only include ready models
     [Documentation]    Verify that listing inference deployments with the chat capability
     ...    filter returns only AIMs whose serving stack is fully ready
     ...    (InferenceServiceReady and HTTPRouteReady). A running AIM should appear in the list.
-    [Tags]    chat    aims    chattable    gpu
+    [Tags]    chat    aims    chattable    requires-gpu    needs-aim-images    requires-gpu-unallocated:1
 
     Given a ready project with user access exists
     And the project has GPU quota available

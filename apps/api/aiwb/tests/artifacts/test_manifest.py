@@ -11,8 +11,14 @@ import yaml
 from minio.error import S3Error
 
 from api_common.exceptions import ExternalServiceError, ForbiddenException
-from app.artifacts.manifest import AdapterManifest, read_adapter_manifest, write_adapter_manifest
+from app.artifacts.manifest import (
+    AdapterManifest,
+    TrainingDatasetRef,
+    read_adapter_manifest,
+    write_adapter_manifest,
+)
 from app.minio import MinioClient
+from app.models.schemas import FinetuningHyperparameters
 
 _BUCKET = "default-bucket"
 _KEY = "test-namespace/adapters/my-adapter/adapter-manifest.yaml"
@@ -148,3 +154,110 @@ async def test_write_then_read_round_trips() -> None:
     recovered = await read_adapter_manifest(minio_client, _BUCKET, _KEY)
 
     assert recovered == original
+
+
+@pytest.mark.asyncio
+async def test_write_then_read_round_trips_training_provenance() -> None:
+    """Provenance survives the writer and reader, including the nulls a full-parameter run records."""
+    minio_client = _make_minio_client()
+    original = AdapterManifest(
+        model_id="org/my-adapter",
+        hyperparameters=FinetuningHyperparameters(batch_size=8, epochs=None, learning_rate=None, lora=None),
+        training_datasets=[TrainingDatasetRef(id="d-1", name="support-chats")],
+    )
+
+    await write_adapter_manifest(minio_client, _BUCKET, _KEY, original)
+    minio_client.download_object.return_value = minio_client.upload_object.call_args.kwargs["data"]
+
+    assert await read_adapter_manifest(minio_client, _BUCKET, _KEY) == original
+
+
+@pytest.mark.asyncio
+async def test_read_ignores_fields_it_does_not_know() -> None:
+    """A manifest written by a later version stays readable by this one."""
+    minio_client = _make_minio_client()
+    minio_client.download_object.return_value = b"modelId: org/my-adapter\nsomethingNew: 1\n"
+
+    manifest = await read_adapter_manifest(minio_client, _BUCKET, _KEY)
+
+    assert manifest == AdapterManifest(model_id="org/my-adapter")
+
+
+_IDENTITY = {"modelId": "org/my-adapter", "compatibleWith": ["org/base-model"], "rank": 8}
+
+
+async def _read_manifest_with(extra: dict) -> AdapterManifest | None:
+    minio_client = _make_minio_client()
+    minio_client.download_object.return_value = yaml.safe_dump({**_IDENTITY, **extra}).encode("utf-8")
+    return await read_adapter_manifest(minio_client, _BUCKET, _KEY)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "hyperparameters",
+    [
+        pytest.param(
+            {"batchSize": "many", "epochs": [], "learningRate": "fast", "lora": {"rank": "x"}}, id="wrong-types"
+        ),
+        pytest.param({"lora": {"rank": 8, "alpha": 16, "dropout": 0.1}}, id="partial-block"),
+        pytest.param("batchSize=8", id="not-a-mapping"),
+    ],
+)
+async def test_read_keeps_identity_when_hyperparameters_are_unreadable(hyperparameters: object) -> None:
+    """Provenance must never block restoring the adapter's identity, so a hand-edited block is dropped."""
+    manifest = await _read_manifest_with({"hyperparameters": hyperparameters})
+
+    assert manifest == AdapterManifest(model_id="org/my-adapter", compatible_with=["org/base-model"], rank=8)
+
+
+@pytest.mark.asyncio
+async def test_read_keeps_identity_when_training_datasets_are_unreadable() -> None:
+    manifest = await _read_manifest_with({"trainingDatasets": [{"id": "d-1"}]})
+
+    assert manifest == AdapterManifest(model_id="org/my-adapter", compatible_with=["org/base-model"], rank=8)
+
+
+@pytest.mark.asyncio
+async def test_read_keeps_the_provenance_block_that_is_readable_beside_one_that_is_not() -> None:
+    manifest = await _read_manifest_with(
+        {"hyperparameters": "garbage", "trainingDatasets": [{"id": "d-1", "name": "support-chats"}]}
+    )
+
+    assert manifest is not None
+    assert manifest.hyperparameters is None
+    assert manifest.training_datasets == [TrainingDatasetRef(id="d-1", name="support-chats")]
+
+
+@pytest.mark.asyncio
+async def test_read_accepts_provenance_spelled_with_field_names() -> None:
+    """The model accepts field names as well as aliases, and lenient reading must not narrow that."""
+    hyperparameters = {"batch_size": 8, "epochs": None, "learning_rate": None, "lora": None}
+
+    manifest = await _read_manifest_with(
+        {"hyperparameters": hyperparameters, "training_datasets": [{"id": "d-1", "name": "support-chats"}]}
+    )
+
+    assert manifest is not None
+    assert manifest.hyperparameters == FinetuningHyperparameters(
+        batch_size=8, epochs=None, learning_rate=None, lora=None
+    )
+    assert manifest.training_datasets == [TrainingDatasetRef(id="d-1", name="support-chats")]
+
+
+@pytest.mark.asyncio
+async def test_read_drops_unreadable_provenance_spelled_with_field_names() -> None:
+    """The model accepts field names as well as aliases, so an unreadable block spelled that way would
+    fail the whole read if the lenient reader did not claim it.
+
+    A valid block validates either way, so only an unreadable one shows that the reader drops it.
+    """
+    manifest = await _read_manifest_with({"training_datasets": [{"id": "d-1"}]})
+
+    assert manifest == AdapterManifest(model_id="org/my-adapter", compatible_with=["org/base-model"], rank=8)
+
+
+@pytest.mark.asyncio
+async def test_read_still_raises_when_an_identity_field_is_malformed() -> None:
+    """Leniency covers provenance only; a corrupt adapter id is storage corruption."""
+    with pytest.raises(ExternalServiceError):
+        await _read_manifest_with({"modelId": ["not", "a", "string"]})

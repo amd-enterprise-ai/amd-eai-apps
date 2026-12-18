@@ -150,7 +150,7 @@ async def download_dataset_file(
     stat = await asyncio.to_thread(minio_client.stat_object, MINIO_BUCKET, object_key)
 
     return StreamingResponse(
-        download_from_s3_stream(dataset, minio_client),
+        download_from_s3_stream(object_key, dataset.id, minio_client),
         media_type="application/jsonl; charset=utf-8",
         headers={
             "Content-Disposition": f'attachment; filename="{file_name}"',

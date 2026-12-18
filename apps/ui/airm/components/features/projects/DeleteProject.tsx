@@ -59,7 +59,7 @@ export const DeleteProject: React.FC<Props> = ({ project }) => {
         <p>{t('settings.delete.message')}</p>
         <ActionButton
           primary
-          aria-label={t('settings.delete.action') || ''}
+          aria-label={t('settings.delete.action')}
           className="mt-6 max-w-48"
           color="danger"
           size="sm"

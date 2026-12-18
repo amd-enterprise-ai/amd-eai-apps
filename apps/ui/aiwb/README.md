@@ -86,12 +86,12 @@ Browser-based E2E tests live in `specs/` and use Robot Framework with Browser Li
 cd apps/ui/aiwb/specs
 uv sync --project ..
 uv run --project .. rfbrowser init chromium
-uv run --project .. robot --argumentfile arguments.txt --exclude gpu .
+uv run --project .. robot --argumentfile arguments.txt .
 ```
 
 Requires a running AIWB deployment with a valid kubeconfig context (or set `AIWB_UI_URL` directly).
 
-Results are written to `specs/results/`. Open `log.html` for the full execution log. Failed tests include linked screenshots named by test case, also available as files in the results directory. See `specs/CLAUDE.md` for architecture details and tag reference.
+Results are written to `specs/results/`. Open `log.html` for the full execution log. Failed tests include linked screenshots named by test case, also available as files in the results directory.
 
 ## Builds and deployment
 

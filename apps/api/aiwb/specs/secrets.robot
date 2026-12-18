@@ -24,7 +24,7 @@ Test Teardown       Run Keywords
 *** Test Cases ***
 Create secret via AIWB API
     [Documentation]    Verify creating a secret via AIWB API
-    [Tags]    secret    smoke    create
+    [Tags]    secret    smoke    create    pr-smoke
 
     Given a ready project with user access exists
     When a secret "test-secret" with use case "HuggingFace" is created via AIWB
@@ -72,7 +72,7 @@ Get secret details
 
 Create S3 secret via AIWB API
     [Documentation]    Verify an S3 secret with valid credentials can be created via AIWB
-    [Tags]    secret    smoke    create    s3
+    [Tags]    secret    smoke    create    s3    pr-smoke
 
     Given a ready project with user access exists
     When a secret "s3-creds" with use case "S3" is created via AIWB

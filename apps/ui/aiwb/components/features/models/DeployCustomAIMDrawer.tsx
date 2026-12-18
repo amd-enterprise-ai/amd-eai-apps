@@ -22,6 +22,7 @@ import { DeployProfileFields } from '@/components/features/models/DeployProfileF
 import {
   createAimScalingPolicyConfig,
   DEFAULT_AUTOSCALING,
+  type InferenceCapability,
 } from '@/lib/app/aims';
 import type { CustomProfileResponse } from '@/lib/app/custom-profiles';
 import { deployInference } from '@/lib/app/inference';
@@ -52,6 +53,8 @@ interface Props {
   supportsProfileSelection?: boolean;
   /** Profile the deploy was started from, when it began at a specific one. */
   initialProfile?: CustomProfileResponse;
+  /** What the deployment will serve; defaults to chat. */
+  capability?: InferenceCapability;
   /**
    * Called after a successful deploy, in addition to the drawer's own
    * invalidation of the canonical aim-services list. Consumers use this to
@@ -145,6 +148,7 @@ export const DeployCustomAIMDrawer = ({
   onDeployed,
   supportsProfileSelection = false,
   initialProfile,
+  capability,
 }: Props) => {
   const { t } = useTranslation('models');
   const { toast } = useSystemToast();
@@ -223,6 +227,14 @@ export const DeployCustomAIMDrawer = ({
             <div className="text-2xl font-bold">{model.name}</div>
             {model.canonicalName && (
               <p className="text-muted">{model.canonicalName}</p>
+            )}
+            {capability === 'transcription' && (
+              <p
+                className="text-small text-muted"
+                data-testid="deploy-custom-aim-capability"
+              >
+                {t('deployCustomAIMDrawer.header.transcription')}
+              </p>
             )}
             {sourceUri && (
               <p className="text-small text-muted wrap-break-words mt-1">

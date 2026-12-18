@@ -118,6 +118,10 @@ async def list_inference_deployments(
         live_services = await aims_service.list_transcribable_aim_services(kube_client, project)
         if live_status_filter:
             live_services = [s for s in live_services if s.status.status in live_status_filter]
+    elif capability is InferenceCapability.DIFFUSION:
+        live_services = await aims_service.list_diffusion_aim_services(kube_client, project)
+        if live_status_filter:
+            live_services = [s for s in live_services if s.status.status in live_status_filter]
     else:
         live_services = await aims_service.list_aim_services(kube_client, project, status_filter=live_status_filter)
 
@@ -143,9 +147,10 @@ async def update_inference_deployment(
 ) -> AIMServiceResponse:
     # ScalingPolicyMixin's validator has already rejected a partial trio, so autoScaling being set
     # is the same thing as the scaling policy having been asked for.
-    if patch_request.auto_scaling is None and patch_request.adapters is None:
+    if patch_request.auto_scaling is None and patch_request.adapters is None and patch_request.add_adapters is None:
         raise ValidationException(
-            "Nothing to update: supply adapters, or all scaling fields (minReplicas, maxReplicas, autoScaling)."
+            "Nothing to update: supply adapters or addAdapters, or all scaling fields "
+            "(minReplicas, maxReplicas, autoScaling)."
         )
     scaling = None
     if patch_request.auto_scaling is not None:
@@ -163,4 +168,6 @@ async def update_inference_deployment(
         adapters=patch_request.adapters,
         scaling=scaling,
         minio_client=minio_client,
+        add_adapters=patch_request.add_adapters,
+        expected_generation=patch_request.expected_generation,
     )

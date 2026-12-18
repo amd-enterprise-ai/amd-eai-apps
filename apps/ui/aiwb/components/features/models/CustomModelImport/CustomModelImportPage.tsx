@@ -31,11 +31,16 @@ import {
 import {
   buildOnboardSourceFields,
   buildPreviewRequest,
+  isSpeechToTextSource,
   isValidS3Uri,
   onboardModel,
   previewModelSource,
 } from '@/lib/app/model-import';
-import type { RuntimeSelectionBlock } from '@/lib/app/runtimeProfileCatalog';
+import {
+  getAudioCapableImageFamily,
+  getLatestImageTag,
+  type RuntimeSelectionBlock,
+} from '@/lib/app/runtimeProfileCatalog';
 import {
   formValuesToProfileOverrides,
   formValuesToProfilePatch,
@@ -191,7 +196,7 @@ export const CustomModelImportPage = ({
             .trim()
             .min(1, { message: t('errors.acceleratorRequired') }),
           acceleratorCount: z.coerce
-            .number()
+            .number<number>()
             .int()
             .min(1, { message: t('errors.acceleratorCountRequired') }),
           modelPrecision: z
@@ -250,6 +255,30 @@ export const CustomModelImportPage = ({
     mode: 'onBlur',
     resolver: zodResolver(schema),
   });
+
+  const isSpeechModel = isSpeechToTextSource(
+    splitTags(form.watch('tagsInput')),
+  );
+  const selectedImageFamilyId = form.watch('containerImage');
+  const audioImageFamily = getAudioCapableImageFamily(catalog.imageFamilies);
+
+  // A speech-to-text model only transcribes on an image with the audio runtime,
+  // and the catalog default is the first image alphabetically, so default a new
+  // speech model to the audio image. Never override an image the user picked or
+  // the one an edited model was saved with.
+  useEffect(() => {
+    if (
+      isEdit ||
+      !isSpeechModel ||
+      !audioImageFamily ||
+      selectedImageFamilyId === audioImageFamily.familyId ||
+      form.getFieldState('containerImage').isDirty
+    ) {
+      return;
+    }
+    form.setValue('containerImage', audioImageFamily.familyId);
+    form.setValue('containerVersion', getLatestImageTag(audioImageFamily.tags));
+  }, [isEdit, isSpeechModel, audioImageFamily, selectedImageFamilyId, form]);
 
   const returnToList = useCallback(() => {
     router.push(projectPath('/models/custom-models'));
@@ -605,6 +634,7 @@ export const CustomModelImportPage = ({
                 : undefined
             }
             onSelectionStateChange={(state) => setRuntimeBlock(state.block)}
+            isSpeechModel={isSpeechModel}
           />
         ),
         customActions: (

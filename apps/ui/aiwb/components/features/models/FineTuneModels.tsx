@@ -10,7 +10,7 @@ import {
   IconTrash,
 } from '@tabler/icons-react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { useTranslation } from 'next-i18next';
 
@@ -44,6 +44,7 @@ import { getWorkloadStatusVariants } from '@/utils/workloads';
 import {
   ActionButton,
   ActionsToolbar,
+  Alert,
   ClientSideDataTable,
   DateDisplay,
   LinkToast,
@@ -254,6 +255,8 @@ const FineTuneModels = () => {
     isRefetching: isAimServicesRefetching,
     refetch: refetchAimServices,
     dataUpdatedAt: aimServicesDataUpdatedAt,
+    error: aimServicesError,
+    isError: isAimServicesError,
   } = useQuery<AIMService[]>({
     queryKey: ['project', activeProject, 'aim-services'],
     queryFn: () => listAllInferenceDeployments(activeProject!),
@@ -555,6 +558,24 @@ const FineTuneModels = () => {
     }
   }, [modelsError, toast, t]);
 
+  // Without deployments the workload counts are unknown; say so once per outage.
+  // The query polls, and every failed poll yields a new error object, so keying on
+  // the error itself would toast on each poll for as long as the outage lasts.
+  const deploymentsErrorToasted = useRef(false);
+  useEffect(() => {
+    if (!isAimServicesError) {
+      deploymentsErrorToasted.current = false;
+      return;
+    }
+    if (deploymentsErrorToasted.current) return;
+    deploymentsErrorToasted.current = true;
+    toast.error(
+      tWorkloads('notifications.deployments.error', {
+        error: aimServicesError?.message,
+      }),
+    );
+  }, [isAimServicesError, aimServicesError, toast, tWorkloads]);
+
   const columns: TableColumns<ModelsTableField> = [
     {
       key: ModelsTableField.NAME,
@@ -568,7 +589,9 @@ const FineTuneModels = () => {
     },
     {
       key: ModelsTableField.WORKLOADS,
-      sortable: true,
+      // Counts are unknown while deployments cannot be read; sorting would reorder
+      // rows by numbers the column does not show.
+      sortable: !isAimServicesError,
       className: 'w-0 whitespace-nowrap',
     },
     {
@@ -646,6 +669,18 @@ const FineTuneModels = () => {
   const customRenderers: Partial<
     Record<ModelsTableField, (item: ModelRow) => React.ReactNode | string>
   > = {
+    // A failed deployment read must not show as an authoritative zero.
+    [ModelsTableField.WORKLOADS]: (item: ModelRow) => (
+      <span data-testid="fine-tune-model-workloads-count">
+        {isAimServicesError
+          ? '—'
+          : String(
+              (item as ModelRow & { [ModelsTableField.WORKLOADS]?: number })[
+                ModelsTableField.WORKLOADS
+              ] ?? 0,
+            )}
+      </span>
+    ),
     [ModelsTableField.NAME]: (item: ModelRow) => {
       const description = item.description?.trim();
       const canonicalName = item.canonicalName?.trim();
@@ -753,7 +788,17 @@ const FineTuneModels = () => {
         }
       />
 
+      {isAimServicesError && (
+        <Alert
+          status="warning"
+          data-testid="deployments-unavailable-alert"
+          description={tWorkloads('notifications.deployments.unavailable')}
+        />
+      )}
       <ClientSideDataTable
+        // Remount when counts become (un)available so a Workloads sort chosen
+        // before an outage does not keep ordering rows by counts no longer shown.
+        key={isAimServicesError ? 'deployments-unavailable' : 'deployments-ok'}
         data={filteredModels}
         columns={columns}
         className="flex-1 overflow-y-auto"

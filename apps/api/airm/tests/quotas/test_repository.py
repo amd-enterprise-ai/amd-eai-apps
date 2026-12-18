@@ -3,10 +3,13 @@
 # SPDX-License-Identifier: MIT
 
 from datetime import UTC, datetime
+from uuid import uuid4
 
 import pytest
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from api_common.exceptions import ConflictException
 from app.quotas.enums import QuotaStatus
 from app.quotas.repository import (
     create_quota,
@@ -152,6 +155,40 @@ async def test_create_quota_minimum_values(db_session: AsyncSession) -> None:
     assert created_quota.ephemeral_storage_bytes == 0
     assert created_quota.gpu_count == 0
     assert created_quota.status == QuotaStatus.READY.value
+
+
+@pytest.mark.asyncio
+async def test_create_quota_duplicate_project_raises_conflict(db_session: AsyncSession) -> None:
+    env = await factory.create_basic_test_environment(db_session)
+    quota_in = QuotaCreate(
+        cpu_milli_cores=1000,
+        memory_bytes=1024,
+        ephemeral_storage_bytes=1024,
+        gpu_count=1,
+        cluster_id=env.cluster.id,
+        project_id=env.project.id,
+    )
+
+    await create_quota(db_session, env.project.id, env.cluster.id, quota_in, QuotaStatus.READY.value, "creator")
+
+    with pytest.raises(ConflictException, match="A quota already exists for this project"):
+        await create_quota(db_session, env.project.id, env.cluster.id, quota_in, QuotaStatus.READY.value, "creator")
+
+
+@pytest.mark.asyncio
+async def test_create_quota_reraises_unexpected_integrity_error(db_session: AsyncSession) -> None:
+    env = await factory.create_basic_test_environment(db_session)
+    quota_in = QuotaCreate(
+        cpu_milli_cores=1000,
+        memory_bytes=1024,
+        ephemeral_storage_bytes=1024,
+        gpu_count=1,
+        cluster_id=env.cluster.id,
+        project_id=env.project.id,
+    )
+
+    with pytest.raises(IntegrityError):
+        await create_quota(db_session, uuid4(), env.cluster.id, quota_in, QuotaStatus.READY.value, "creator")
 
 
 @pytest.mark.asyncio

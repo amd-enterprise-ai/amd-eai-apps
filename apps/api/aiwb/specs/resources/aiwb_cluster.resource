@@ -11,6 +11,12 @@ Library             Collections
 
 
 *** Keywords ***
+Cluster GPU capacity
+    [Documentation]    Returns how many GPUs the cluster can allocate, as reported by AIWB.
+    ${response}=    Get AIWB Cluster Resources    expected_status=200
+    ${gpu_count}=    Get From Dictionary    ${response.json()}[data][availableResources]    gpuCount
+    RETURN    ${gpu_count}
+
 The user requests the aim-engine image catalog
     [Documentation]    Fetches aim-engine image families for runtime profile selection.
     ${response}=    List aim image families    expected_status=200

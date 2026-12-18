@@ -12,6 +12,7 @@ Resource            resources/custom_model_copy.resource
 Resource            resources/airm_projects.resource
 
 Suite Teardown      Run Keywords    Clean Up All Created Custom Models    AND    Clean Up All Created Projects
+Test Tags           needs-aim-images    requires-base-image-family
 Test Setup          Open test browser
 Test Teardown       Close test browser
 
@@ -20,7 +21,7 @@ Test Teardown       Close test browser
 Custom model copy creates a new card
     [Documentation]    Verify that making a copy from a custom model card succeeds
     ...                and the models grid shows one additional card.
-    [Tags]    ui    models    custom-models    copy    skip
+    [Tags]    ui    models    custom-models    copy    known-gap
 
     Given a ready project with user access exists
     And user is logged in
@@ -34,7 +35,7 @@ Custom model copy creates a new card
 Copy reports an error when the source model is removed
     [Documentation]    Verify that the copy action surfaces a failure toast when
     ...                the source model disappears before copy is submitted.
-    [Tags]    ui    models    custom-models    copy    skip    negative
+    [Tags]    ui    models    custom-models    copy    known-gap    negative
 
     Given a ready project with user access exists
     And user is logged in

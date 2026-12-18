@@ -146,7 +146,7 @@ export const AddS3Storage: React.FC<Props> = ({
       secretId: z
         .string()
         .min(1, { message: t('form.add.field.secretId.error.required') }),
-      type: z.custom<StorageType>(),
+      type: z.custom<StorageType>().optional(),
       bucketUrl: z
         .string()
         .min(1, { message: t('form.add.field.bucketUrl.error.required') })

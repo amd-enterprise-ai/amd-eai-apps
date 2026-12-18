@@ -1,0 +1,18 @@
+{
+  "get pods -n seaweedfs-instance -o json": [0, "{\"items\": []}", ""],
+  "get secret default-minio-tenant-env-configuration -n minio-tenant-default -o name": [
+    0,
+    "secret/default-minio-tenant-env-configuration",
+    ""
+  ],
+  "get pods -n minio-tenant-default -o json": [
+    0,
+    "{\"items\": [{\"metadata\": {\"name\": \"minio-pool-0-0\"}, \"status\": {\"conditions\": [{\"type\": \"Ready\", \"status\": \"True\"}]}}]}",
+    ""
+  ],
+  "get ns seaweedfs-instance": [
+    1,
+    "",
+    "Error from server (NotFound): namespaces \"seaweedfs-instance\" not found"
+  ]
+}

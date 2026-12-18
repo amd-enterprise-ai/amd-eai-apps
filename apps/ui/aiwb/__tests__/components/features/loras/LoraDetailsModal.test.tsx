@@ -15,6 +15,8 @@ import { getAdapterArtifact } from '@/lib/app/artifacts';
 import {
   ARTIFACT_DESCRIPTION_ANNOTATION,
   SUBMITTER_ANNOTATION,
+  TRAINING_DATASETS_ANNOTATION,
+  TRAINING_HYPERPARAMETERS_ANNOTATION,
 } from '@/types/artifacts';
 import { AIM_DISPLAY_NAME_ANNOTATION } from '@/types/aims';
 
@@ -47,6 +49,10 @@ const adapterDetails: Awaited<ReturnType<typeof getAdapterArtifact>> = {
       annotations: {
         [AIM_DISPLAY_NAME_ANNOTATION]: 'Support LoRA',
         [SUBMITTER_ANNOTATION]: 'user@example.com',
+        [TRAINING_HYPERPARAMETERS_ANNOTATION]:
+          '{"batchSize":2,"epochs":3,"learningRate":1,"lora":{"rank":16,"alpha":32,"dropout":0.1}}',
+        [TRAINING_DATASETS_ANNOTATION]:
+          '[{"id":"dataset-1","name":"Support dataset"}]',
       },
     },
     spec: {
@@ -126,7 +132,49 @@ describe('LoraDetailsModal', () => {
     ).toBeInTheDocument();
     expect(screen.getByText('Files')).toBeInTheDocument();
     expect(screen.getByText('Adapter files are available')).toBeInTheDocument();
+    expect(
+      screen.getByText('details.modal.fields.hyperparameters'),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Support dataset/)).toBeInTheDocument();
+    expect(screen.getByText('(dataset-1)')).toBeInTheDocument();
+    expect(
+      screen.getByText('details.modal.fields.loraRank: 16'),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText('details.modal.fields.loraAlpha: 32'),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText('details.modal.fields.loraDropout: 0.1'),
+    ).toBeInTheDocument();
     expect(getAdapterArtifact).toHaveBeenCalledWith('project1', 'adapter-1');
+  });
+
+  it('hides malformed training provenance', async () => {
+    vi.mocked(getAdapterArtifact).mockResolvedValue({
+      ...adapterDetails,
+      artifact: {
+        ...adapterDetails.artifact,
+        metadata: {
+          ...adapterDetails.artifact.metadata,
+          annotations: {
+            ...adapterDetails.artifact.metadata.annotations,
+            [TRAINING_HYPERPARAMETERS_ANNOTATION]: 'not-json',
+            [TRAINING_DATASETS_ANNOTATION]: 'not-json',
+          },
+        },
+      },
+    });
+
+    render(
+      <LoraDetailsModal name="adapter-1" isOpen onOpenChange={vi.fn()} />,
+      { wrapper },
+    );
+
+    expect(await screen.findByText('Support LoRA')).toBeInTheDocument();
+    expect(
+      screen.queryByText('details.modal.fields.hyperparameters'),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText('Support dataset')).not.toBeInTheDocument();
   });
 
   it('shows a no-data placeholder when the storage URI is absent', async () => {
@@ -179,7 +227,7 @@ describe('LoraDetailsModal', () => {
     ).toBeInTheDocument();
     expect(screen.getByText('Customer support adapter')).toHaveClass(
       'whitespace-pre-wrap',
-      'break-words',
+      'wrap-break-word',
     );
   });
 

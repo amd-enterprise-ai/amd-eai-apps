@@ -1,0 +1,7 @@
+{
+  "get aimclustermodels.aim.eai.amd.com -A -o json": [
+    0,
+    "{\"items\": [{\"metadata\": {\"name\": \"llama-used\"}, \"status\": {\"status\": \"NotAvailable\", \"conditions\": [{\"type\": \"ManagedProfilesReady\", \"status\": \"True\", \"reason\": \"SupportedProfilesFound\"}]}}, {\"metadata\": {\"name\": \"other\"}, \"status\": {\"status\": \"Ready\", \"conditions\": [{\"type\": \"ManagedProfilesReady\", \"status\": \"True\", \"reason\": \"SupportedProfilesFound\"}]}}]}",
+    ""
+  ]
+}

@@ -20,10 +20,6 @@ import { doesProjectDataNeedToBeRefreshed } from '@/utils/projects';
 import { getFilteredData } from '@amdenterpriseai/utils/app';
 import { doesSecretDataNeedToBeRefreshed } from '@/utils/secrets';
 import { doesStorageDataNeedToBeRefreshed } from '@/utils/storages';
-import {
-  DOCS_RESOURCE_MANAGER_BASE,
-  WithDocumentationLink,
-} from '@amdenterpriseai/utils/app';
 import { authOptions } from '@amdenterpriseai/utils/server';
 
 import { ProjectStatus } from '@/types/enums/projects';
@@ -61,11 +57,7 @@ interface Props {
   storages: Storage[];
 }
 
-const StoragesPage: React.FC<Props> & WithDocumentationLink = ({
-  projects,
-  secrets,
-  storages,
-}) => {
+const StoragesPage: React.FC<Props> = ({ projects, secrets, storages }) => {
   const { t } = useTranslation('storages');
   const {
     isOpen: isAddStorageFormOpen,
@@ -195,7 +187,7 @@ const StoragesPage: React.FC<Props> & WithDocumentationLink = ({
     () =>
       projects
         .filter((project) => project.status !== ProjectStatus.READY)
-        .map((project) => project.id) ?? [],
+        .map((project) => project.id),
     [projects],
   );
 
@@ -255,9 +247,9 @@ const StoragesPage: React.FC<Props> & WithDocumentationLink = ({
           storage={targetStorage}
           onClose={onAssignStorageFormOpenChange}
           projects={projectsData?.data || projects}
-          selectedProjectIds={
-            targetStorage?.projectStorages.map((ps) => ps.project.id) ?? []
-          }
+          selectedProjectIds={targetStorage.projectStorages.map(
+            (ps) => ps.project.id,
+          )}
           disabledProjectIds={projectStoragesActioningIds.concat(
             projectsNotReadyIds,
           )}
@@ -281,8 +273,6 @@ const StoragesPage: React.FC<Props> & WithDocumentationLink = ({
     </div>
   );
 };
-
-StoragesPage.documentationLink = `${DOCS_RESOURCE_MANAGER_BASE}/storage/overview.html`;
 
 export default StoragesPage;
 

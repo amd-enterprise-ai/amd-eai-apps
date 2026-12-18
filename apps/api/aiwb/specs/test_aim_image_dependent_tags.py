@@ -404,3 +404,41 @@ def test_adapter_serving_opt_outs_are_exactly_the_declared_ones():
         f"adapter_serving opt-outs changed: unexpected {sorted(opted_out - ADAPTER_SERVING_OPT_OUTS)}, "
         f"missing {sorted(ADAPTER_SERVING_OPT_OUTS - opted_out)}"
     )
+
+
+UI_SPECS = SPECS / "../../../ui/aiwb/specs"
+UI_CATALOG_SUITES = (
+    "custom_model_delete.robot",
+    "custom_model_deploy.robot",
+    "custom_model_edit.robot",
+    "custom_model_list.robot",
+    "custom_model_copy.robot",
+    "custom_model_profiles_drawer.robot",
+    "custom_model_profiles_list.robot",
+)
+# The UI scenarios that keep running without a catalog: one opens the edit URL of a model that
+# does not exist (AIRM and a 404 route only), the other views the list of a project with no
+# imports.
+UI_OPT_OUTS = {
+    "Edit deep link for a missing model shows a clear error and a path back to the list",
+    "Custom models tab shows an empty state for a project with no imports",
+}
+
+
+def test_ui_custom_model_suites_carry_the_tag_as_a_suite_default():
+    """These suites onboard a model through the shared keyword that resolves the cluster's base
+    image, so the dependency must be inherited by every test, including ones added later."""
+    for name in UI_CATALOG_SUITES:
+        settings = (UI_SPECS / name).read_text()
+        declared = re.search(rf"^Test Tags\b.*\b{re.escape(TAG)}\b", settings, re.MULTILINE)
+        assert declared, f"{name} must set {TAG!r} as a suite default via Test Tags"
+
+
+def test_ui_custom_model_opt_outs_are_exactly_the_declared_ones():
+    """Opting a UI scenario out is a claim that it reaches no catalog; widening the set is a
+    deliberate act that has to be read and added here."""
+    opted_out = set()
+    for name in UI_CATALOG_SUITES:
+        suite = RobotTestSuite.from_file_system(UI_SPECS / name)
+        opted_out |= {t.name for t in suite.tests if TAG not in _tags(t)}
+    assert opted_out == UI_OPT_OUTS, f"UI {TAG} opt-outs changed: {sorted(opted_out ^ UI_OPT_OUTS)}"

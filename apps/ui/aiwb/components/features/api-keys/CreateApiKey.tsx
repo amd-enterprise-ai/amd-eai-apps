@@ -9,6 +9,7 @@ import {
   FormInput,
   FormSelect,
   Spinner,
+  resetFormValues,
 } from '@amdenterpriseai/components';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -30,6 +31,7 @@ import type { components } from '@/types/api';
 
 import { KeyCreatedDrawer } from './KeyCreatedDrawer';
 
+import type { UseFormReturn } from 'react-hook-form';
 import { z } from 'zod';
 import { aimParser, resolveAIMServiceDisplay } from '@/lib/app/aims';
 import { listAllProjectFineTunedModels } from '@/lib/app/models';
@@ -82,14 +84,19 @@ export const CreateApiKey: React.FC<Props> = ({
   const [isKeyCreatedDrawerOpen, setIsKeyCreatedDrawerOpen] = useState(false);
 
   // Fetch API key details in edit mode to get current group bindings
-  const { data: apiKeyDetails, isLoading: isLoadingDetails } =
-    useQuery<ApiKeyDetails>({
-      queryKey: ['api-key-details', projectId, apiKey?.id],
-      queryFn: () => fetchApiKeyDetails(projectId, apiKey!.id),
-      enabled: isEditMode && isOpen && !!apiKey?.id,
-      refetchOnMount: 'always',
-      staleTime: 0,
-    });
+  const {
+    data: apiKeyDetails,
+    isLoading: isLoadingDetails,
+    // isError rather than isLoadingError: a failed refetch keeps cached details,
+    // which may no longer match the key's current bindings.
+    isError: isDetailsError,
+  } = useQuery<ApiKeyDetails>({
+    queryKey: ['api-key-details', projectId, apiKey?.id],
+    queryFn: () => fetchApiKeyDetails(projectId, apiKey!.id),
+    enabled: isEditMode && isOpen && !!apiKey?.id,
+    refetchOnMount: 'always',
+    staleTime: 0,
+  });
 
   const { mutate: createKey, isPending: isCreating } = useMutation({
     mutationFn: async (data: {
@@ -240,7 +247,13 @@ export const CreateApiKey: React.FC<Props> = ({
     });
   }, [t, isEditMode]);
 
-  const { data: aimServices = [], isLoading: isLoadingAimServices } = useQuery({
+  const {
+    data: aimServices = [],
+    isLoading: isLoadingAimServices,
+    // isError rather than isLoadingError: a failed refetch keeps the cached
+    // list, which may no longer match the key's current bindings.
+    isError: isAimServicesError,
+  } = useQuery({
     queryKey: ['aim-services', projectId],
     queryFn: () => listAllInferenceDeployments(projectId),
     enabled: isOpen && !!projectId,
@@ -385,9 +398,7 @@ export const CreateApiKey: React.FC<Props> = ({
 
   // Capture form.reset so we can call it imperatively once both data sources
   // are ready, instead of remounting the form via a key change (which flashes).
-  const resetFormRef = useRef<((values: CreateApiKeyFormData) => void) | null>(
-    null,
-  );
+  const resetFormRef = useRef<UseFormReturn<CreateApiKeyFormData> | null>(null);
   // All five fetches must settle before modelDeployments has stable titles,
   // subtitles, and workload-ids. Gate the field on all of them so the select goes
   // directly from spinner to correct values with no intermediary states.
@@ -402,16 +413,48 @@ export const CreateApiKey: React.FC<Props> = ({
     isCustomProfilesLoading;
   const dataReady = isEditMode && !isDeploymentsLoading;
   const isSelectLoading = isEditMode ? !dataReady : isDeploymentsLoading;
+  // The edit selection is only trustworthy once it was filled from successful
+  // reads of both the key and the deployment list. Until then the form holds an
+  // empty selection, and saving it would unlink every deployment the key can reach.
+  // Both reads that define the key's current bindings must be healthy and fresh.
+  // Cached copies are dropped when the drawer closes, so an open always starts
+  // from loading reads rather than from what a previous open saw.
+  const areBindingReadsHealthy = !isAimServicesError && !isDetailsError;
+  const canPopulateSelection =
+    dataReady && areBindingReadsHealthy && !!apiKeyDetails;
+  const [populatedKeyId, setPopulatedKeyId] = useState<string | null>(null);
+  const isSelectionPopulated = !!apiKey?.id && populatedKeyId === apiKey.id;
   useEffect(() => {
-    if (dataReady) {
-      resetFormRef.current?.(defaultValues);
+    if (!isOpen) {
+      setPopulatedKeyId(null);
+      if (isEditMode) {
+        queryClient.removeQueries({
+          queryKey: ['api-key-details', projectId, apiKey?.id],
+        });
+        queryClient.removeQueries({ queryKey: ['aim-services', projectId] });
+      }
+      return;
     }
-    // `defaultValues` is intentionally omitted from deps. This effect is a
-    // one-shot trigger: we want to reset the form exactly once, when `dataReady`
-    // first flips to true. Re-firing on every `defaultValues` recomputation
-    // (e.g. profile subtitle changes) would wipe user edits mid-session.
+    if (canPopulateSelection && !isSelectionPopulated && apiKey?.id) {
+      if (resetFormRef.current) {
+        resetFormValues(resetFormRef.current, defaultValues);
+      }
+      setPopulatedKeyId(apiKey.id);
+    }
+    // Filling the form once per open (not on every `defaultValues` change) keeps
+    // user edits intact across ordinary refetches, while a recovery from an
+    // earlier failed read still gets its first fill.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dataReady]);
+  }, [isOpen, canPopulateSelection, isSelectionPopulated, apiKey?.id]);
+
+  // Existing bindings the picker cannot show (a deployment that is no longer
+  // Running, or whose details have not resolved) stay linked: the user cannot
+  // deselect what they cannot see, so saving must not silently unlink them.
+  const unrepresentedBindingIds = useMemo(() => {
+    const shown = new Set(modelDeployments.map((d) => d.id));
+    return (apiKeyDetails?.groups ?? []).filter((id) => !shown.has(id));
+  }, [apiKeyDetails?.groups, modelDeployments]);
+  const canSaveEdit = isSelectionPopulated && areBindingReadsHealthy;
 
   const editModeFields = isEditMode
     ? [
@@ -485,8 +528,22 @@ export const CreateApiKey: React.FC<Props> = ({
         key={`create-api-key-${projectId}-${isEditMode ? apiKey?.id : 'new'}`}
         isOpen={isOpen && !isKeyCreatedDrawerOpen}
         isActioning={isPending}
+        // Until the selection was filled from successful reads it is empty, so
+        // saving an edit would unlink every deployment the key can reach.
+        isDisabled={isEditMode && !canSaveEdit}
         onFormSuccess={(values) => {
-          handleCreateSubmit(values);
+          if (!isEditMode) {
+            handleCreateSubmit(values);
+            return;
+          }
+          if (!canSaveEdit) return;
+          const preserved = unrepresentedBindingIds.filter(
+            (id) => !values.modelDeployments.includes(id),
+          );
+          handleCreateSubmit({
+            ...values,
+            modelDeployments: [...values.modelDeployments, ...preserved],
+          });
         }}
         onCancel={onClose}
         title={isEditMode ? t('form.edit.title') : t('form.create.title')}
@@ -503,7 +560,7 @@ export const CreateApiKey: React.FC<Props> = ({
         defaultValues={defaultValues}
         validationSchema={formSchema}
         renderFields={(form) => {
-          resetFormRef.current = form.reset;
+          resetFormRef.current = form;
           return (
             <div className="flex flex-col gap-4">
               {isEditMode &&
@@ -549,7 +606,7 @@ export const CreateApiKey: React.FC<Props> = ({
                 placeholder={t('form.create.field.modelDeployment.placeholder')}
                 description={t('form.create.field.modelDeployment.description')}
                 selectionMode="multiple"
-                isDisabled={isSelectLoading}
+                isDisabled={isSelectLoading || isAimServicesError}
               >
                 {modelDeployments.map((d) => (
                   <SelectItem
@@ -561,6 +618,18 @@ export const CreateApiKey: React.FC<Props> = ({
                   </SelectItem>
                 ))}
               </FormSelect>
+              {isDetailsError && (
+                <Alert
+                  status="danger"
+                  description={t('form.edit.detailsLoadError')}
+                />
+              )}
+              {isAimServicesError && (
+                <Alert
+                  status="danger"
+                  description={t('form.create.field.modelDeployment.loadError')}
+                />
+              )}
               {isEditMode && (
                 <>
                   <div className="flex flex-col gap-1.5">

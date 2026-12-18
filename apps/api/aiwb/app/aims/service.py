@@ -6,6 +6,7 @@
 
 import asyncio
 import json
+import random
 from typing import Any, NamedTuple
 from uuid import UUID
 
@@ -42,7 +43,8 @@ from ..minio import MinioClient
 from ..secrets.service import get_secret_details
 from ..workloads.constants import DISPLAY_NAME_ANNOTATION, MODEL_NAME_LABEL, MODEL_SOURCE_TYPE_LABEL
 from ..workloads.enums import ModelSourceType
-from .constants import ADAPTER_PROFILE_FEATURE, AIM_MODEL_LABEL
+from . import profile_yaml
+from .constants import ADAPTER_PROFILE_FEATURE, AIM_MODEL_LABEL, MAX_ADAPTERS
 from .crds import (
     AIMArtifactResource,
     AIMModelResource,
@@ -50,7 +52,7 @@ from .crds import (
     AIMProfileSetResource,
     AIMServiceResource,
 )
-from .enums import AcceleratorType, AdapterMode, AIMModelStatus, AIMServiceStatus
+from .enums import AcceleratorType, AdapterMode, AIMModelStatus, AIMServiceStatus, ResolutionScope
 from .gateway import create_aim_service as create_aim_service_in_k8s
 from .gateway import create_namespace_aim_service as create_namespace_aim_service_in_k8s
 from .gateway import delete_aim_service as delete_aim_service_from_k8s
@@ -204,9 +206,23 @@ async def deploy_aim(
     """
     aim_service_name = generate_aim_service_name()
 
+    extra_profile_overrides: dict[str, Any] | None = None
+    resources: dict[str, Any] | None = None
+    pinned_profile: AIMProfileResource | None = None
+
     # Try cluster-scoped AIMClusterModel first
     aim_cluster_model = await get_aim_by_name(kube_client, deploy_request.model)
     if aim_cluster_model:
+        if deploy_request.profile_yaml is not None:
+            deploy_request, translation, pinned_profile = await _apply_full_profile(
+                kube_client,
+                deploy_request,
+                aim_cluster_model.status.aim_id,
+                aim_cluster_model.metadata.name,
+                namespace=namespace,
+            )
+            extra_profile_overrides = translation.extra_profile_overrides
+            resources = translation.resources
         if aim_cluster_model.status.image_metadata.model.hf_token_required:
             if not deploy_request.hf_token:
                 raise ValidationException("This model requires a Hugging Face token but none was provided")
@@ -218,6 +234,7 @@ async def deploy_aim(
             namespace=namespace,
             deploy_request=deploy_request,
             base_model=aim_cluster_model,
+            pinned_profile=pinned_profile,
         )
 
         created = await create_aim_service_in_k8s(
@@ -230,6 +247,8 @@ async def deploy_aim(
             display_name=deploy_request.display_name,
             pinned_model_id=pinned_model_id,
             pinned_aim_id=aim_cluster_model.status.aim_id,
+            extra_profile_overrides=extra_profile_overrides,
+            resources=resources,
         )
         logger.info(f"Created AIMService {aim_service_name} in namespace {namespace}")
         return AIMServiceResponse.model_validate(created, from_attributes=True)
@@ -238,6 +257,11 @@ async def deploy_aim(
     aim_model = await get_aim_model_from_k8s(kube_client, namespace, deploy_request.model)
     if aim_model:
         is_custom_model = _is_custom_onboarded_model(aim_model)
+        if deploy_request.profile_yaml is not None:
+            raise ValidationException(
+                f"{_wire_field_names('profile_yaml')} is only supported for catalog models; "
+                "manage this model's profiles on its profile list instead"
+            )
         supplied = [name for name in _NAMESPACE_MODEL_DISALLOWED_FIELDS if getattr(deploy_request, name) is not None]
         if supplied:
             raise ValidationException(
@@ -293,6 +317,107 @@ async def deploy_aim(
     raise NotFoundException(
         f"Model '{deploy_request.model}' not found as AIMClusterModel or AIMModel in namespace '{namespace}'"
     )
+
+
+async def _apply_full_profile(
+    kube_client: KubernetesClient,
+    deploy_request: AIMDeployRequest,
+    aim_id: str | None,
+    model_name: str,
+    namespace: str | None = None,
+) -> tuple[AIMDeployRequest, profile_yaml.FullProfileTranslation, AIMProfileResource]:
+    """The request with its profile YAML translated into a pinned base profile plus overrides.
+
+    Also returns the base as the deployment will run it, with the features the document adds, so the
+    adapter check judges the profile the engine will derive rather than the catalog one.
+
+    The base is the request's ``profileName``, else the document's ``metadata.base_profile``, else the
+    profile matching the document's metadata. Candidates are limited to the requested model version:
+    ``aimId`` is shared by every version of a model, and a profile document carries no version, so
+    versions publishing the same profile would otherwise always read as ambiguous.
+
+    When ``namespace`` is given, a project profile of the same name as the base is refused: the engine
+    looks in the project first, so the overrides computed here would land on that profile instead.
+    """
+    # The pure-Python YAML parse of a file near the size cap takes about a second, so it stays off the event loop.
+    document = await asyncio.to_thread(profile_yaml.parse_profile_yaml, deploy_request.profile_yaml or "")
+    named = document.metadata.base_profile
+    if deploy_request.profile_name and named and named != deploy_request.profile_name:
+        raise ValidationException(
+            f"The selected profile '{deploy_request.profile_name}' differs from the YAML's metadata.base_profile "
+            f"'{named}'; select the same profile or remove metadata.base_profile"
+        )
+    if deploy_request.profile_name:
+        base = await get_aim_cluster_profile_from_k8s(kube_client, deploy_request.profile_name)
+        if base is None:
+            raise NotFoundException(f"AIMClusterProfile '{deploy_request.profile_name}' not found")
+        # A profile is looked up by name across the whole catalog, so it is held to the same model
+        # scoping as the profiles listed below; the model the request names decides what may be
+        # deployed, and a document that omits aim_id says nothing about it.
+        if aim_id and base.spec.aim_id and base.spec.aim_id != aim_id:
+            raise ValidationException(
+                f"The selected profile serves '{base.spec.aim_id}', but this deployment is of '{aim_id}'"
+            )
+        if not profiles_eligible_for_deploy([base], model_name=model_name, criteria={}):
+            raise ValidationException(
+                f"The selected profile '{deploy_request.profile_name}' belongs to another version of this model; "
+                "select one of this model's profiles"
+            )
+    else:
+        listed = await get_aim_cluster_profiles_from_k8s(kube_client, aim_ids=[aim_id] if aim_id else None)
+        candidates = profiles_eligible_for_deploy(listed, model_name=model_name, criteria={})
+        if named:
+            base = next((profile for profile in candidates if profile.metadata.name == named), None)
+            if base is None:
+                raise ValidationException(
+                    f"The YAML's base profile '{named}' is not a profile of this model; "
+                    "remove metadata.base_profile or pick one of the model's profiles"
+                )
+        else:
+            base = profile_yaml.pick_base_profile(document, candidates)
+    if namespace and await get_aim_profile_from_k8s(kube_client, namespace, base.metadata.name):
+        raise ValidationException(
+            f"The project has its own profile named '{base.metadata.name}', which the engine would use instead of "
+            "the catalog profile this file is based on; rename or remove the project profile, or pick another base"
+        )
+    translation = profile_yaml.full_profile_overrides(document, base)
+    added_features = translation.extra_profile_overrides.get("features", [])
+    effective = base.model_copy(
+        update={"spec": base.spec.model_copy(update={"features": [*base.spec.features, *added_features]})}
+    )
+    return deploy_request.model_copy(update=translation.request_update), translation, effective
+
+
+async def get_aim_service_profile_yaml(
+    kube_client: KubernetesClient,
+    namespace: str,
+    id: UUID,
+) -> tuple[str, str]:
+    """The name and YAML document of the profile a deployment currently runs."""
+    service = await get_aim_service_from_k8s(kube_client, namespace, id)
+    if not service:
+        raise NotFoundException(f"AIM service {id} not found in Kubernetes (may be deleted)")
+    profile = await resolve_recorded_profile(kube_client, namespace, service.status.resolved_profile)
+    if profile is None:
+        raise NotFoundException(f"AIM service {id} has not resolved a profile yet")
+    base_name = service.spec.profile.name if service.spec.profile else None
+    resolved = service.status.resolved_profile
+    if base_name is None and resolved and resolved.scope == ResolutionScope.CLUSTER:
+        # A deployment that chose its profile by selector names no base, but a catalog profile it resolved
+        # to is one, and pinning it keeps the downloaded file from being matched by metadata again.
+        base_name = profile.metadata.name
+    content = profile_yaml.profile_to_yaml(profile, base_name=base_name, resources=service.spec.resources)
+    return profile.metadata.name, content
+
+
+async def get_aim_cluster_profile_yaml(kube_client: KubernetesClient, name: str) -> str:
+    """The YAML document of a catalog profile, so it can be edited before any deployment exists.
+
+    The document pins the profile as its base, so uploading it picks the same catalog profile.
+    A catalog profile carries no pod resources; the document leaves that section out.
+    """
+    profile = await get_aim_cluster_profile(kube_client, name)
+    return profile_yaml.profile_to_yaml(profile, base_name=profile.metadata.name)
 
 
 async def undeploy_aim(
@@ -371,6 +496,14 @@ async def list_transcribable_aim_services(
     return await list_aim_services_by_capability(kube_client, namespace, InferenceCapability.TRANSCRIPTION)
 
 
+async def list_diffusion_aim_services(
+    kube_client: KubernetesClient,
+    namespace: str,
+) -> list[AIMServiceResponse]:
+    """List all AIM services with ready conditions that support diffusion."""
+    return await list_aim_services_by_capability(kube_client, namespace, InferenceCapability.DIFFUSION)
+
+
 async def list_aim_cluster_profiles(
     kube_client: KubernetesClient,
     aim_ids: list[str] | None = None,
@@ -422,6 +555,19 @@ class ScalingPolicy(NamedTuple):
     auto_scaling: dict[str, Any]
 
 
+# Bounds how many times one update re-reads and retries after the cluster refuses a write because the
+# deployment moved underneath it. Each retry is a fresh read, validation and write, so a deployment
+# rewritten faster than that round trip, plus the pause below, exhausts the bound.
+_MAX_UPDATE_ATTEMPTS = 5
+# The pause before each retry is drawn from this range so writers that collided do not collide again
+# in lockstep. At most four pauses are taken, so the time spent sleeping stays under a second.
+_UPDATE_RETRY_DELAY_SECONDS = (0.05, 0.2)
+
+
+async def _pause_before_retry() -> None:
+    await asyncio.sleep(random.uniform(*_UPDATE_RETRY_DELAY_SECONDS))
+
+
 async def update_aim_service_spec(
     kube_client: KubernetesClient,
     namespace: str,
@@ -429,6 +575,9 @@ async def update_aim_service_spec(
     adapters: list[str] | None = None,
     scaling: ScalingPolicy | None = None,
     minio_client: MinioClient | None = None,
+    *,
+    add_adapters: list[str] | None = None,
+    expected_generation: int | None = None,
 ) -> AIMServiceResponse:
     """Change the adapters a running deployment serves, its scaling policy, or both.
 
@@ -442,54 +591,148 @@ async def update_aim_service_spec(
     like. The adapterMode gate and the per-adapter checks apply only when adapters are supplied —
     scaling a deployment that was never opted into dynamic adapters stays allowed.
 
+    ``add_adapters`` instead names adapters to add to whatever the deployment serves at the moment
+    of the write, so adapters attached by someone else in the meantime are kept. Names already
+    attached are skipped, and on a deployment that admits adapter changes a request that adds
+    nothing new and changes nothing else returns the deployment as it is without writing. It cannot
+    be combined with ``adapters``, and it may be combined with ``expected_generation``, which then
+    makes the add conditional on that generation as well.
+
+    ``expected_generation`` is the ``metadata.generation`` the caller last saw. When the deployment
+    has moved past it the change is refused with a ConflictException carrying the current
+    generation, rather than overwriting what the caller never looked at. Left unset, a replacement
+    of ``adapters`` or a scaling change is written over whatever is there.
+
     ``minio_client`` is only used to check that a requested adapter's weights have finished
     uploading; without it that one check is skipped and the change proceeds.
     """
-    if adapters is None and scaling is None:
-        raise ValidationException("Nothing to update: supply adapters, a scaling policy, or both.")
+    if adapters is None and scaling is None and add_adapters is None:
+        raise ValidationException("Nothing to update: supply adapters or addAdapters, a scaling policy, or both.")
+    if adapters is not None and add_adapters is not None:
+        raise ValidationException("Supply either adapters or addAdapters, not both.")
 
+    service = await _read_service_for_update(kube_client, namespace, id, expected_generation)
+    return await _write_spec_patch(
+        kube_client,
+        namespace,
+        id,
+        service,
+        adapters=adapters,
+        add_adapters=add_adapters,
+        scaling=scaling,
+        expected_generation=expected_generation,
+        minio_client=minio_client,
+    )
+
+
+async def _refuse_unattachable_adapters(
+    kube_client: KubernetesClient,
+    namespace: str,
+    service: AIMServiceResource,
+    adapter_names: list[str] | None,
+    minio_client: MinioClient | None,
+) -> None:
+    """Refuse an adapter change the deployment cannot take, judged against this snapshot of it.
+
+    ``None`` means no adapter change is being made, so there is nothing to judge.
+    """
+    if adapter_names is None:
+        return
+    if service.spec.adapter_mode is not AdapterMode.DYNAMIC:
+        raise ValidationException(
+            "This deployment does not admit adapter changes: its adapterMode is "
+            f"'{service.spec.adapter_mode or AdapterMode.STATIC}', which is fixed at deploy time. "
+            "Redeploy the model with adapterMode 'dynamic' to change adapters while it runs."
+        )
+    if not adapter_names:
+        return
+
+    base_model = await _resolve_service_base_model(kube_client, namespace, service)
+    profile = await _running_service_profile(kube_client, namespace, service)
+    # Only the failures matter here: the profile a running deployment serves is already
+    # fixed, so there is no selector left for the adapters' weights to narrow.
+    failures = (
+        await _adapter_attachment_failures(
+            kube_client=kube_client,
+            minio_client=minio_client,
+            namespace=namespace,
+            adapter_names=adapter_names,
+            model_ref_name=service.spec.model.name or "",
+            base_model=base_model,
+            expected_model_id=profile.spec.model_id if profile else None,
+        )
+    ).failures
+    # Asked here as well as at deploy time, unlike the narrowing constraints a running
+    # deployment is entitled to revisit: a runtime that cannot host adapters at all can
+    # serve none of them, so there is no legitimate change being refused. Leaving it
+    # unasked let a PATCH attach an adapter that the artifacts listing — reading this same
+    # profile — had already reported as not servable.
+    if (capability_failure := _adapter_capability_failure(profile)) is not None:
+        failures.append(capability_failure)
+    if failures:
+        raise ValidationException("Cannot attach the requested adapters: " + "; ".join(failures))
+
+
+def _adapters_to_judge(
+    service: AIMServiceResource, adapters: list[str] | None, add_adapters: list[str] | None
+) -> list[str] | None:
+    """The adapter names this change newly puts on ``service``, or None when no adapter change is requested.
+
+    For a replacement that is the whole requested set. For an addition it is only the names the
+    snapshot does not already serve: one that is already attached was judged when it was attached.
+    An addition that adds nothing new yields ``[]``, not None, which still asks whether the
+    deployment admits adapter changes.
+    """
+    if add_adapters is None:
+        return adapters
+    attached = {ref.name for ref in service.spec.adapters or []}
+    return [name for name in dict.fromkeys(add_adapters) if name not in attached]
+
+
+async def _read_service_for_update(
+    kube_client: KubernetesClient,
+    namespace: str,
+    id: UUID,
+    expected_generation: int | None,
+) -> AIMServiceResource:
+    """Read the deployment an update is about to change, refusing it when it is not the version the caller saw."""
     service = await get_aim_service_from_k8s(kube_client, namespace, id)
     if service is None:
         raise NotFoundException(f"AIM service {id} not found in namespace '{namespace}'")
+    current = service.metadata.generation
+    if expected_generation is not None and current != expected_generation:
+        raise ConflictException(
+            "The deployment was changed by someone else after it was read "
+            f"(version {expected_generation}, now {current}). Reload it and apply the change again.",
+            detail={"currentGeneration": current},
+        )
+    return service
 
+
+def _spec_patch_for(
+    service: AIMServiceResource,
+    *,
+    adapters: list[str] | None,
+    add_adapters: list[str] | None,
+    scaling: ScalingPolicy | None,
+) -> dict[str, Any]:
+    """The merge patch that takes ``service`` to the requested state; empty when it already is there."""
     spec_patch: dict[str, Any] = {}
 
     if adapters is not None:
-        if service.spec.adapter_mode is not AdapterMode.DYNAMIC:
-            raise ValidationException(
-                "This deployment does not admit adapter changes: its adapterMode is "
-                f"'{service.spec.adapter_mode or AdapterMode.STATIC}', which is fixed at deploy time. "
-                "Redeploy the model with adapterMode 'dynamic' to change adapters while it runs."
-            )
-
-        if adapters:
-            base_model = await _resolve_service_base_model(kube_client, namespace, service)
-            profile = await _running_service_profile(kube_client, namespace, service)
-            # Only the failures matter here: the profile a running deployment serves is already
-            # fixed, so there is no selector left for the adapters' weights to narrow.
-            failures = (
-                await _adapter_attachment_failures(
-                    kube_client=kube_client,
-                    minio_client=minio_client,
-                    namespace=namespace,
-                    adapter_names=adapters,
-                    model_ref_name=service.spec.model.name or "",
-                    base_model=base_model,
-                    expected_model_id=profile.spec.model_id if profile else None,
-                )
-            ).failures
-            # Asked here as well as at deploy time, unlike the narrowing constraints a running
-            # deployment is entitled to revisit: a runtime that cannot host adapters at all can
-            # serve none of them, so there is no legitimate change being refused. Leaving it
-            # unasked let a PATCH attach an adapter that the artifacts listing — reading this same
-            # profile — had already reported as not servable.
-            if (capability_failure := _adapter_capability_failure(profile)) is not None:
-                failures.append(capability_failure)
-            if failures:
-                raise ValidationException("Cannot attach the requested adapters: " + "; ".join(failures))
-
         refs = [{"kind": "AIMArtifact", "name": name} for name in adapters]
         spec_patch["adapters"] = refs or None
+    elif add_adapters is not None:
+        attached = [ref.model_dump(by_alias=True, exclude_none=True) for ref in service.spec.adapters or []]
+        attached_names = {ref["name"] for ref in attached}
+        added = [name for name in dict.fromkeys(add_adapters) if name not in attached_names]
+        if added:
+            if len(attached) + len(added) > MAX_ADAPTERS:
+                raise ValidationException(
+                    f"A deployment can serve at most {MAX_ADAPTERS} adapters; it serves {len(attached)} "
+                    f"and {len(added)} more were requested."
+                )
+            spec_patch["adapters"] = attached + [{"kind": "AIMArtifact", "name": name} for name in added]
 
     if scaling is not None:
         # ``replicas`` is deliberately left as-is; KEDA decides which of the two takes priority.
@@ -499,20 +742,95 @@ async def update_aim_service_spec(
             "autoScaling": scaling.auto_scaling,
         }
 
-    try:
-        patched = await patch_aim_service_spec_in_k8s(kube_client, namespace, service.metadata.name, spec_patch)
-    except ApiException as e:
-        detail = _k8s_rejection_detail(e)
-        if e.status in (400, 422):
-            raise ValidationException(f"Kubernetes rejected the change: {detail}")
-        if e.status == 409:
-            raise ConflictException(f"The deployment changed while the update was in flight: {detail}")
-        raise ExternalServiceError(f"Failed to update AIM service '{id}': {detail}")
-    except Exception as e:
-        raise ExternalServiceError(f"Failed to update AIM service '{id}': {e}") from e
+    return spec_patch
 
-    logger.info(f"Updated AIMService {patched.metadata.name} in {namespace}, spec fields: {sorted(spec_patch)}")
-    return AIMServiceResponse.model_validate(patched.model_dump())
+
+async def _write_spec_patch(
+    kube_client: KubernetesClient,
+    namespace: str,
+    id: UUID,
+    service: AIMServiceResource,
+    *,
+    adapters: list[str] | None,
+    add_adapters: list[str] | None,
+    scaling: ScalingPolicy | None,
+    expected_generation: int | None,
+    minio_client: MinioClient | None,
+) -> AIMServiceResponse:
+    """Write the requested change, re-reading and retrying when the deployment moves under the write.
+
+    A change that depends on what the deployment holds — adding to its adapters, or anything made
+    against a generation the caller named — is written only if the object is still the version it was
+    computed from. When the cluster refuses because it is not, the deployment is read again: the
+    change is recomputed against it, or refused if the caller's generation is no longer current. A
+    status write by a controller refuses the write too without changing the spec, which is why the
+    retry is the normal answer and not a conflict.
+
+    A replacement of ``adapters`` or a scaling change made without a named generation is
+    unconditional: it states the whole value, so there is nothing to merge and nothing to retry.
+
+    The change is judged against each snapshot it is computed from, not only the first. What a
+    deployment can host follows its status, which a controller can change without moving the
+    generation, so a replacement is judged again on a retry. For an addition it also decides which
+    names are new: an adapter that was attached when the request arrived and is gone when the retry
+    reads the deployment would otherwise be put back without ever being checked, possibly after its
+    artifact was deleted.
+    """
+    conditional = add_adapters is not None or expected_generation is not None
+
+    attempt = 0
+    while True:
+        attempt += 1
+        await _refuse_unattachable_adapters(
+            kube_client, namespace, service, _adapters_to_judge(service, adapters, add_adapters), minio_client
+        )
+        spec_patch = _spec_patch_for(service, adapters=adapters, add_adapters=add_adapters, scaling=scaling)
+        if not spec_patch:
+            return AIMServiceResponse.model_validate(service, from_attributes=True)
+
+        resource_version = service.metadata.resource_version if conditional else None
+        if conditional and resource_version is None:
+            # Without the version the write would go out unconditional and could overwrite a change
+            # it was meant to be refused for, so a read that carries none is not written against.
+            raise InconsistentStateException(
+                f"AIM service {id} was read without a resource version, so the change cannot be applied safely"
+            )
+
+        try:
+            patched = await patch_aim_service_spec_in_k8s(
+                kube_client, namespace, service.metadata.name, spec_patch, resource_version=resource_version
+            )
+        except ApiException as e:
+            detail = _k8s_rejection_detail(e)
+            if e.status in (400, 422):
+                raise ValidationException(f"Kubernetes rejected the change: {detail}")
+            if e.status == 409:
+                if not conditional:
+                    raise ConflictException(f"The deployment changed while the update was in flight: {detail}")
+                if attempt == _MAX_UPDATE_ATTEMPTS:
+                    # Read before giving up, so the refusal reports the generation the deployment
+                    # is at now and a caller's own stale generation is named as such.
+                    service = await _read_service_for_update(kube_client, namespace, id, expected_generation)
+                    raise ConflictException(
+                        "The deployment kept changing while the update was being applied; try again: " + detail,
+                        detail={"currentGeneration": service.metadata.generation},
+                    )
+                # Paused before the read, not after it: the write is conditioned on the version that
+                # read returns, so anything between the read and the write only gives it more time
+                # to go stale.
+                await _pause_before_retry()
+                service = await _read_service_for_update(kube_client, namespace, id, expected_generation)
+                continue
+            raise ExternalServiceError(f"Failed to update AIM service '{id}': {detail}")
+        except Exception as e:
+            raise ExternalServiceError(f"Failed to update AIM service '{id}': {e}") from e
+
+        logger.info(f"Updated AIMService {patched.metadata.name} in {namespace}, spec fields: {sorted(spec_patch)}")
+        # A spec patch does not move the serving resources, and the patch answer carries none of
+        # them, so the ones read alongside the deployment are kept for the endpoints it reports.
+        patched.httproute = service.httproute
+        patched.inference_service_name = service.inference_service_name
+        return AIMServiceResponse.model_validate(patched, from_attributes=True)
 
 
 def _adapter_capability_failure(profile: AIMProfileResource | None) -> str | None:

@@ -18,8 +18,10 @@ interface Props {
   appTitle: string;
   menuItems: SidebarItem[];
   toolbarEndContent?: React.ReactNode;
+  /** Rendered in the toolbar between the documentation button and the user menu. */
+  toolbarActionsContent?: React.ReactNode;
   additionalMenuItems?: CollectionElement<object>;
-  documentationHref?: string;
+  documentationHref: string;
   projectPrefix?: string;
 }
 
@@ -29,6 +31,7 @@ export const AppLayout = ({
   appTitle,
   menuItems,
   toolbarEndContent,
+  toolbarActionsContent,
   additionalMenuItems,
   documentationHref,
   projectPrefix,
@@ -58,6 +61,7 @@ export const AppLayout = ({
           <AppBar
             pageBreadcrumb={pageBreadcrumb}
             endContent={toolbarEndContent}
+            actionsContent={toolbarActionsContent}
             additionalMenuItems={additionalMenuItems}
             documentationHref={documentationHref}
             isMobileMenuOpen={isOpen}

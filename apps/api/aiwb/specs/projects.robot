@@ -14,13 +14,13 @@ Resource            resources/aiwb_models.resource
 Resource            resources/aiwb_datasets.resource
 Resource            resources/aiwb_test_data.resource
 Library             Collections
-Suite Teardown      Clean Up All Tracked Resources
+Suite Teardown      Run Keywords    Clean Up All Tracked Resources    AND    Release quota held by shared projects
 
 
 *** Test Cases ***
 List accessible projects
     [Documentation]    Verify that accessible projects are returned for the user.
-    [Tags]    projects    list    smoke
+    [Tags]    projects    list    smoke    pr-smoke
     Given a ready project with user access exists
     When AIWB list projects request is sent
     Then response status should be 200
@@ -29,7 +29,7 @@ List accessible projects
 
 Get project workload stats returns resource counts
     [Documentation]    Verify that project workload stats return resource counts grouped by status.
-    [Tags]    projects    stats    smoke
+    [Tags]    projects    stats    smoke    pr-smoke
     Given a ready project with user access exists
     When AIWB project workload stats request is sent
     Then response status should be 200
@@ -61,14 +61,14 @@ Get project workload metrics with workload type filter
 
 Get project GPU utilization metric
     [Documentation]    Verify that GPU utilization metric can be queried for a project.
-    [Tags]    projects    metrics    gpu
+    [Tags]    projects    metrics    requires-gpu
     Given a ready project with user access exists
     When AIWB project workload metric request is sent for "gpu_device_utilization"
     Then response status should be 200
 
 Get project GPU memory utilization metric
     [Documentation]    Verify that GPU memory utilization metric can be queried for a project.
-    [Tags]    projects    metrics    gpu
+    [Tags]    projects    metrics    requires-gpu
     Given a ready project with user access exists
     When AIWB project workload metric request is sent for "gpu_memory_utilization"
     Then response status should be 200
@@ -90,19 +90,19 @@ Get project system memory usage metric
 Project with an assigned GPU quota sees its allocation alongside usage
     [Documentation]    A project with a GPU quota should see that quota reported as the
     ...    allocation ceiling next to its GPU device usage.
-    [Tags]    projects    metrics    gpu
-    Given a ready project with user access exists
-    And project quota is set to    gpu_count=2
+    [Tags]    projects    metrics    requires-gpu    requires-gpu-unallocated:1
+    [Teardown]    Clean Up All Created Projects
+    Given a fresh project with 1 reserved GPU and user access exists
     When AIWB project workload metric request is sent for "gpu_device_utilization"
     Then response status should be 200
-    And GPU device metric should report an allocation ceiling of "2"
+    And GPU device metric should report an allocation ceiling of "1"
 
 Project without an assigned GPU quota sees cluster capacity available
     [Documentation]    A project without a dedicated GPU quota can borrow the cluster's
     ...    GPUs, so its GPU device usage should show the cluster capacity as available.
     ...    Uses an isolated project rather than the shared default, since other
     ...    suites assign a GPU quota to the shared project.
-    [Tags]    projects    metrics    gpu
+    [Tags]    projects    metrics    requires-gpu
     Given a fresh project with user access exists
     When AIWB project workload metric request is sent for "gpu_device_utilization"
     Then response status should be 200
@@ -142,9 +142,9 @@ Project listing excludes projects without user access
 Get project workload metrics exposes creation metadata for fine-tuned AIM services
     [Documentation]    createdAt and createdBy must not be null for fine-tuned AIM services
     ...    deployed in a project, even though they have no Postgres row.
-    [Tags]    projects    metrics    finetuning    gpu
+    [Tags]    projects    metrics    finetuning    requires-gpu    needs-aim-images    needs-finetunable-models    requires-finetunable-model    requires-gpu-unallocated:1
     Given a ready project with user access exists
-    And project quota is set to    gpu_count=2
+    And the project has fine-tuning quota available
     And secret "minio-credentials-fetcher" is assigned to project
     And a finetuning workload exists
     And finetuned model onboarding status should be "ready"

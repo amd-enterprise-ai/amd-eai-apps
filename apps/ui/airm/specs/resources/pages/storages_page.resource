@@ -25,6 +25,15 @@ Storages page should be loaded
 
     Wait For Elements State    css=[role="grid"]    visible    timeout=15s
 
+Filter storages by name
+    [Documentation]    Filters the storages table by name so the row is on the first page
+    ...                regardless of how many other storages exist.
+    [Arguments]    ${storage_name}
+
+    VAR    ${search_input}    css=input[placeholder="Search"]
+    Wait For Elements State    ${search_input}    visible    timeout=10s
+    Fill Text    ${search_input}    ${storage_name}
+
 Get storage row names
     [Documentation]    Returns a list of storage names from visible table rows.
 
@@ -113,7 +122,7 @@ Select storage secret
     Click    ${secret_trigger}
 
     # Select the secret by name from the listbox
-    VAR    ${secret_option}    css=[role="option"]:has-text("${secret_name}")
+    VAR    ${secret_option}    role=option[name=/^${{re.escape($secret_name)}}$/]
     Wait For Elements State    ${secret_option}    visible    timeout=5s
     Click    ${secret_option}
 
@@ -165,9 +174,12 @@ Select project in assignment dialog
         Log    Project selector trigger not found with default text, looking for alternatives    DEBUG
     END
 
-    VAR    ${option}    css=[role="option"]:has-text("${project_name}")
+    VAR    ${option}    role=option[name=/^${{re.escape($project_name)}}$/]
     Wait For Elements State    ${option}    visible    timeout=5s
     Click    ${option}
+    # The multi-select listbox stays open after a pick; its underlay would swallow the Save click.
+    Keyboard Key    press    Escape
+    Wait For Elements State    css=[role="listbox"]    detached    timeout=5s
 
 Click save assignment
     [Documentation]    Clicks the save/submit button in the assignment dialog.

@@ -11,6 +11,7 @@ Documentation       BDD keywords for API key UI features.
 Library             DateTime
 Resource            common/session.resource
 Resource            pages/api_keys_page.resource
+Resource            aims.resource
 
 
 *** Keywords ***
@@ -97,8 +98,10 @@ User deselects model deployment "${deployment_name}" in edit drawer
     [Documentation]    Opens the model deployments select in the edit drawer and deselects
     ...                the deployment with the given name.
 
+    ${friendly_name}=    Deployment friendly name for AIM    ${deployment_name}
     Open model deployments select    ${MODEL_DEPLOYMENTS_EDIT_TRIGGER}
-    Click model deployments option "${deployment_name}"
+    Click model deployments option "${friendly_name}"
+    Close model deployments select
 
 User saves API key edit
     [Documentation]    Submits the edit API key form and waits for the update to complete.
@@ -153,10 +156,20 @@ API key updated successfully toast should appear
 
     Wait for API key updated toast
 
+Edit drawer should refuse to save because deployments could not be loaded
+    [Documentation]    Verifies the edit drawer tells the user model deployments could not be
+    ...                loaded and does not let them save, since saving an unpopulated
+    ...                selection would unlink the key from every deployment.
+
+    Wait for model deployments load error
+    ${can_save}=    Get API key form submit state
+    Should Not Be True    ${can_save}    msg=Edit drawer allows saving without the deployment list
+
 Edit drawer should show linked deployment "${deployment_name}"
     [Documentation]    Verifies the linked deployments section lists the given deployment.
 
-    Linked deployments section should contain text "${deployment_name}"
+    ${friendly_name}=    Deployment friendly name for AIM    ${deployment_name}
+    Linked deployments section should contain text "${friendly_name}"
 
 Edit drawer should show no linked deployments
     [Documentation]    Verifies the edit drawer's linked deployments section shows the
@@ -167,7 +180,8 @@ Edit drawer should show no linked deployments
 Edit drawer should not show linked deployment "${deployment_name}"
     [Documentation]    Verifies the linked deployments section does not list the given deployment.
 
-    Linked deployments section should not contain text "${deployment_name}"
+    ${friendly_name}=    Deployment friendly name for AIM    ${deployment_name}
+    Linked deployments section should not contain text "${friendly_name}"
 
 Linked deployments section should contain text "${text}"
     [Documentation]    Verifies the linked deployments section contains the given text.
@@ -193,6 +207,8 @@ The API key deployment picker should offer the deployment labeled "${label}"
     Click create API key button
     Open model deployments select
     Wait Until Keyword Succeeds    15s    2s    Deployment picker should offer an option labeled    ${label}
+    Close model deployments select
+    Close create API key drawer
 
 Deployment picker should offer an option labeled
     [Documentation]    Single-poll helper: asserts the open deployments picker offers at least

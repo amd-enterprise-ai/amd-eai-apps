@@ -10,6 +10,7 @@ import {
   buildContainerImageRef,
   deviceIdToAcceleratorModel,
   getDefaultAcceleratorDeviceId,
+  getAudioCapableImageFamily,
   getDefaultImageFamilySelection,
   getFirstSelectableImageFamily,
   getLatestImageTag,
@@ -241,6 +242,43 @@ describe('runtimeProfileCatalog transforms', () => {
     expect(getFirstSelectableImageFamily(imageFamilies)?.familyId).toBe(
       'aim-base',
     );
+  });
+
+  it('getAudioCapableImageFamily picks the family that ships the audio runtime', () => {
+    const audio = {
+      familyId: 'aim-instinct-vllm-audio-base',
+      displayName: 'aim-instinct-vllm-audio-base',
+      repository: 'silogenai/aim-instinct-vllm-audio-base',
+      tags: ['2026.12.0'],
+    };
+    expect(getAudioCapableImageFamily([...imageFamilies, audio])).toBe(audio);
+    expect(getAudioCapableImageFamily(imageFamilies)).toBeUndefined();
+  });
+
+  it('getAudioCapableImageFamily recognizes a new variant that follows the naming pattern', () => {
+    const variant = {
+      familyId: 'aim-mi355x-vllm-audio-base',
+      displayName: 'aim-mi355x-vllm-audio-base',
+      repository: 'amdenterpriseai/aim-mi355x-vllm-audio-base',
+      tags: ['2027.1.0'],
+    };
+    expect(getAudioCapableImageFamily([...imageFamilies, variant])).toBe(
+      variant,
+    );
+  });
+
+  it('getAudioCapableImageFamily ignores images the server would not accept', () => {
+    // Mentioning audio is not enough: the server only accepts repositories named
+    // `<name>-audio-base`, so preselecting anything else would be rejected.
+    const lookalike = {
+      familyId: 'aim-audio-experiments',
+      displayName: 'aim-audio-experiments',
+      repository: 'example.com/aim-audio-experiments',
+      tags: ['1.0'],
+    };
+    expect(
+      getAudioCapableImageFamily([...imageFamilies, lookalike]),
+    ).toBeUndefined();
   });
 
   it('getDefaultImageFamilySelection returns first family and latest tag', () => {

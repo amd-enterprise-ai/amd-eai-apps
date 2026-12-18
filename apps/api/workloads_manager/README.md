@@ -15,7 +15,7 @@ cd apps/api/workloads_manager
 uv run wm register
 ```
 
-This will initialize the repository, apply patches, and register the workload to AIRM API at localhost:8001.
+This will fetch the pinned workload charts, apply patches, and register the workload to AIRM API at localhost:8001.
 To register to a different API endpoint, use the `--url` option:
 
 ```bash
@@ -35,54 +35,87 @@ A package for managing and registering AI workloads using `uv`.
    ```
 
 2. Or copy the template and edit it:
+
    ```bash
    cp apps/api/workloads_manager/.env.example apps/api/workloads_manager/.env
    # Edit the .env file with your credentials
    ```
+
+The workload charts are pulled from the public
+`oci://registry-1.docker.io/amdenterpriseai/<chart name>` repositories.
 
 ## Available Commands
 
 All commands should be run from the `apps/api/workloads_manager` directory:
 
 ```bash
-# Register a workload template (will initialize repository if needed)
+# Register a workload template (will fetch the charts if needed)
 uv run wm register
 
 # Register a specific workload template
-uv run wm register llm-finetune-silogen-engine
+uv run wm register aiworkload-llm-finetune-silogen-engine
 
 # Register with auto-yes to all prompts
-uv run wm register llm-finetune-silogen-engine --yes
+uv run wm register aiworkload-llm-finetune-silogen-engine --yes
 
 # Register to a specific API endpoint
 uv run wm register --url http://your-api-server:8001
 
-# Initialize or reset the repository
+# Fetch the pinned charts and apply patches (discards local edits to the charts)
 uv run wm init
 
-# Force reset (discard local changes)
-uv run wm init --force
+# Fetch the pinned charts without applying patches
+uv run wm init --skip-patches
 
-# Reset repository without applying patches
-uv run wm init --force --skip-patches
-
-# Update the repository
+# Move each chart to its newest release and reapply patches
 uv run wm update
 
 # Create patches from your changes
 uv run wm create-patches
 
-# Check status of workloads and patches
+# Check status of workloads, chart versions and patches
 uv run wm status
 ```
 
+### Chart versions
+
+Each workload chart is versioned on its own and pinned to an exact version in
+`workloads_manager/CHART_VERSIONS.yaml`, keyed by the name the chart is published under:
+
+```yaml
+aiworkload-dev-workspace-vscode: 1.0.0
+```
+
+`wm init` pulls exactly these versions from the registry and unpacks them into
+`workloads_manager/data/ai-workloads/workloads/<workload>/helm/`, committed to a local `main`
+branch that patches are created against. A pin that is missing, unparseable or not
+published fails the command; there is no fallback to another version.
+
+`wm update` moves each pin to the newest release in the same major version and rewrites
+the file:
+
+- Pre-releases (`-dev.N`) are never selected. Upstream publishes one for every pull request,
+  including ones that are never merged. To try one, pin it by hand.
+- A newer major version is reported but not applied, because upstream bumps the major
+  version for changes that break consumers. Review it and pin it by hand.
+- A chart with no release published yet keeps its pin.
+
+`wm status` shows each pinned version next to the version in the tree and the upstream
+source revision it was built from.
+
 ### Patch failures
 
-`wm init` exits non-zero if any patch fails to apply. A failed three-way merge writes
-conflict markers into the chart files, so the checkout it leaves behind is not safe to
-package or register — fix the patches and re-run rather than continuing. `wm update` is
-the exception: conflicts are the expected result of moving to a newer upstream version,
-so it reports them and leaves the tree for you to resolve by hand.
+`wm init` exits non-zero if any patch fails to apply. A failed patch can leave conflict
+markers in the chart files, so the tree it leaves behind is not safe to package or
+register — fix the patches and re-run rather than continuing. `wm update` is the
+exception: conflicts are the expected result of moving to a newer upstream version, so it
+reports them and leaves the tree for you to resolve by hand.
+
+Conflict markers need the chart version a patch was created against. `wm update` keeps the
+previous version in the local tree's history, so a patch made with `wm create-patches`
+merges with markers to resolve. A patch whose original version is not in that history,
+such as one written before the charts came from the registry, fails without touching
+the files: reapply its change by hand and run `wm create-patches`.
 
 To check a patched checkout independently — for conflict markers and unparseable chart
 YAML — run `tooling/validate_patched_workloads.py`, which is what CI does before the
@@ -96,10 +129,10 @@ uv run python ../../../tooling/validate_patched_workloads.py
 
 To create your own patches for workloads:
 
-1. Reset the repository without applying patches:
+1. Fetch the pinned charts without applying patches:
 
    ```bash
-   uv run wm init --force --skip-patches
+   uv run wm init --skip-patches
    ```
 
 2. Make your changes to the workload files manually
@@ -117,7 +150,8 @@ To create your own patches for workloads:
    git commit -m "Add new patches for workloads"
    ```
 
-5. Update PATCHED_VERSION file to the current ai-workloads commit hash
+5. Commit `CHART_VERSIONS.yaml` alongside the patches if you changed a pin, since the
+   patches only apply to the chart versions they were created against
 
 ## Troubleshooting
 
@@ -150,5 +184,7 @@ uv run wm --debug register
 
 - `TOKEN`: API token for authentication (required)
 - `WM_API_URL`: API server URL (default: http://127.0.0.1:8001/v1)
+- `WM_REGISTRY` / `WM_REGISTRY_NAMESPACE`: where the charts are published (default: `registry-1.docker.io` / `amdenterpriseai`)
+- `WM_REGISTRY_USERNAME` / `WM_REGISTRY_PASSWORD`: Docker Hub login used for pulls, which CI sets to stay clear of the anonymous pull limit
 
-See `.env.example` for all available options.
+See `.env.example` for a starting configuration.

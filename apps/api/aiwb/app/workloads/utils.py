@@ -4,18 +4,21 @@
 
 import asyncio
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urljoin, urlparse
 
 import yaml
 from kubernetes.client import ApiException, V1DeploymentStatus, V1JobStatus
 from loguru import logger
 
+from api_common.exceptions import InconsistentStateException
+
 from ..cluster.constants import AMD_GPU_DEVICE_ID_LABEL, AMD_GPU_DEVICE_ID_LABEL_BETA
-from ..config import CLUSTER_HOST, SUBMITTER_ANNOTATION
+from ..config import BLUEPRINTS_EXPERIMENTAL_ENABLED, CLUSTER_HOST, SUBMITTER_ANNOTATION
 from ..dispatch.kube_client import KubernetesClient, get_dynamic_client
 from ..dispatch.utils import sanitize_label_value
 from .constants import (
+    ALLOWED_WORKLOAD_KINDS,
     CHART_ID_LABEL,
     DATASET_ID_LABEL,
     DEPLOYMENT_COND_AVAILABLE,
@@ -29,6 +32,7 @@ from .constants import (
     JOB_COND_FAILURE_TARGET,
     JOB_COND_SUSPENDED,
     JOB_RESOURCE,
+    PUBLISHED_CHART_NAME_PREFIX,
     WORKLOAD_ID_LABEL,
     WORKLOAD_TYPE_LABEL,
 )
@@ -38,6 +42,8 @@ from .models import Workload
 if TYPE_CHECKING:
     # Imported under TYPE_CHECKING to avoid circular import with schemas.py at runtime.
     from .schemas import WorkloadResourceType
+
+_HOST_NAMESPACE_FIELDS = ("hostNetwork", "hostPID", "hostIPC")
 
 
 def get_resource_type(manifest: str) -> "WorkloadResourceType":
@@ -160,6 +166,108 @@ def derive_job_status(status: V1JobStatus | None) -> WorkloadStatus:
     return WorkloadStatus.PENDING
 
 
+def _host_access(node: Any) -> str | None:
+    """Name the first host-level access requested anywhere under a resource's spec, if any.
+
+    Walks the whole spec rather than a fixed pod-template path, so pods nested in CronJobs and
+    Kaiwo wrappers are covered too.
+    """
+    if isinstance(node, list):
+        return next((found for item in node if (found := _host_access(item))), None)
+    if not isinstance(node, dict):
+        return None
+    for field in _HOST_NAMESPACE_FIELDS:
+        if node.get(field) is True:
+            return field
+    if "hostPath" in node:
+        return "a hostPath volume"
+    security_context = node.get("securityContext")
+    if isinstance(security_context, dict) and security_context.get("privileged") is True:
+        return "a privileged container"
+    return next((found for value in node.values() if (found := _host_access(value))), None)
+
+
+def _kinds_a_workload_may_create() -> frozenset[tuple[str, str]]:
+    """The workload allowlist, plus a claim on an install whose project role can create one.
+
+    The create grant is rendered only when blueprints are enabled. Admitting a claim on every
+    install lets the chart pass and then fail after earlier documents have been created.
+    """
+    if BLUEPRINTS_EXPERIMENTAL_ENABLED:
+        return ALLOWED_WORKLOAD_KINDS | {("", "PersistentVolumeClaim")}
+    return ALLOWED_WORKLOAD_KINDS
+
+
+def _malformed_document(doc: dict[str, Any]) -> str | None:
+    """Name the first field that is not the type a resource document has, if any."""
+    if not isinstance(doc.get("apiVersion"), str):
+        return "apiVersion must be a string"
+    if not isinstance(doc.get("kind"), str):
+        return "kind must be a string"
+    metadata = doc.get("metadata")
+    if metadata is not None and not isinstance(metadata, dict):
+        return "metadata must be an object"
+    if doc["kind"] != "RoleBinding":
+        return None
+    role_ref = doc.get("roleRef")
+    if role_ref is not None and not isinstance(role_ref, dict):
+        return "roleRef must be an object"
+    subjects = doc.get("subjects")
+    if subjects is None:
+        return None
+    if not isinstance(subjects, list):
+        return "subjects must be a list"
+    if any(not isinstance(subject, dict) for subject in subjects):
+        return "each subject must be an object"
+    return None
+
+
+def _binding_violation(binding: dict[str, Any], namespace: str) -> str | None:
+    """Explain why a chart's RoleBinding reaches beyond the workload's own ServiceAccounts, if it does.
+
+    AIWB can bind any role whose permissions it holds in the project, including its own project
+    ClusterRole, so a binding is limited to a namespaced Role and to ServiceAccounts in the project.
+    """
+    role_ref = binding.get("roleRef") or {}
+    if role_ref.get("kind") != "Role":
+        return f"references {role_ref.get('kind')} '{role_ref.get('name')}' instead of a Role"
+    for subject in binding.get("subjects") or []:
+        if subject.get("kind") != "ServiceAccount":
+            return f"binds {subject.get('kind')} '{subject.get('name')}'"
+        if subject.get("namespace") not in (None, "", namespace):
+            return f"binds ServiceAccount '{subject.get('name')}' from namespace '{subject.get('namespace')}'"
+    return None
+
+
+def ensure_workload_manifest_allowed(documents: list[dict[str, Any]], namespace: str) -> None:
+    """Refuse a rendered chart that could reach beyond its own workload, before anything is created."""
+    allowed = _kinds_a_workload_may_create()
+    for doc in documents:
+        if reason := _malformed_document(doc):
+            raise InconsistentStateException(
+                message="Workload chart contains a document that is not a valid resource",
+                detail=f"{reason}.",
+            )
+        kind = doc["kind"]
+        name = (doc.get("metadata") or {}).get("name", "unknown")
+        group = doc["apiVersion"].rpartition("/")[0]
+        if (group, kind) not in allowed:
+            raise InconsistentStateException(
+                message="Workload chart contains a resource kind that is not allowed",
+                detail=f"{kind} ({doc['apiVersion']}) is not allowed.",
+            )
+        if violation := _host_access(doc.get("spec")):
+            raise InconsistentStateException(
+                message="Workload chart requests host access that is not allowed",
+                detail=f"{kind}/{name} uses {violation}.",
+            )
+        if kind == "RoleBinding" and (violation := _binding_violation(doc, namespace)):
+            raise InconsistentStateException(
+                message="Workload chart grants access that is not allowed",
+                detail=f"RoleBinding/{name} {violation}.",
+            )
+
+
 async def apply_manifest(
     kube_client: KubernetesClient,
     manifest: str,
@@ -173,6 +281,7 @@ async def apply_manifest(
 
     This function:
     - Parses the YAML manifest
+    - Refuses the whole manifest if any resource could reach beyond the workload
     - Injects namespace, workload labels, and submitter annotation into each resource
     - Applies resources using Kubernetes Python client (create or update)
 
@@ -186,20 +295,19 @@ async def apply_manifest(
         extra_annotations: Additional annotations to inject into primary workload resources
 
     Raises:
+        InconsistentStateException: If the manifest contains a resource a workload chart may not create
         RuntimeError: If applying manifest fails
     """
     dyn_client = await asyncio.to_thread(get_dynamic_client)
-    documents = list(yaml.safe_load_all(manifest))
+    documents = [
+        doc
+        for doc in yaml.safe_load_all(manifest)
+        if doc and isinstance(doc, dict) and doc.get("apiVersion") and doc.get("kind")
+    ]
+    ensure_workload_manifest_allowed(documents, namespace)
 
     for doc in documents:
-        if not doc or not isinstance(doc, dict):
-            continue
-
-        api_version = doc.get("apiVersion")
-        kind = doc.get("kind")
-
-        if not api_version or not kind:
-            continue
+        kind = doc["kind"]
 
         # Ensure metadata exists
         if "metadata" not in doc:
@@ -240,8 +348,8 @@ async def apply_manifest(
         logger.debug(f"Applying {kind}/{name} with workload-id {workload.id}")
 
         try:
-            api_resource = dyn_client.resources.get(api_version=api_version, kind=kind)
-            api_resource.create(body=doc, namespace=namespace if api_resource.namespaced else None)
+            api_resource = dyn_client.resources.get(api_version=doc["apiVersion"], kind=kind)
+            api_resource.create(body=doc, namespace=namespace)
             logger.debug(f"Created {kind}/{name}")
         except ApiException as e:
             if e.status == 409:
@@ -261,7 +369,7 @@ def generate_workload_name(workload: Workload) -> str:
     """
     uuid_prefix = str(workload.id)[:4]
     timestamp = str(int(time.time()))[:10]
-    prefix = workload.chart.name.replace(" ", "-").replace("_", "-")[:33]
+    prefix = _short_chart_name(workload).replace(" ", "-").replace("_", "-")[:33]
     return f"wb-{prefix}-{timestamp}-{uuid_prefix}"[:53]
 
 
@@ -275,7 +383,11 @@ def generate_display_name(workload: Workload) -> str:
     provided.
     """
     uuid_prefix = str(workload.id)[:8]
-    return f"{workload.chart.name}-{uuid_prefix}"  # caller must pass a DB-attached Workload so chart is loaded
+    return f"{_short_chart_name(workload)}-{uuid_prefix}"  # caller must pass a DB-attached Workload so chart is loaded
+
+
+def _short_chart_name(workload: Workload) -> str:
+    return workload.chart.name.removeprefix(PUBLISHED_CHART_NAME_PREFIX)
 
 
 def get_workload_internal_url(workload_name: str, namespace: str) -> str:
@@ -293,7 +405,9 @@ def get_workload_internal_url(workload_name: str, namespace: str) -> str:
     return f"http://{workload_name}.{namespace}.svc.cluster.local"
 
 
-def get_workload_host_from_HTTPRoute_manifest(*, manifest: str, cluster_host: str = CLUSTER_HOST) -> str | None:
+def get_workload_host_from_HTTPRoute_manifest(
+    *, manifest: str, cluster_host: str = CLUSTER_HOST, route_expected: bool = False
+) -> str | None:
     """Extract the external URL from an HTTPRoute manifest, or None if undeterminable.
 
     The host is taken from the route's own ``spec.hostnames`` when present, so the
@@ -310,12 +424,14 @@ def get_workload_host_from_HTTPRoute_manifest(*, manifest: str, cluster_host: st
         logger.error(f"Failed to parse manifest YAML: {e}")
         return None
 
+    found_route = False
     for doc in docs:
         if not doc or not isinstance(doc, dict):
             continue
 
         if doc.get("kind") != "HTTPRoute":
             continue
+        found_route = True
 
         # Prefer the route's own pinned hostname; fall back to the configured host.
         # Swap only the host of cluster_host, keeping its scheme and port so a pinned
@@ -341,7 +457,12 @@ def get_workload_host_from_HTTPRoute_manifest(*, manifest: str, cluster_host: st
                     if path_value:
                         return urljoin(base_url, path_value)
 
-    logger.warning("Could not determine external URL from HTTPRoute manifest: no PathPrefix found")
+    # Many workloads, and every workspace with routing off, have no HTTPRoute by design. Only the
+    # caller knows when one was expected, so that a chart that stopped rendering it is still noticed.
+    if found_route:
+        logger.warning("Could not determine external URL from HTTPRoute manifest: no PathPrefix found")
+    elif route_expected:
+        logger.warning("Could not determine external URL: the manifest has no HTTPRoute")
     return None
 
 

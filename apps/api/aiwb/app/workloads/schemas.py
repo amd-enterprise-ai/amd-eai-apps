@@ -13,6 +13,7 @@ from api_common.collections import BasePaginationList, PaginationConditions, Sor
 from api_common.schemas import BaseEntityPublic, BaseModel
 
 from ..aims.constants import AIM_SERVICE_RESOURCE
+from ..config import AIM_ROUTING_ENABLED
 from ..logs.schemas import LogLevel, LogType
 from ..workspaces.enums import WORKSPACE_URL_SUFFIX_MAPPING
 from .constants import DEPLOYMENT_RESOURCE, DESCRIPTION_ANNOTATION, JOB_RESOURCE
@@ -102,7 +103,9 @@ class WorkloadResponse(BaseEntityPublic):
             return {}
 
         internal = get_workload_internal_url(self.name, self.namespace)
-        external = get_workload_host_from_HTTPRoute_manifest(manifest=self.manifest)
+        external = get_workload_host_from_HTTPRoute_manifest(
+            manifest=self.manifest, route_expected=self.type == WorkloadType.WORKSPACE and AIM_ROUTING_ENABLED
+        )
 
         suffix = WORKSPACE_URL_SUFFIX_MAPPING.get(self.chart_name or "", "")
         if suffix:

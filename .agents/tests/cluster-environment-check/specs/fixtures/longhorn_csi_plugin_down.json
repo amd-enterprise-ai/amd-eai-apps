@@ -1,0 +1,7 @@
+{
+  "get pods -n longhorn -o json": [
+    0,
+    "{\"items\": [{\"metadata\": {\"name\": \"longhorn-manager-a\", \"labels\": {\"app\": \"longhorn-manager\"}}, \"status\": {\"conditions\": [{\"type\": \"Ready\", \"status\": \"True\"}]}}, {\"metadata\": {\"name\": \"instance-manager-a\", \"labels\": {\"longhorn.io/component\": \"instance-manager\"}}, \"status\": {\"conditions\": [{\"type\": \"Ready\", \"status\": \"True\"}]}}, {\"metadata\": {\"name\": \"longhorn-csi-plugin-a\", \"labels\": {\"app\": \"longhorn-csi-plugin\"}}, \"status\": {\"conditions\": [{\"type\": \"Ready\", \"status\": \"False\"}]}}]}",
+    ""
+  ]
+}

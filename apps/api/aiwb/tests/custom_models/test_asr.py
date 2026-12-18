@@ -19,19 +19,23 @@ from unittest.mock import patch
 
 import pytest
 
-from app.custom_models import constants
+from app.custom_models import asr, constants
 from app.custom_models.asr import (
     ASR_ENGINE_ARGS,
     apply_asr_preset,
     asr_engine_args,
     is_asr_source,
     is_audio_capable_base_image,
+    onboard_capability,
+    recorded_capability,
 )
-from app.custom_models.constants import AUDIO_CAPABLE_BASE_REPOSITORIES
+from app.custom_models.constants import (
+    CAPABILITY_ANNOTATION,
+    SOURCE_TAGS_ANNOTATION,
+)
+from app.inference.enums import InferenceCapability
 
-# Built from the configured allowlist rather than a literal so the suite still
-# means something when the audio base is repointed via the environment.
-_AUDIO_BASE_REPOSITORY = min(AUDIO_CAPABLE_BASE_REPOSITORIES)
+_AUDIO_BASE_REPOSITORY = "aim-instinct-vllm-audio-base"
 _AUDIO_IMAGE = f"amdenterpriseai/{_AUDIO_BASE_REPOSITORY}:1.0"
 _CHAT_IMAGE = "amdenterpriseai/aim-base:0.13.1"
 
@@ -151,9 +155,15 @@ def test_detection_normalizes_case_and_whitespace() -> None:
     "image_ref",
     [
         _AUDIO_IMAGE,
+        "docker.io/silogenai/aim-instinct-vllm-audio-base:2026.12.0-rc1",
+        "silogenai/aim-instinct-vllm-audio-base:2026.12.0-rc1",
+        "amdenterpriseai/aim-instinct-vllm-audio-base:2026.12.0-rc1",
         f"registry.example.com:5000/amd/{_AUDIO_BASE_REPOSITORY}:2026.8",
         f"amdenterpriseai/{_AUDIO_BASE_REPOSITORY.upper()}:1.0",
         f"amdenterpriseai/{_AUDIO_BASE_REPOSITORY}@sha256:{'a' * 64}",
+        "amdenterpriseai/aim-audio-base:1.0",
+        # A future accelerator variant follows the naming pattern, so no code change is needed.
+        "amdenterpriseai/aim-mi355x-vllm-audio-base:2027.1.0",
     ],
 )
 def test_audio_capable_base_matches_repository_name(image_ref: str) -> None:
@@ -167,6 +177,10 @@ def test_audio_capable_base_matches_repository_name(image_ref: str) -> None:
         # "audio" in the registry path or the tag must not qualify the image.
         "audio.example.com/amd/aim-base:1.0",
         "amdenterpriseai/aim-base:audio-preview",
+        # The pattern is a name suffix, not a substring: these are not audio bases.
+        "amdenterpriseai/audio-base:1.0",
+        "amdenterpriseai/aim-audio-base-chat:1.0",
+        "amdenterpriseai/aim-audio:1.0",
     ],
 )
 def test_non_audio_base_images_do_not_match(image_ref: str) -> None:
@@ -214,42 +228,42 @@ def test_engine_args_do_not_alias_the_module_constant() -> None:
 # --- apply_asr_preset ---
 
 
-def test_preset_stamps_axes_and_engine_args_onto_empty_profile() -> None:
-    result = apply_asr_preset(None, {"precision": "bf16", "metric": "latency", "type": "unoptimized"})
+def test_preset_adds_engine_args_but_no_identity_axes() -> None:
+    """The derived profiles take precision, metric and type from the base profiles;
+    the AIMModel overrides schema has no such fields."""
+    result = apply_asr_preset(None, "bf16")
 
-    assert result["precision"] == "bf16"
-    assert result["metric"] == "latency"
-    assert result["type"] == "unoptimized"
+    assert not {"precision", "metric", "type"} & result.keys()
     assert result["engineArgs"]["dtype"] == "bfloat16"
     assert result["engineArgs"]["limit-mm-per-prompt"] == {"audio": 1}
 
 
-def test_caller_axes_win_over_resolved_defaults() -> None:
-    result = apply_asr_preset({"precision": "fp16"}, {"precision": "bf16", "metric": "latency"})
+def test_dtype_follows_the_base_precision_not_the_callers() -> None:
+    """The dtype lands on every derived profile, which carries the base precision;
+    a caller's different precision would run a bf16 profile with a float16 dtype."""
+    result = apply_asr_preset({"precision": "fp16"}, "bf16")
 
-    assert result["precision"] == "fp16"
-    assert result["metric"] == "latency"
-    assert result["engineArgs"]["dtype"] == "float16"
+    assert result["engineArgs"]["dtype"] == "bfloat16"
 
 
 def test_caller_engine_args_win_key_by_key() -> None:
     """A tuned value survives; the rest of the preset still lands alongside it."""
-    result = apply_asr_preset({"engineArgs": {"max-model-len": 1024}}, {"precision": "fp16"})
+    result = apply_asr_preset({"engineArgs": {"max-model-len": 1024}}, "fp16")
 
     assert result["engineArgs"]["max-model-len"] == 1024
     assert result["engineArgs"]["limit-mm-per-prompt"] == {"audio": 1}
     assert result["engineArgs"]["dtype"] == "float16"
 
 
-def test_absent_axis_default_is_not_stamped() -> None:
-    """An axis the base profiles disagree on stays unset for the derived copy to fill."""
-    result = apply_asr_preset(None, {"precision": "fp16", "metric": None})
+def test_no_dtype_without_a_known_precision() -> None:
+    """With no single base precision, vLLM auto-detects the dtype."""
+    result = apply_asr_preset(None, None)
 
-    assert "metric" not in result
+    assert "dtype" not in result["engineArgs"]
 
 
 def test_non_dict_engine_args_are_left_for_admission_to_reject() -> None:
-    result = apply_asr_preset({"engineArgs": "not-a-map"}, {})
+    result = apply_asr_preset({"engineArgs": "not-a-map"})
 
     assert result["engineArgs"] == "not-a-map"
 
@@ -257,26 +271,59 @@ def test_non_dict_engine_args_are_left_for_admission_to_reject() -> None:
 def test_preset_does_not_mutate_the_caller_profile() -> None:
     custom_profile: dict[str, Any] = {"engineArgs": {"max-model-len": 1024}}
 
-    apply_asr_preset(custom_profile, {"precision": "fp16"})
+    apply_asr_preset(custom_profile, "fp16")
 
     assert custom_profile == {"engineArgs": {"max-model-len": 1024}}
 
 
 @pytest.mark.parametrize("override", ["", "   ", ",", " , "])
-def test_allowlist_falls_back_when_the_override_parses_to_nothing(override: str) -> None:
-    """An empty allowlist would disqualify every image, so speech onboarding would
-    reject each model for lacking an audio runtime with nothing able to satisfy it.
-    Falling back keeps a stray override from reading as a product bug."""
+def test_configured_names_are_empty_when_the_override_parses_to_nothing(override: str) -> None:
+    """The naming pattern still applies, so an empty override never disqualifies the published bases."""
     with patch.dict(os.environ, {"AIM_AUDIO_CAPABLE_BASE_REPOSITORIES": override}):
         importlib.reload(constants)
-        assert constants.AUDIO_CAPABLE_BASE_REPOSITORIES == frozenset({constants.DEFAULT_AUDIO_CAPABLE_BASE_REPOSITORY})
+        assert constants.AUDIO_CAPABLE_BASE_REPOSITORIES == frozenset()
 
     importlib.reload(constants)
+    assert is_audio_capable_base_image("amdenterpriseai/aim-instinct-vllm-audio-base:1.0")
 
 
-def test_allowlist_honors_a_populated_override() -> None:
-    with patch.dict(os.environ, {"AIM_AUDIO_CAPABLE_BASE_REPOSITORIES": " Aim-Audio-Base , vendor-asr-base "}):
+def test_configured_names_add_audio_bases_outside_the_pattern() -> None:
+    """An install can register an audio base whose name does not follow the pattern."""
+    assert is_audio_capable_base_image("registry.example.com/vendor-asr-base:1.0") is False
+    with patch.dict(os.environ, {"AIM_AUDIO_CAPABLE_BASE_REPOSITORIES": " Vendor-ASR-Base , "}):
         importlib.reload(constants)
-        assert constants.AUDIO_CAPABLE_BASE_REPOSITORIES == frozenset({"aim-audio-base", "vendor-asr-base"})
+        assert constants.AUDIO_CAPABLE_BASE_REPOSITORIES == {"vendor-asr-base"}
+        with patch.object(asr, "AUDIO_CAPABLE_BASE_REPOSITORIES", constants.AUDIO_CAPABLE_BASE_REPOSITORIES):
+            assert is_audio_capable_base_image("registry.example.com/vendor-asr-base:1.0")
+            assert is_audio_capable_base_image("amdenterpriseai/aim-audio-base:1.0")
+            assert is_audio_capable_base_image("amdenterpriseai/aim-instinct-vllm-audio-base:1.0")
 
     importlib.reload(constants)
+
+
+def test_onboard_capability_follows_the_runtime_rule() -> None:
+    assert onboard_capability(["automatic-speech-recognition"]) == InferenceCapability.TRANSCRIPTION
+    assert onboard_capability(["text-generation"]) == InferenceCapability.CHAT
+    assert onboard_capability(None) == InferenceCapability.CHAT
+
+
+def test_recorded_capability_wins_over_edited_tags() -> None:
+    """Tags are editable after onboarding; the runtime, and so the capability, is not."""
+    annotations = {
+        CAPABILITY_ANNOTATION: "transcription",
+        SOURCE_TAGS_ANNOTATION: '["text-generation"]',
+    }
+
+    assert recorded_capability(annotations) == InferenceCapability.TRANSCRIPTION
+
+
+@pytest.mark.parametrize("recorded", [None, "", "not-a-capability"])
+def test_recorded_capability_falls_back_to_source_tags(recorded: str | None) -> None:
+    """Models onboarded before the capability was recorded, or with a hand-edited
+    value, keep classifying from their source tags as they did before."""
+    annotations = {SOURCE_TAGS_ANNOTATION: '["whisper", "automatic-speech-recognition"]'}
+    if recorded is not None:
+        annotations[CAPABILITY_ANNOTATION] = recorded
+
+    assert recorded_capability(annotations) == InferenceCapability.TRANSCRIPTION
+    assert recorded_capability({}) == InferenceCapability.CHAT

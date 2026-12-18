@@ -7,7 +7,10 @@ import { render, screen } from '@testing-library/react';
 import { PerformanceStepSummary } from '@/components/features/models/DeployAIMWizard/steps/PerformanceStep';
 import { PERFORMANCE_MODE_ADVANCED } from '@/components/features/models/DeployAIMWizard/types';
 import { getMetricTranslationKey } from '@/lib/app/aims';
-import { ADVANCED_PARAM_AUTOMATIC } from '@/lib/app/aims/filterProfilesByAdvancedParams';
+import {
+  ADVANCED_PARAM_AUTOMATIC,
+  ADVANCED_PROFILE_CUSTOM,
+} from '@/lib/app/aims/filterProfilesByAdvancedParams';
 import type { AIMClusterProfile } from '@/types/aims';
 
 import { createMockProfile, formValues } from './fixtures';
@@ -215,5 +218,96 @@ describe('PerformanceStepSummary', () => {
     );
 
     expect(screen.getByText('my-deployment')).toBeInTheDocument();
+  });
+
+  it('shows the uploaded file name when a custom profile is chosen', () => {
+    render(
+      <PerformanceStepSummary
+        data={{
+          ...formValues,
+          performanceMode: 'advanced',
+          profileName: ADVANCED_PROFILE_CUSTOM,
+          profileYaml: 'name: edited',
+          profileYamlFileName: 'edited.yaml',
+          ...advancedParamDefaults,
+        }}
+        readyProfiles={[optimizedLatency()]}
+      />,
+    );
+
+    expect(screen.getByText('edited.yaml')).toBeInTheDocument();
+    // The lone catalog profile is not what the upload deploys, so none of its details are shown.
+    expect(
+      screen.getByText('deployAIM.fields.metric.options.advanced.label'),
+    ).toBeInTheDocument();
+    expect(screen.queryByText('fp8')).not.toBeInTheDocument();
+    expect(screen.queryByText('MI300X × 8')).not.toBeInTheDocument();
+    expect(
+      screen.queryByText('deployAIM.summary.accelerator'),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText('deployAIM.summary.optimizationClass'),
+    ).not.toBeInTheDocument();
+  });
+
+  it('does not show a precision left in the filter beside an uploaded file', () => {
+    render(
+      <PerformanceStepSummary
+        data={{
+          ...formValues,
+          performanceMode: 'advanced',
+          profileName: ADVANCED_PROFILE_CUSTOM,
+          profileYaml: 'name: edited',
+          profileYamlFileName: 'edited.yaml',
+          ...advancedParamDefaults,
+          precision: 'fp8',
+        }}
+        readyProfiles={[optimizedLatency(), optimizedLatency()]}
+      />,
+    );
+
+    expect(screen.queryByText('fp8')).not.toBeInTheDocument();
+    expect(
+      screen.queryByText('deployAIM.summary.precision'),
+    ).not.toBeInTheDocument();
+  });
+
+  it('does not list a custom profile before a file has been chosen', () => {
+    render(
+      <PerformanceStepSummary
+        data={{
+          ...formValues,
+          performanceMode: 'advanced',
+          profileName: ADVANCED_PROFILE_CUSTOM,
+          ...advancedParamDefaults,
+        }}
+        readyProfiles={[optimizedLatency()]}
+      />,
+    );
+
+    expect(
+      screen.queryByText('deployAIM.summary.customProfile'),
+    ).not.toBeInTheDocument();
+  });
+
+  it('does not list a custom profile left behind after switching to a performance metric', () => {
+    render(
+      <PerformanceStepSummary
+        data={{
+          ...formValues,
+          performanceMode: 'latency',
+          profileName: ADVANCED_PROFILE_CUSTOM,
+          profileYaml: 'name: edited',
+          profileYamlFileName: 'edited.yaml',
+          ...advancedParamDefaults,
+        }}
+        readyProfiles={[optimizedLatency()]}
+      />,
+    );
+
+    expect(screen.queryByText('edited.yaml')).not.toBeInTheDocument();
+    expect(
+      screen.queryByText('deployAIM.summary.customProfile'),
+    ).not.toBeInTheDocument();
   });
 });

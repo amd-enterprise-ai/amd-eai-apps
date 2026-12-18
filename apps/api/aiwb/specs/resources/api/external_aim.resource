@@ -4,7 +4,7 @@
 
 *** Settings ***
 Documentation       Shared session and request helpers for AIM external endpoints
-...                 (the OpenAI-compatible URL exposed at workloads.<cluster>.silogen.ai).
+...                 (the OpenAI-compatible URL exposed at workloads.<your-domain>).
 ...
 ...                 RequestsLibrary requires `verify=` on each `*On Session` call —
 ...                 the session-level setting alone does not prevent strict cert

@@ -59,7 +59,7 @@ Team member can list AIM services for assigned project via API
     [Documentation]    Verifies that a team member can list AIM services in their assigned
     ...    project's namespace through the AIWB API. The empty response is acceptable because
     ...    the test only verifies access, not deployed services.
-    [Tags]    rbac    access-control    aims    smoke    cross-service
+    [Tags]    rbac    access-control    aims    smoke    cross-service    needs-team-member
 
     Given a team member API session exists
 

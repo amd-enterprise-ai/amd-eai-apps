@@ -77,6 +77,16 @@ airm:
     servicePort: 80
     servicePortMetrics: 9009
 
+    # How long the API may spend retrying dependencies that have no init-container gate
+    # (Keycloak, the RabbitMQ management API) before it gives up and exits.
+    startupRetryMaxSeconds: 90
+    # Room on top of that budget for image start, migrations and the first successful
+    # serve. The startupProbe's failureThreshold is derived from these three values, so
+    # the probe window always outlasts the retry window and the kubelet cannot kill the
+    # container mid-retry.
+    startupProbeMarginSeconds: 60
+    startupProbePeriodSeconds: 5
+
     resources:
       limits:
         memory: 1Gi

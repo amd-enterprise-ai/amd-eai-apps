@@ -2,16 +2,16 @@
 #
 # SPDX-License-Identifier: MIT
 
-"""Tests for the scoped adopted-project cleanup logic used by the standalone
-AIM catalog suite teardown.
+"""Tests for the scoped adopted-project cleanup logic used by the AIM catalog
+suite teardown.
 
 Clean Up Adopted Projects (airm_projects.resource) drains the entire run-scoped
-ADOPTED_PROJECT_IDS list — correct only at its intended call site (the parent
-directory's Suite Teardown). aim_catalog.robot is documented and run in CI as a
-standalone suite, so it must clean up only the one project it itself adopted,
-never anyone else's still-tracked project. These tests exercise the exact
-function the Robot keyword calls (remove_adopted_project_id), not a parsed
-source-text approximation of it.
+ADOPTED_PROJECT_IDS list — correct only at its intended call site, the execution
+root's teardown. aim_catalog.robot is also run nested inside a directory pass, so
+its own teardown must remove only the one project it itself adopted, never a
+sibling suite's still-tracked project. These tests exercise the exact function the
+Robot keyword calls (remove_adopted_project_id), not a parsed source-text
+approximation of it.
 """
 
 from __future__ import annotations

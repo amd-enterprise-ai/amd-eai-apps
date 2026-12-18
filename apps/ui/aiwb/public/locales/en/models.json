@@ -325,7 +325,15 @@
               "description": "Description",
               "resourceName": "Resource name",
               "status": "Status",
-              "conditions": "Conditions"
+              "conditions": "Conditions",
+              "hyperparameters": "Training hyperparameters",
+              "epochs": "Number of epochs",
+              "learningRate": "Learning rate multiplier",
+              "batchSize": "Batch size",
+              "loraRank": "LoRA rank",
+              "loraAlpha": "LoRA alpha",
+              "loraDropout": "LoRA dropout",
+              "datasets": "Training datasets"
             }
           }
         },
@@ -540,6 +548,10 @@
               "label": "Environment variables (yaml)",
               "placeholder": "Provide the env variables as key-value pairs in yaml format, e.g.\nVLLM_ROCM_USE_AITER: '1'"
             }
+          },
+          "speechModel": {
+            "audioImage": "This is a speech-to-text model, so it needs a runtime image that includes the audio runtime, such as {{image}}.",
+            "selectAudioImage": "This is a speech-to-text model, so it needs a runtime image that includes the audio runtime. Select one; onboarding on an image without it is rejected."
           }
         }
       }
@@ -575,7 +587,10 @@
       },
       "tagsMoreCount": "+{{count}}",
       "profileCount_one": "{{count}} profile",
-      "profileCount_other": "{{count}} profiles"
+      "profileCount_other": "{{count}} profiles",
+      "capability": {
+        "transcription": "Speech-to-text"
+      }
     },
     "profiles": {
       "title": "Custom profiles",
@@ -806,6 +821,9 @@
       "duplicateName": "A secret with this name already exists."
     }
   },
+  "downloadProfile": {
+    "error": "Failed to download the profile: {{message}}"
+  },
   "aimCatalog": {
     "list": {
       "loading": "Loading catalog…",
@@ -863,6 +881,10 @@
       "hasDeployments": "Has deployments",
       "hasDeploymentsTooltip": "This model has active deployments",
       "actionsMenu": "Actions",
+      "profilesTitle": "Profile downloads",
+      "profilesLoading": "Loading profiles…",
+      "profilesError": "Profiles could not be loaded",
+      "profilesNone": "No profiles available",
       "menuTrigger": "Menu",
       "tagsMoreCount": "+{{count}} more",
       "descriptionDisclaimer": "This description is an AI-generated summary sourced from Hugging Face and may contain inaccuracies.",
@@ -910,7 +932,6 @@
       "notifications": {
         "downloadError": "Failed to download {{modelName}} model. Please try again.",
         "downloadSuccess": "Model {{modelName}} download started.",
-        "fetchError": "Failed to fetch AIM Catalog. {{error, default='Please try again'}}.",
         "fetchSecretsError": "Failed to fetch secrets. {{error, default='Please try again'}}.",
         "noActiveProject": "No active project selected",
         "deleteSuccess": "AIM undeployed successfully.",
@@ -977,6 +998,7 @@
       "precision": "Precision",
       "accelerator": "Accelerator",
       "optimizationClass": "Optimization class",
+      "customProfile": "Custom profile",
       "autoscaling": "Autoscaling",
       "disabled": "Disabled"
     },
@@ -1057,7 +1079,15 @@
         "placeholder": "Select option",
         "metric": "Metric",
         "class": "Class",
-        "select": "Select"
+        "select": "Select",
+        "download": "Download profile",
+        "customProfile": "Upload custom profile",
+        "customProfileDescription": "Deploys exactly the profile in the file",
+        "customProfileChoose": "Choose file",
+        "customProfileEmpty": "The file is empty. Pick a profile YAML file.",
+        "customProfileTooLarge": "The file is larger than 64 KB, which is more than a profile needs. Pick a profile YAML file.",
+        "customProfileUnreadable": "The file could not be read. Pick it again or choose another profile YAML file.",
+        "customProfileClear": "Remove file"
       },
       "autoscaling": {
         "enable": "Enable autoscaling"
@@ -1086,7 +1116,8 @@
     },
     "header": {
       "deployingInto": "Deploying into {{namespace}}",
-      "sourceUri": "Source"
+      "sourceUri": "Source",
+      "transcription": "Speech-to-text model: serves audio transcription, not chat."
     },
     "fields": {
       "displayName": {

@@ -1,0 +1,50 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+
+# Before an upgrade replaces the agent's RBAC, strip its object finalizers in project namespaces
+# that are already terminating. Kubernetes refuses a new grant binding in a namespace that is
+# terminating, so the Job uses the hook role, which can still list and patch those objects. The
+# Job removes that role's binding before it exits, including when the drain fails, on a best-effort
+# basis: a Job killed first leaves the binding for Helm or an operator to remove. The account is a hook
+# resource at a lower weight than this Job: a first sync runs the hook before the agent's own
+# ServiceAccount exists. Live project namespaces are left alone. The Job fails, and the upgrade
+# stops, when a finalizer is left.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: "{{ include "airm-agent.upgradeDrainName" . }}"
+  namespace: "{{ .Release.Namespace }}"
+  annotations:
+    helm.sh/hook: pre-upgrade
+    helm.sh/hook-weight: "5"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 300
+  template:
+    spec:
+      restartPolicy: Never
+      serviceAccountName: "{{ include "airm-agent.upgradeDrainName" . }}"
+      {{- with .Values.airm.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: drain
+          image: "{{ .Values.airm.image.repository }}:{{ .Values.airm.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: "{{ .Values.airm.image.pullPolicy }}"
+          command: ["/cleanup", "--terminating-only"]
+          env:
+            - name: DRAIN_HOOK_NAME
+              value: "{{ include "airm-agent.upgradeDrainName" . }}"
+            - name: DRAIN_HOOK_NAMESPACE
+              value: "{{ .Release.Namespace }}"
+          resources:
+            {{- toYaml .Values.airm.agent.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            runAsUser: 1000
+            seccompProfile:
+              type: RuntimeDefault

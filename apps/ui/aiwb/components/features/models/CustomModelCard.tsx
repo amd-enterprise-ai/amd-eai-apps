@@ -78,6 +78,8 @@ export const CustomModelCard = ({
 }: Props) => {
   const { t } = useTranslation('models');
   const tags = aggregatedAim.aggregated.tags ?? [];
+  const isTranscription =
+    aggregatedAim.aggregated.capability === 'transcription';
   const isHfTokenRequired = aggregatedAim.aggregated.isHfTokenRequired;
   const profileCount = aggregatedAim.aggregated.profileCount;
   const defaultProfile = aggregatedAim.aggregated.defaultProfile;
@@ -181,6 +183,14 @@ export const CustomModelCard = ({
                     {t('customModels.card.profileCount', {
                       count: profileCount,
                     })}
+                  </span>
+                </>
+              )}
+              {isTranscription && (
+                <>
+                  <span>&bull;</span>
+                  <span data-testid="custom-model-card-capability">
+                    {t('customModels.card.capability.transcription')}
                   </span>
                 </>
               )}

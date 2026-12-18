@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
-import { ActiveUsersTab } from '@/components/features/users/ActiveUsersTab';
+import { ActiveUsersTab } from '@/components/features/users';
 import { mockUsersResponse } from '@/__mocks__/services/app/users.data';
 import wrapper from '@/__tests__/ProviderWrapper';
 import '@testing-library/jest-dom';

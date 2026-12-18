@@ -6,6 +6,7 @@ import { vi, beforeEach, describe, it, expect } from 'vitest';
 
 import { listChattableWorkloads } from '@/lib/app/chat';
 import { resolveAIMServiceDisplay } from '@/lib/app/aims';
+import { listCustomModels } from '@/lib/app/custom-models';
 import { resolveCustomProfileDeployments } from '@/lib/app/custom-profiles';
 import {
   getInferenceModel,
@@ -29,6 +30,11 @@ vi.mock('@/lib/app/inference', () => ({
   listAllInferenceDeployments: vi.fn(),
 }));
 
+vi.mock('@/lib/app/custom-models', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/app/custom-models')>()),
+  listCustomModels: vi.fn().mockResolvedValue([]),
+}));
+
 vi.mock('@/lib/app/custom-profiles', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/app/custom-profiles')>()),
   resolveCustomProfileDeployments: vi.fn().mockResolvedValue(new Map()),
@@ -41,6 +47,7 @@ const mockGetInferenceModel = getInferenceModel as ReturnType<typeof vi.fn>;
 const mockResolveAIMServiceDisplay = resolveAIMServiceDisplay as ReturnType<
   typeof vi.fn
 >;
+const mockListCustomModels = listCustomModels as ReturnType<typeof vi.fn>;
 const mockResolveCustomProfileDeployments =
   resolveCustomProfileDeployments as ReturnType<typeof vi.fn>;
 
@@ -79,6 +86,12 @@ const buildAimService = (overrides: {
     endpoints: { internal: '', external: '' },
   }) as AIMService;
 
+/** The custom model behind `byom-namespace-model` deployments, onboarded as chat. */
+const chatCustomModel = {
+  repository: 'byom-namespace-model',
+  aggregated: { capability: 'chat' },
+};
+
 describe('listChattableWorkloads', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -86,6 +99,7 @@ describe('listChattableWorkloads', () => {
     // pull cluster-catalog metadata they didn't set up.
     mockGetInferenceModel.mockRejectedValue(new Error('not found'));
     mockResolveCustomProfileDeployments.mockResolvedValue(new Map());
+    mockListCustomModels.mockResolvedValue([]);
   });
 
   it('uses the user-given deploy name for fine-tuned AIM services', async () => {
@@ -219,6 +233,7 @@ describe('listChattableWorkloads', () => {
       modelRef: 'byom-namespace-model',
     });
     mockListInferenceDeployments.mockResolvedValue([byomService]);
+    mockListCustomModels.mockResolvedValue([chatCustomModel]);
     mockResolveAIMServiceDisplay.mockReturnValue({
       title: 'My Custom Model',
       canonicalName: 'byom-namespace-model',
@@ -235,6 +250,92 @@ describe('listChattableWorkloads', () => {
     expect(mockGetInferenceModel).not.toHaveBeenCalled();
   });
 
+  it('excludes custom speech-to-text deployments from the chat picker', async () => {
+    const whisperService = buildAimService({
+      id: 'svc-whisper',
+      labels: { [NAMESPACE_AIM_MODEL_LABEL]: 'true' },
+      modelRef: 'whisper-custom',
+    });
+    const llamaService = buildAimService({
+      id: 'svc-llama',
+      labels: { [NAMESPACE_AIM_MODEL_LABEL]: 'true' },
+      modelRef: 'llama-custom',
+    });
+    mockListInferenceDeployments.mockResolvedValue([
+      whisperService,
+      llamaService,
+    ]);
+    mockListCustomModels.mockResolvedValue([
+      {
+        repository: 'whisper-custom',
+        aggregated: { capability: 'transcription' },
+      },
+      { repository: 'llama-custom', aggregated: { capability: 'chat' } },
+    ]);
+    mockResolveAIMServiceDisplay.mockReturnValue({
+      title: 'Custom',
+      canonicalName: 'custom',
+      imageVersion: '',
+      name: 'custom',
+      metric: 'default',
+      tags: [],
+    });
+
+    const result = await listChattableWorkloads('project1');
+
+    expect(result.workloads.map((w) => w.id)).toEqual(['svc-llama']);
+  });
+
+  it('drops a custom deployment whose model is missing from the custom models', async () => {
+    // The list loaded, but this deployment's model is not in it (deleted or not
+    // visible); it could be speech-to-text, so it is not offered for chat.
+    const orphanService = buildAimService({
+      id: 'svc-orphan',
+      labels: { [NAMESPACE_AIM_MODEL_LABEL]: 'true' },
+      modelRef: 'deleted-model',
+    });
+    const catalogService = buildAimService({ id: 'svc-catalog' });
+    mockListInferenceDeployments.mockResolvedValue([
+      orphanService,
+      catalogService,
+    ]);
+    mockListCustomModels.mockResolvedValue([chatCustomModel]);
+    mockResolveAIMServiceDisplay.mockReturnValue({
+      title: 'Model',
+      canonicalName: 'model',
+      imageVersion: '',
+      name: 'model',
+      metric: 'default',
+      tags: [],
+    });
+
+    const result = await listChattableWorkloads('project1');
+
+    expect(result.workloads.map((w) => w.id)).toEqual(['svc-catalog']);
+  });
+
+  it('keeps custom deployments when the custom models cannot be classified', async () => {
+    const byomService = buildAimService({
+      id: 'svc-byom',
+      labels: { [NAMESPACE_AIM_MODEL_LABEL]: 'true' },
+      modelRef: 'byom-namespace-model',
+    });
+    mockListInferenceDeployments.mockResolvedValue([byomService]);
+    mockListCustomModels.mockRejectedValue(new Error('unavailable'));
+    mockResolveAIMServiceDisplay.mockReturnValue({
+      title: 'My Custom Model',
+      canonicalName: 'byom-namespace-model',
+      imageVersion: '',
+      name: 'byom-namespace-model',
+      metric: 'default',
+      tags: [],
+    });
+
+    const result = await listChattableWorkloads('project1');
+
+    expect(result.workloads.map((w) => w.id)).toEqual(['svc-byom']);
+  });
+
   it('labels a custom-model deployment with the profile it was deployed with', async () => {
     const byomService = buildAimService({
       id: 'svc-byom',
@@ -242,6 +343,7 @@ describe('listChattableWorkloads', () => {
       modelRef: 'byom-namespace-model',
     });
     mockListInferenceDeployments.mockResolvedValue([byomService]);
+    mockListCustomModels.mockResolvedValue([chatCustomModel]);
     // A pinned custom profile carries no selector, so the metric falls back to
     // 'default' — the label is what must reach the dropdown instead.
     mockResolveAIMServiceDisplay.mockReturnValue({

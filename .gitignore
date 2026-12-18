@@ -114,6 +114,8 @@ output.xml
 log.html
 report.html
 **/specs/results/
+# pabot's suite-order cache, written into the directory it runs from
+.pabotsuitenames
 
 # Helm
 apps/helm/airm/airm-helm-generated.yaml

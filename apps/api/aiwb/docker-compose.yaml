@@ -258,7 +258,6 @@ services:
       - ../..:/app:delegated
       - uv_cache:/root/.cache/uv
       - reg_env:/app/api/aiwb/.venv
-      - ~/.ssh:/root/.ssh:ro
     environment:
       PYTHONPATH: /app/api/aiwb
       DATABASE_HOST: postgres

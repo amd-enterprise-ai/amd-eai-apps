@@ -12,14 +12,20 @@ Resource            common/session.resource
 Resource            pages/workspaces_page.resource
 Resource            resources/aiwb_workspaces.resource
 Resource            resources/aiwb_secrets.resource
+Resource            resources/aiwb_charts.resource
+Resource            resources/aiwb_cluster.resource
 Library             Collections
 Library             Process
+Library             ../libraries/E2EResilience.py
+Library             ../libraries/LeftoverWorkspaces.py
 Library             ../libraries/TemporaryUserManager.py
 Library             TestPrefix
 
 *** Variables ***
 ${TEST_WORKSPACE_NAME}          ${None}
 &{TEST_IMAGE_PULL_SECRETS}      &{EMPTY}
+# A slow-starting workspace reaches Running before its card shows Launch; allow the catalog to catch up.
+${LAUNCH_BUTTON_WAIT}            3 min
 
 
 *** Keywords ***
@@ -106,6 +112,55 @@ Workspace deployment settings should be available
 
     Wait for deploy wizard settings
 
+User reviews the resources for a workspace "${workspace_type}"
+    [Documentation]    Opens the deployment flow and moves on to the step that shows the
+    ...                resources the workspace will request.
+
+    Click deploy button on workspace card    ${workspace_type}
+    Wait for deploy wizard
+    Advance deploy wizard
+
+User starts customizing the resources for a workspace "${workspace_type}"
+    [Documentation]    Opens the deployment flow and turns on custom resource allocation.
+
+    User reviews the resources for a workspace "${workspace_type}"
+    Turn on custom resource allocation
+
+The resource controls should match the total resource allocation
+    [Documentation]    Verifies the sliders show the allocation the Total Resource Allocation
+    ...                card reports, so the user sees what will actually be requested.
+    ...                Memory and CPU are chosen per GPU and requested for at least one GPU.
+    ...                Each attempt turns custom allocation on again first, because the form can
+    ...                reset the switch when cluster capacity loads late.
+
+    Retry check preparing each attempt    Turn on custom resource allocation    Resource controls match the total resource allocation
+
+Resource controls match the total resource allocation
+    [Documentation]    Single check behind "The resource controls should match the total resource allocation".
+
+    ${gpus}=    Get resource slider value    gpus
+    ${memory_per_gpu}=    Get resource slider value    memoryPerGpu
+    ${cpu_per_gpu}=    Get resource slider value    cpuPerGpu
+    ${expected_memory}=    Evaluate    $memory_per_gpu * max($gpus, 1)
+    ${expected_cpu}=    Evaluate    $cpu_per_gpu * max($gpus, 1)
+    ${total_gpus}=    Get total resource allocation    gpu
+    ${total_memory}=    Get total resource allocation    ram
+    ${total_cpu}=    Get total resource allocation    cpu
+    Should Be Equal As Numbers    ${total_gpus}    ${gpus}
+    ...    msg=GPU slider shows ${gpus} but the total allocation requests ${total_gpus} GPUs
+    Should Be Equal As Numbers    ${total_memory}    ${expected_memory}
+    ...    msg=Memory slider shows ${memory_per_gpu} per GPU but the total allocation requests ${total_memory}
+    Should Be Equal As Numbers    ${total_cpu}    ${expected_cpu}
+    ...    msg=CPU slider shows ${cpu_per_gpu} per GPU but the total allocation requests ${total_cpu}
+
+A cluster without GPUs exists
+    [Documentation]    Skips the test on a cluster with GPUs, where a workspace's GPU
+    ...                requirement can be met and asking for it is correct.
+
+    ${gpu_count}=    Cluster GPU capacity
+    Skip If    ${gpu_count} > 0
+    ...    Cluster has ${gpu_count} GPUs; a workspace's GPU requirement can be met there
+
 User navigates to the workspace list
     [Documentation]    Navigates to the Dashboard to view workloads including workspaces.
 
@@ -166,7 +221,7 @@ Workspace should display launch button on card
     ...                This button only appears when the workspace status is Running.
     ...                Polls for the button to appear as UI rendering may take a moment.
 
-    Wait Until Keyword Succeeds    30s    2s
+    Wait Until Keyword Succeeds    ${LAUNCH_BUTTON_WAIT}    2s
     ...    Launch Button Should Be Present
 
 Launch Button Should Be Present
@@ -187,8 +242,35 @@ User-scoped workspace should display launch button on card
     ...                User-scoped workspaces are only visible to their creator.
     ...                Polls for the button to appear as UI rendering may take a moment.
 
-    Wait Until Keyword Succeeds    30s    2s
+    Wait Until Keyword Succeeds    ${LAUNCH_BUTTON_WAIT}    2s
     ...    Launch Button Should Be Present
+
+The user's VS Code workspace is running
+    [Documentation]    Deploys a VS Code workspace for the current user and waits for it to run.
+    ...                It asks for no GPUs so the scenario does not depend on free GPU capacity.
+
+    Secret "minio-credentials-fetcher" is assigned to project
+    VSCode workspace is deployed    gpus=0
+    Workspace transitions to "Running"
+
+Workspace card "${workspace_name}" should offer launch instead of deploy
+    [Documentation]    Verifies that the named workspace's own card has switched from Deploy to Launch,
+    ...                showing the user it is already deployed rather than inviting a second deploy.
+    ...                Polls for the card to catch up as UI rendering may take a moment.
+
+    Wait Until Keyword Succeeds    ${LAUNCH_BUTTON_WAIT}    2s
+    ...    Workspace card offers launch instead of deploy    ${workspace_name}
+
+Workspace card offers launch instead of deploy
+    [Documentation]    Single check behind "Workspace card ... should offer launch instead of deploy".
+    [Arguments]    ${workspace_name}
+
+    ${launch_count}=    Get workspace card button count    ${workspace_name}    Launch
+    Should Be Equal As Integers    ${launch_count}    1
+    ...    msg=The ${workspace_name} card does not offer Launch, so it is not shown as deployed
+    ${deploy_count}=    Get workspace card button count    ${workspace_name}    Deploy
+    Should Be Equal As Integers    ${deploy_count}    0
+    ...    msg=The ${workspace_name} card still offers Deploy although the workspace is deployed
 
 User-scoped workspace should not be visible
     [Documentation]    Verifies that a user-scoped workspace deployment is not accessible to other users.
@@ -317,7 +399,7 @@ Verify workspace removed from list
     VAR    ${grid}    css=[role="grid"]
     Wait For Elements State    ${grid}    visible    timeout=15s
     # Use fast existence check so the outer polling interval stays predictable
-    VAR    ${workspace_row}    css=${grid} >> [role="row"]:has-text("${workspace_name}")
+    VAR    ${workspace_row}    ${grid} >> [role="row"]:has-text("${workspace_name}")
     ${row_count}=    Get Element Count    ${workspace_row}
     IF    ${row_count} > 0
         ${status}=    Get workload status text    ${workspace_name}
@@ -361,10 +443,46 @@ Find and track workspace by name
     END
     Fail    Workspace ${workspace_name} not found in namespace ${namespace}
 
+No workspace from an earlier run is active in the project
+    [Documentation]    Precondition for scenarios that deploy a workspace: see
+    ...    Clean Up Leftover Workspaces In Namespace.
+
+    Clean Up Leftover Workspaces In Namespace
+
+No other user's MLflow workspace blocks the deployment
+    [Documentation]    Precondition for scenarios that deploy MLflow, which is limited to one active
+    ...    workspace per namespace regardless of owner: fails naming other users' active MLflow
+    ...    workspaces, which are never deleted. Other workspace types do not conflict.
+
+    ${owner}=    Current user identity
+    ${namespace}=    Get Project Namespace
+    ${chart}=    Get Variable Value    ${MLFLOW_CHART_NAME}    aiworkload-dev-tracking-mlflow
+    Assert No Foreign Workspace Of Chart Exists    ${namespace}    ${owner}    ${chart}
+
+Clean Up Leftover Workspaces In Namespace
+    [Documentation]    Deletes the test user's active workspaces that were left by an earlier run (never another user's).
+    ...    Unless the operator opts in with ALLOW_LEFTOVER_WORKSPACE_CLEANUP (owning the cluster for the run), it fails naming them instead. Suites share one namespace in CI, and only one JupyterLab per user
+    ...    and one MLflow per namespace may be active, so a leftover makes this suite's
+    ...    deploys fail with 409. Call after the project Given has set TEST_PROJECT.
+
+    ${owner}=    Current user identity
+    ${namespace}=    Get Project Namespace
+    ${allowed}=    Get Variable Value    ${ALLOW_LEFTOVER_WORKSPACE_CLEANUP}    ${FALSE}
+    ${leftover_ids}=    Leftover Workspace Ids    ${namespace}    ${owner}    ${allowed}
+    FOR    ${workload_id}    IN    @{leftover_ids}
+        Log    Removing leftover workspace ${workload_id}    INFO
+        Delete workspace    ${workload_id}    namespace=${namespace}    expected_status=any
+        Wait For Resource Status    Get AIWB workload    ${workload_id}    Deleted
+        ...    timeout=2 min    interval=5 sec    namespace=${namespace}
+    END
+
 Clean Up Workspaces Only
     [Documentation]    Cleans up workspace workloads created during a test without deleting projects.
-    ...    Sends delete requests and waits for full removal to avoid 409 conflicts
-    ...    in the next test (only one JupyterLab allowed per project).
+    ...    Deletes through the workspaces capability endpoint (the legacy workloads DELETE
+    ...    route no longer exists, so using it silently leaked the workspace) and waits for
+    ...    full removal, because only one JupyterLab is allowed per user and the next test
+    ...    would otherwise get 409. Intended for Test Teardown: it must run whatever state
+    ...    the test failed in, including a workspace stuck in Failed.
 
     ${tracking_list}=    Get Variable Value    ${CREATED_WORKLOAD_IDS}    ${None}
     ${count}=    Evaluate    len($tracking_list) if $tracking_list is not None else 0
@@ -375,11 +493,7 @@ Clean Up Workspaces Only
             ${namespace}=    Get From Dictionary    ${project}    name
             FOR    ${workload_id}    IN    @{tracking_list}
                 TRY
-                    Delete AIWB workload    ${workload_id}    namespace=${namespace}    expected_status=any
-                    # AIWB workspaces use soft delete (status transitions to Deleted)
-                    Wait For Resource Status    Get AIWB workload    ${workload_id}    Deleted
-                    ...    timeout=2 min    interval=5 sec    namespace=${namespace}
-                    Log    Workspace ${workload_id} has status Deleted    INFO
+                    Workspace is removed and its deletion awaited    ${workload_id}    ${namespace}
                 EXCEPT    AS    ${error}
                     Log    Workspace cleanup for ${workload_id} incomplete: ${error}    WARN
                 END
@@ -387,6 +501,12 @@ Clean Up Workspaces Only
         END
         VAR    @{CREATED_WORKLOAD_IDS}    scope=SUITE
     END
+
+Tear down workspace test
+    [Documentation]    Test Teardown: removes the workspaces the test deployed even when the
+    ...    test failed part-way, and even when closing the browser fails.
+    Run Keyword And Continue On Failure    Close test browser
+    Run Keyword And Continue On Failure    Clean Up Workspaces Only
 
 # =============================================================================
 # When keywords (user actions for multi-user scenarios)

@@ -19,7 +19,7 @@ def _aim(aim_id: str, resource_name: str, image: str | None = None) -> dict:
     return {
         "metadata": {"name": resource_name},
         "spec": {"image": image or f"registry.example.com/{aim_id.lower().replace('/', '-')}:latest"},
-        "status": {"aimId": aim_id, "status": "Ready"},
+        "status": {"aimId": aim_id, "status": "Ready", "imageMetadata": {"model": {"tags": ["chat"]}}},
     }
 
 

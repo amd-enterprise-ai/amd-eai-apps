@@ -6,6 +6,7 @@ package secrets
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	agent "github.com/silogen/agent/internal/common"
@@ -13,6 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -202,4 +204,63 @@ func TestCleanup_PreservesOtherFinalizers(t *testing.T) {
 		context.Background(), "test-secret", metav1.GetOptions{})
 	require.NoError(t, err)
 	assert.Equal(t, []string{otherFinalizer}, updated.GetFinalizers())
+}
+
+// failedMapper reports a discovery failure rather than an absent kind.
+type failedMapper struct{}
+
+func (failedMapper) KindFor(schema.GroupVersionResource) (schema.GroupVersionKind, error) {
+	return schema.GroupVersionKind{}, fmt.Errorf("discovery failed")
+}
+func (failedMapper) KindsFor(schema.GroupVersionResource) ([]schema.GroupVersionKind, error) {
+	return nil, fmt.Errorf("discovery failed")
+}
+func (failedMapper) ResourceFor(schema.GroupVersionResource) (schema.GroupVersionResource, error) {
+	return schema.GroupVersionResource{}, fmt.Errorf("discovery failed")
+}
+func (failedMapper) ResourcesFor(schema.GroupVersionResource) ([]schema.GroupVersionResource, error) {
+	return nil, fmt.Errorf("discovery failed")
+}
+func (failedMapper) RESTMapping(schema.GroupKind, ...string) (*apimeta.RESTMapping, error) {
+	return nil, fmt.Errorf("discovery failed")
+}
+func (failedMapper) RESTMappings(schema.GroupKind, ...string) ([]*apimeta.RESTMapping, error) {
+	return nil, fmt.Errorf("discovery failed")
+}
+func (failedMapper) ResourceSingularizer(string) (string, error) {
+	return "", fmt.Errorf("discovery failed")
+}
+
+func TestCleanup_TerminatingOnlyKeepsASecretThatIsNotDeleting(t *testing.T) {
+	now := metav1.Now()
+	namespace := newManagedNamespace()
+	namespace.DeletionTimestamp = &now
+	namespace.Finalizers = []string{"kubernetes"}
+	secret := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "v1",
+		"kind":       "Secret",
+		"metadata": map[string]interface{}{
+			"name": "live", "namespace": "managed-ns",
+			"finalizers": []interface{}{secretscommon.SecretFinalizer},
+		},
+	}}
+	dynamicClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), secretGVRListKinds, secret)
+	clientset := fakeclientset.NewSimpleClientset(namespace)
+	clientset.Discovery().(*discoveryfake.FakeDiscovery).Resources = fakeAPIResources
+
+	err := Cleanup(agent.WithTerminatingOnly(context.Background()), clientset, dynamicClient, zap.New(), false)
+
+	require.ErrorIs(t, err, agent.ErrFinalizersPending)
+	updated, getErr := dynamicClient.Resource(secretGVR).Namespace("managed-ns").Get(
+		context.Background(), "live", metav1.GetOptions{})
+	require.NoError(t, getErr)
+	assert.Equal(t, []string{secretscommon.SecretFinalizer}, updated.GetFinalizers(),
+		"the live agent would put the finalizer back, so a secret that is not deleting must keep it")
+}
+
+func TestStripFinalizers_MappingFailureIsAnError(t *testing.T) {
+	err := StripFinalizersInNamespace(context.Background(), failedMapper{},
+		dynamicfake.NewSimpleDynamicClient(runtime.NewScheme()), zap.New(), "managed-ns", false, false)
+
+	require.Error(t, err, "a discovery failure is not proof the secrets are gone, so the drain must stop")
 }

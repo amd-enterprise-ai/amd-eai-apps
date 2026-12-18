@@ -27,6 +27,9 @@
       "acceleratorCount": "Accelerator count",
       "precision": "Precision",
       "automatic": "(automatic)",
+      "source": "Profile source",
+      "sourceCustom": "Custom profile, based on {{name}}",
+      "customBadge": "Custom",
       "unoptimizedNotice": "Unoptimized profile. The performance might be worse compared to hardware-optimized models."
     },
     "fields": {
@@ -57,7 +60,9 @@
         "cancel": "Cancel",
         "apply": "Apply",
         "success": "LoRA adapters are being updated.",
-        "error": "Failed to update LoRA adapters. Please try again."
+        "error": "Failed to update LoRA adapters. Please try again.",
+        "conflict": "This deployment was changed by someone else. Open the editor again to apply your change.",
+        "conflictRetry": "The deployment is busy right now, so your change could not be applied. Try again in a moment."
       }
     },
     "metrics": {
@@ -141,6 +146,10 @@
     },
     "logs": {
       "error": "Failed to fetch logs. {{error, default='Please try again later'}}."
+    },
+    "deployments": {
+      "error": "Failed to fetch model deployments, so deployment details may be missing. {{error, default='Please try again later'}}.",
+      "unavailable": "Deployment details are unavailable right now, so details that come from deployments are hidden or may be incomplete."
     }
   },
   "list": {
@@ -261,6 +270,9 @@
           "close": "Close",
           "workloadNotFound": "Workload is not found"
         }
+      },
+      "downloadProfile": {
+        "label": "Download profile"
       },
       "logs": {
         "label": "View logs",

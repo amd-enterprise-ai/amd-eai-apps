@@ -18,6 +18,19 @@ import { getInferenceCatalog } from '@/lib/app/inference';
 import AIMCatalog from '@/components/features/models/AIMCatalog';
 
 import wrapper from '@/__tests__/ProviderWrapper';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+
+// A client whose cache already holds data for `queryKey`, so the component's
+// first read is a refetch over cached data rather than a first load.
+const cachedClientWrapper = (queryKey: unknown[], data: unknown) => {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  queryClient.setQueryData(queryKey, data);
+  return ({ children }: { children: React.ReactNode }) => (
+    <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+  );
+};
 import { Mock, vi } from 'vitest';
 import { mockAims } from '@/__mocks__/services/app/aims.data';
 
@@ -505,9 +518,8 @@ describe('AIM Catalog', () => {
       });
     });
 
-    it('handles API errors gracefully', async () => {
-      const mockError = new Error('API Error');
-      (getInferenceCatalog as Mock).mockRejectedValue(mockError);
+    it('shows a load error, not an empty catalog, when the catalog cannot be read', async () => {
+      (getInferenceCatalog as Mock).mockRejectedValue(new Error('Bad Gateway'));
 
       await act(async () => {
         render(<AIMCatalog />, {
@@ -516,7 +528,49 @@ describe('AIM Catalog', () => {
       });
 
       await waitFor(() => {
-        expect(getInferenceCatalog).toHaveBeenCalled();
+        expect(screen.getByText('error.fetchFailed.title')).toBeInTheDocument();
+      });
+      expect(
+        screen.queryByText('list.empty.description'),
+      ).not.toBeInTheDocument();
+    });
+
+    it('shows a load error instead of a stale catalog when a refresh fails', async () => {
+      (getInferenceCatalog as Mock).mockRejectedValue(new Error('Bad Gateway'));
+
+      await act(async () => {
+        render(<AIMCatalog />, {
+          wrapper: cachedClientWrapper(
+            ['project', 'test-project-1', 'aim-catalog'],
+            mockAims,
+          ),
+        });
+      });
+
+      await waitFor(() => {
+        expect(screen.getByText('error.fetchFailed.title')).toBeInTheDocument();
+      });
+      expect(screen.queryByText('Llama 2 7B')).not.toBeInTheDocument();
+    });
+
+    it('recovers the catalog when the user retries after a load error', async () => {
+      (getInferenceCatalog as Mock).mockRejectedValueOnce(
+        new Error('Bad Gateway'),
+      );
+
+      await act(async () => {
+        render(<AIMCatalog />, {
+          wrapper,
+        });
+      });
+
+      await waitFor(() => {
+        expect(screen.getByText('error.fetchFailed.title')).toBeInTheDocument();
+      });
+      await userEvent.click(screen.getByText('error.refreshActionLabel'));
+
+      await waitFor(() => {
+        expect(screen.getByText('Llama 2 7B')).toBeInTheDocument();
       });
     });
   });

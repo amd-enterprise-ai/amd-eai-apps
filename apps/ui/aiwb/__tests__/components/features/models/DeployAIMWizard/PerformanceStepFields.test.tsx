@@ -7,9 +7,11 @@ import { useForm } from 'react-hook-form';
 
 import {
   performanceStepDefaults,
+  performanceStepSchema,
   PerformanceStepFields,
 } from '@/components/features/models/DeployAIMWizard/steps/PerformanceStep';
 import type { DeployAIMFormValues } from '@/components/features/models/DeployAIMWizard/types';
+import { ADVANCED_PROFILE_CUSTOM } from '@/lib/app/aims/filterProfilesByAdvancedParams';
 import type { AIMClusterProfile } from '@/types/aims';
 
 import { createMockProfile, formValues } from './fixtures';
@@ -165,8 +167,52 @@ describe('PerformanceStepFields', () => {
     );
 
     const profileTable = screen.getByTestId('deployAimAdvancedProfileTable');
-    // Automatic selection plus the single adapter-capable profile — a
-    // non-adapter profile passed by the caller would add a second row.
-    expect(within(profileTable).getAllByRole('radio')).toHaveLength(2);
+    // Automatic selection, the custom profile upload and the single
+    // adapter-capable profile — a non-adapter profile passed by the caller
+    // would add another row.
+    expect(within(profileTable).getAllByRole('radio')).toHaveLength(3);
+  });
+});
+
+describe('performanceStepSchema', () => {
+  const custom = {
+    performanceMode: 'advanced',
+    profileName: ADVANCED_PROFILE_CUSTOM,
+  } as const;
+
+  it('refuses the custom profile row while no file is attached', () => {
+    const result = performanceStepSchema.safeParse(custom);
+
+    expect(result.success).toBe(false);
+    expect(result.error?.issues[0]?.path).toEqual(['profileYaml']);
+  });
+
+  it('refuses the custom profile row for an empty file', () => {
+    expect(
+      performanceStepSchema.safeParse({ ...custom, profileYaml: '' }).success,
+    ).toBe(false);
+  });
+
+  it('accepts the custom profile row once a file is attached', () => {
+    expect(
+      performanceStepSchema.safeParse({ ...custom, profileYaml: 'a: 1\n' })
+        .success,
+    ).toBe(true);
+  });
+
+  it('ignores a custom profile row left behind after switching to a performance metric', () => {
+    expect(
+      performanceStepSchema.safeParse({ ...custom, performanceMode: 'latency' })
+        .success,
+    ).toBe(true);
+  });
+
+  it('does not ask a catalog profile for a file', () => {
+    expect(
+      performanceStepSchema.safeParse({
+        performanceMode: 'advanced',
+        profileName: 'profile-latency',
+      }).success,
+    ).toBe(true);
   });
 });

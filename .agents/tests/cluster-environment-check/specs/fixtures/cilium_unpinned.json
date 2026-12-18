@@ -1,0 +1,12 @@
+{
+  "get configmap cilium-config -n kube-system -o json": [
+    0,
+    "{\"data\":{}}",
+    ""
+  ],
+  "get nodes -o json": [
+    0,
+    "{\"items\": [{\"metadata\": {\"labels\": {}}, \"status\": {\"capacity\": {}, \"allocatable\": {}}}, {\"metadata\": {\"labels\": {}}, \"status\": {\"capacity\": {}, \"allocatable\": {}}}]}",
+    ""
+  ]
+}

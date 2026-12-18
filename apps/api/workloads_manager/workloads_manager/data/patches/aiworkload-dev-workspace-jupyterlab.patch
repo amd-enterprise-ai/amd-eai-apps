@@ -1,0 +1,13 @@
+diff --git a/workloads/aiworkload-dev-workspace-jupyterlab/helm/overrides/dev-center/signature.yaml b/workloads/aiworkload-dev-workspace-jupyterlab/helm/overrides/dev-center/signature.yaml
+index 22dd3dd..601f05a 100644
+--- a/workloads/aiworkload-dev-workspace-jupyterlab/helm/overrides/dev-center/signature.yaml
++++ b/workloads/aiworkload-dev-workspace-jupyterlab/helm/overrides/dev-center/signature.yaml
+@@ -25,7 +25,7 @@ ingress:
+   enabled: true
+ 
+ kaiwo:
+-  enabled: true
++  enabled: false
+ 
+ persistent_storage:
+   enabled: true

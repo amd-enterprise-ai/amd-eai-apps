@@ -1,0 +1,7 @@
+{
+  "get secret e2e-hf-token -n e2e-apiserver-testing -o json": [
+    1,
+    "",
+    "Error from server (NotFound): secrets \"e2e-hf-token\" not found"
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "get namespaces -o json": [
+    0,
+    "{\"items\": [{\"metadata\": {\"name\": \"e2e-cu-testing\"}}]}",
+    ""
+  ],
+  "get localqueues.kueue.x-k8s.io -A -o json": [
+    1,
+    "",
+    "Error from server (Forbidden): localqueues is forbidden"
+  ]
+}

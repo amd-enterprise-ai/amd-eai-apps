@@ -7,6 +7,9 @@ import type { AIMClusterProfile } from '@/types/aims';
 /** Form sentinel: control does not narrow profiles for that dimension (automatic selection). */
 export const ADVANCED_PARAM_AUTOMATIC = '__automatic__';
 
+/** Form sentinel: the profile table row that deploys an uploaded profile YAML instead of a catalog profile. */
+export const ADVANCED_PROFILE_CUSTOM = '__custom__';
+
 export const formatAccelerator = (profile: AIMClusterProfile): string => {
   const gpu = profile.spec?.acceleratorModel;
   const count = profile.spec?.acceleratorCount;
@@ -44,7 +47,12 @@ export function filterProfilesByAdvancedParams(
   profiles: AIMClusterProfile[],
   filters: FilterProfilesByAdvancedParamsFilters,
 ): AIMClusterProfile[] {
-  if (filters.profileName && filters.profileName !== ADVANCED_PARAM_AUTOMATIC) {
+  // The custom row names no catalog profile, so it narrows nothing.
+  if (
+    filters.profileName &&
+    filters.profileName !== ADVANCED_PARAM_AUTOMATIC &&
+    filters.profileName !== ADVANCED_PROFILE_CUSTOM
+  ) {
     const match = profiles.find(
       (profile) => profile.metadata.name === filters.profileName,
     );

@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 
 import { WorkspaceCatalogTableItem } from '@/types/workspaces';
 
@@ -37,11 +37,13 @@ vi.mock('@amdenterpriseai/components', async (importOriginal) => {
       color,
       isDisabled,
       onPress,
+      tertiary,
     }: any) => (
       <button
         type="button"
         aria-label={ariaLabel}
         data-color={color}
+        data-variant={tertiary ? 'tertiary' : undefined}
         disabled={isDisabled}
         onClick={onPress}
       >
@@ -133,6 +135,31 @@ describe('CatalogItemCard', () => {
     expect(screen.getByText('tag2')).toBeInTheDocument();
     expect(screen.getByText('View')).toBeInTheDocument();
     expect(screen.getByText('Secondary')).toBeInTheDocument();
+  });
+
+  it('offers no main action for a deployed item without a ready action', () => {
+    render(
+      <CatalogItemCard
+        item={mockItem}
+        isDeployed
+        primaryAction={primaryAction}
+        secondaryAction={secondaryAction}
+      />,
+    );
+
+    // The primary action would deploy the item again.
+    expect(screen.queryByText('View')).not.toBeInTheDocument();
+    expect(screen.queryByText('Launch')).not.toBeInTheDocument();
+
+    // The overflow menu stands alone, so it is labelled rather than a bare chevron.
+    const menu = screen.getByRole('button', { name: 'card.actionsMenu' });
+    expect(menu).toHaveTextContent('card.actions');
+    expect(menu).toHaveAttribute('data-variant', 'tertiary');
+    expect(
+      within(screen.getByTestId('dropdown-content')).getByText(
+        secondaryAction.label,
+      ),
+    ).toBeInTheDocument();
   });
 
   it('calls primaryActionClick when card header or primary button is clicked', () => {

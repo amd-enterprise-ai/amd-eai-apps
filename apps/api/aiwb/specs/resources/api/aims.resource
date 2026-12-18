@@ -190,6 +190,35 @@ Get AIM Service
     ${response}=            Safe Get Request        ${endpoint}/${service_id}                       expected_status=${expected_status}
     RETURN                  ${response}
 
+Get AIM Profile
+    [Documentation]    Download the profile an inference deployment runs, as editable YAML.
+    ...
+    ...    Args:
+    ...    service_id (str): UUID of the inference deployment
+    ...    namespace (str): Project (1:1 with namespace)
+    ...
+    ...    Return:
+    ...    response: API response with the profile name and its YAML content
+    [Arguments]             ${service_id}           ${namespace}            ${expected_status}=any
+    Create api session    aiwb
+    ${endpoint}=            Project inference endpoint    ${namespace}
+    ${response}=            Safe Get Request        ${endpoint}/${service_id}/profile               expected_status=${expected_status}
+    RETURN                  ${response}
+
+Get AIM Catalog Profile Export
+    [Documentation]    Download a catalog profile as editable YAML without deploying anything.
+    ...
+    ...    Args:
+    ...    profile_name (str): AIMClusterProfile resource name
+    ...
+    ...    Return:
+    ...    response: API response with the profile name and its YAML content
+    [Arguments]             ${profile_name}         ${expected_status}=any
+    Create api session    aiwb
+    ${endpoint}=            Service API Endpoint    aiwb    endpoint=inference/profiles
+    ${response}=            Safe Get Request        ${endpoint}/${profile_name}/yaml                expected_status=${expected_status}
+    RETURN                  ${response}
+
 Get AIM Service Metric
     [Documentation]    Retrieve a single inference-scoped metric for a deployment.
     ...
@@ -254,18 +283,34 @@ Update AIM Service Scaling Policy
 Update AIM Service Adapters
     [Documentation]    Replace the adapters an inference deployment serves. The list is the
     ...    complete desired set, so an empty list detaches every adapter. Pass ``scaling`` to
-    ...    change the scaling policy in the same request.
+    ...    change the scaling policy in the same request. Pass ``expected_generation`` -- the
+    ...    ``metadata.generation`` the caller last saw -- to have the change refused when the
+    ...    deployment has been changed since. The default ``None`` is sent as an explicit null,
+    ...    which the API treats as not named.
     ...
     ...    Return:
     ...    response: API response containing the updated inference deployment details
     [Arguments]             ${service_id}           ${adapters}             ${namespace}            ${scaling}=${None}
-    ...                     ${expected_status}=any
+    ...                     ${expected_generation}=${None}                  ${expected_status}=any
     Create api session    aiwb
     ${endpoint}=            Project inference endpoint    ${namespace}
-    ${body}=                Create Dictionary       adapters=${adapters}
+    ${body}=                Create Dictionary       adapters=${adapters}                            expectedGeneration=${expected_generation}
     IF                      $scaling is not None
         Set To Dictionary   ${body}                 &{scaling}
     END
+    ${response}=            Safe Patch Request      ${endpoint}/${service_id}                       json=${body}                                    expected_status=${expected_status}
+    RETURN                  ${response}
+
+Attach AIM Service Adapters
+    [Documentation]    Add adapters to the ones an inference deployment already serves, whatever
+    ...    they are when the request is applied. Needs no deployment version.
+    ...
+    ...    Return:
+    ...    response: API response containing the updated inference deployment details
+    [Arguments]             ${service_id}           ${adapters}             ${namespace}            ${expected_status}=any
+    Create api session    aiwb
+    ${endpoint}=            Project inference endpoint    ${namespace}
+    ${body}=                Create Dictionary       addAdapters=${adapters}
     ${response}=            Safe Patch Request      ${endpoint}/${service_id}                       json=${body}                                    expected_status=${expected_status}
     RETURN                  ${response}
 

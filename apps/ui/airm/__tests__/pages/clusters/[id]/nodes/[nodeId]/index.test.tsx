@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 
 import { getServerSession } from 'next-auth';
 import { serverSideTranslations } from 'next-i18next/serverSideTranslations';
@@ -29,13 +29,14 @@ import wrapper from '@/__tests__/ProviderWrapper';
 import '@testing-library/jest-dom';
 
 const [mockNode, nodeWithoutGpu] = generateClusterNodesMock(2);
+const mockRouterPush = vi.fn();
 
 vi.mock('next/router', () => ({
   useRouter: () => ({
     query: { id: 'cluster-1', nodeId: 'gpu-m350-0001' },
     isReady: true,
     back: vi.fn(),
-    push: vi.fn(),
+    push: mockRouterPush,
   }),
 }));
 
@@ -85,6 +86,7 @@ const mockPcieBandwidthEmpty = generateNodePcieBandwidthMock(0);
 
 describe('Node detail page', () => {
   beforeEach(() => {
+    mockRouterPush.mockReset();
     vi.mocked(fetchNodeGpuUtilization).mockResolvedValue(
       mockNodeGpuUtilizationEmpty as any,
     );
@@ -164,6 +166,14 @@ describe('Node detail page', () => {
       name: 'common:actions.back.title',
     });
     expect(backButton).toBeInTheDocument();
+  });
+
+  it('navigates to cluster page when back button is pressed', () => {
+    render(<NodeDetailPage node={mockNode} />, { wrapper });
+    fireEvent.click(
+      screen.getByRole('button', { name: 'common:actions.back.title' }),
+    );
+    expect(mockRouterPush).toHaveBeenCalledWith('/clusters/cluster-1');
   });
 
   it('renders GPU Type card with node gpuInfo name when node has GPU', () => {
@@ -334,6 +344,20 @@ describe('Node detail page', () => {
       screen.getByText('clusters:nodes.detail.workloads.title'),
     ).toBeInTheDocument();
   });
+
+  it('handles missing node and skips status/spec card rendering', () => {
+    render(<NodeDetailPage node={undefined as any} />, { wrapper });
+
+    expect(
+      screen.getByRole('button', { name: 'common:actions.back.title' }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByLabelText('clusters:nodes.detail.status.unhealthy'),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText('clusters:nodes.detail.specs.gpuType.title'),
+    ).not.toBeInTheDocument();
+  });
 });
 
 describe('Node detail page getServerSideProps', () => {
@@ -436,6 +460,40 @@ describe('Node detail page getServerSideProps', () => {
 
     expect(result).toEqual({
       redirect: { destination: '/', permanent: false },
+    });
+  });
+
+  it('falls back locale to en when context locale is undefined', async () => {
+    (getClusterNode as ReturnType<typeof vi.fn>).mockResolvedValue(mockNode);
+
+    await getServerSideProps({
+      ...context,
+      locale: undefined,
+    } as any);
+
+    expect(serverSideTranslations).toHaveBeenCalledWith('en', [
+      'common',
+      'sharedComponents',
+      'clusters',
+      'workloads',
+    ]);
+  });
+
+  it('falls back breadcrumb cluster title when translation title is missing', async () => {
+    (getClusterNode as ReturnType<typeof vi.fn>).mockResolvedValue(mockNode);
+    (serverSideTranslations as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      _nextI18Next: {
+        initialI18nStore: {
+          en: {},
+        },
+      },
+    });
+
+    const result = await getServerSideProps(context as any);
+
+    expect((result as any).props.pageBreadcrumb[0]).toEqual({
+      title: 'Clusters',
+      href: '/clusters',
     });
   });
 });

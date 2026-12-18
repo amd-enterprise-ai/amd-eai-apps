@@ -289,7 +289,9 @@ export const AddSecret: React.FC<Props> = ({
             .min(1, { message: '' })
             .min(2, { message: t('form.add.validation.nameTooShort') })
             .max(253, { message: t('form.add.validation.nameTooLong') }),
-          useCase: z.nativeEnum(SecretUseCase, { required_error: '' }),
+          useCase: z.nativeEnum(SecretUseCase, {
+            error: (issue) => (issue.input === undefined ? '' : undefined),
+          }),
           dataEntries: z
             .array(
               z.object({

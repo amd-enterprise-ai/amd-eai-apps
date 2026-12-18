@@ -21,7 +21,7 @@ Resource            resources/workloads.resource
 Resource            resources/aiwb_aims.resource
 Resource            resources/airm_projects.resource
 
-Suite Teardown      Clean Up All Created Projects
+Suite Teardown      Run Keywords    AIM deployments created by this suite are removed    AND    Clean Up All Created Projects
 Test Setup          Open test browser
 Test Teardown       Close test browser
 
@@ -30,9 +30,10 @@ Test Teardown       Close test browser
 Deployed model card shows AIM version on models page
     [Documentation]    Verify that when viewing deployed models, the AIM image version
     ...                is displayed on each deployed model card.
-    [Tags]    ui    aims    versions    deployed    gpu
+    [Tags]    ui    aims    versions    deployed    requires-gpu    needs-aim-images    requires-gpu-unallocated:1
 
     Given a ready project with user access exists
+    And the project has GPU quota available
     And AIM is deployed
     And user is logged in
     And project "${TEST_PROJECT}[name]" is selected
@@ -41,12 +42,13 @@ Deployed model card shows AIM version on models page
     Then deployed model "${TEST_AIM_CANONICAL_NAME}" should show version
 
 Workload list shows AIM version for inference workloads
-    [Documentation]    Verify that the workloads page shows the AIM image version
-    ...                for each inference workload in the list.
-    [Tags]    ui    aims    versions    workloads    gpu
+    [Documentation]    Verify that the workloads page lists each inference workload with its
+    ...                AIM model name and AIM version.
+    [Tags]    ui    aims    versions    workloads    requires-gpu    needs-aim-images    requires-gpu-unallocated:1
 
     Given a ready project with user access exists
-    And AIM is deployed
+    And the project has GPU quota available
+    And AIM is deployed and running
     And user is logged in
     And project "${TEST_PROJECT}[name]" is selected
     When user is on workloads page
@@ -55,9 +57,10 @@ Workload list shows AIM version for inference workloads
 Workload details show AIM version
     [Documentation]    Verify that opening workload details shows the AIM image version
     ...                for that specific workload.
-    [Tags]    ui    aims    versions    workloads    details    gpu
+    [Tags]    ui    aims    versions    workloads    details    requires-gpu    needs-aim-images    requires-gpu-unallocated:1
 
     Given a ready project with user access exists
+    And the project has GPU quota available
     And AIM is deployed
     And user is logged in
     And project "${TEST_PROJECT}[name]" is selected
@@ -68,9 +71,10 @@ Workload details show AIM version
 Actions menu shows deployment version info
     [Documentation]    Verify that the actions menu on an AIM card shows deployment version
     ...                information for models that have active deployments.
-    [Tags]    ui    aims    versions    catalog    gpu
+    [Tags]    ui    aims    versions    catalog    requires-gpu    needs-aim-images    requires-gpu-unallocated:1
 
     Given a ready project with user access exists
+    And the project has GPU quota available
     And AIM is deployed
     And user is logged in
     And project "${TEST_PROJECT}[name]" is selected
@@ -82,7 +86,7 @@ Actions menu shows deployment version info
 Deploy wizard includes AIM version selector
     [Documentation]    Verify that the deployment wizard includes a version selector
     ...                allowing the user to choose which AIM version to deploy.
-    [Tags]    ui    aims    versions    deploy
+    [Tags]    ui    aims    versions    deploy    needs-aim-images
 
     Given a ready project with user access exists
     And an AIM exists in system
@@ -96,7 +100,7 @@ Deploy wizard includes AIM version selector
 Deploy wizard defaults to latest AIM version
     [Documentation]    Verify that when opening the deploy wizard, the version selector
     ...                defaults to the latest available version.
-    [Tags]    ui    aims    versions    deploy    selection
+    [Tags]    ui    aims    versions    deploy    selection    needs-aim-images
 
     Given a ready project with user access exists
     And an AIM exists in system
@@ -105,4 +109,4 @@ Deploy wizard defaults to latest AIM version
     And user is on models page
     When user opens deploy wizard for "${TEST_AIM_DISPLAY_NAME}"
     Then deploy wizard should be open
-    And selected version should contain "Latest"
+    And selected version should be marked "Latest" when it is an official release

@@ -19,10 +19,6 @@ import { getProject } from '@/services/server';
 
 import { getProjectDashboardUrl, getProjectEditUrl } from '@/utils/projects';
 import { getPageTranslations } from '@/utils/i18n';
-import {
-  DOCS_RESOURCE_MANAGER_BASE,
-  WithDocumentationLink,
-} from '@amdenterpriseai/utils/app';
 import { authOptions } from '@amdenterpriseai/utils/server';
 
 import { UserRole } from '@amdenterpriseai/types';
@@ -75,7 +71,7 @@ interface Props {
   storages: Storage[];
 }
 
-const ProjectEditPage: React.FC<Props> & WithDocumentationLink = ({
+const ProjectEditPage: React.FC<Props> = ({
   project,
   cluster,
   projectSecrets,
@@ -197,8 +193,6 @@ const ProjectEditPage: React.FC<Props> & WithDocumentationLink = ({
     </div>
   );
 };
-
-ProjectEditPage.documentationLink = `${DOCS_RESOURCE_MANAGER_BASE}/projects/project-settings.html`;
 
 export default ProjectEditPage;
 

@@ -15,9 +15,13 @@ import {
   fetchApiKeyMetrics,
   deleteApiKey,
 } from '@/lib/app/api-keys';
-import { listAllInferenceDeployments } from '@/lib/app/inference';
+import {
+  getInferenceModel,
+  listAllInferenceDeployments,
+} from '@/lib/app/inference';
 import { generateMockApiKey } from '@/__mocks__/utils/api-keys-mock';
 import type { components } from '@/types/api';
+import { AIM_MODEL_WORKLOAD_ID_LABEL } from '@/types/aims';
 import type { AIMService } from '@/types/aims';
 
 type ApiKeyMetricsResponse = components['schemas']['ApiKeyMetricsResponse'];
@@ -26,6 +30,19 @@ import ApiKeyMetricsDashboard, {
   computeFilteredStats,
 } from '@/components/features/api-keys/ApiKeyMetricsDashboard';
 import wrapper from '@/__tests__/ProviderWrapper';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+
+// A client whose cache already holds data for `queryKey`, so the component's
+// first read is a refetch over cached data rather than a first load.
+const cachedClientWrapper = (queryKey: unknown[], data: unknown) => {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  queryClient.setQueryData(queryKey, data);
+  return ({ children }: { children: React.ReactNode }) => (
+    <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+  );
+};
 
 vi.mock('@/lib/app/api-keys', () => ({
   fetchApiKeyDetails: vi.fn(),
@@ -122,6 +139,7 @@ const mockFetchApiKeyDetails = vi.mocked(fetchApiKeyDetails);
 const mockFetchApiKeyMetrics = vi.mocked(fetchApiKeyMetrics);
 const mockDeleteApiKey = vi.mocked(deleteApiKey);
 const mockListAllInferenceDeployments = vi.mocked(listAllInferenceDeployments);
+const mockGetInferenceModel = vi.mocked(getInferenceModel);
 
 // aim_service_id format in Prometheus: {namespace}-{inferenceServiceName}
 // inferenceServiceName is derived from the internal endpoint before "-predictor"
@@ -356,6 +374,38 @@ describe('ApiKeyMetricsDashboard', () => {
     });
   });
 
+  it('shows a load error, not "no linked deployments", when deployments cannot be read', async () => {
+    mockListAllInferenceDeployments.mockRejectedValue(new Error('Bad Gateway'));
+
+    await act(async () => {
+      render(<ApiKeyMetricsDashboard {...defaultProps} />, { wrapper });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('error.fetchFailed.title')).toBeInTheDocument();
+    });
+    expect(
+      screen.queryByText('list.linkedDeployments.empty.description'),
+    ).not.toBeInTheDocument();
+  });
+
+  it('shows a load error instead of stale linked deployments when a refresh fails', async () => {
+    mockListAllInferenceDeployments.mockRejectedValue(new Error('Bad Gateway'));
+
+    await act(async () => {
+      render(<ApiKeyMetricsDashboard {...defaultProps} />, {
+        wrapper: cachedClientWrapper(
+          ['inferenceDeployments', 'project-1'],
+          [mockDeployment('service-a')],
+        ),
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('error.fetchFailed.title')).toBeInTheDocument();
+    });
+  });
+
   it('shows zero stats when metrics return empty', async () => {
     mockFetchApiKeyMetrics.mockResolvedValue({
       ...mockMetrics,
@@ -375,6 +425,93 @@ describe('ApiKeyMetricsDashboard', () => {
     await waitFor(() => {
       const zeros = screen.getAllByText('0');
       expect(zeros.length).toBeGreaterThanOrEqual(5);
+    });
+  });
+
+  describe('non-chat usage notice', () => {
+    const linkedDeployment = (name: string): AIMService => {
+      const deployment = mockDeployment(name);
+      return {
+        ...deployment,
+        metadata: {
+          ...deployment.metadata,
+          labels: { [AIM_MODEL_WORKLOAD_ID_LABEL]: name },
+        },
+      };
+    };
+
+    const linkKeyTo = (modelTags: Record<string, string[]>) => {
+      const names = Object.keys(modelTags);
+      mockFetchApiKeyDetails.mockResolvedValue({
+        ...generateMockApiKey(),
+        ttl: '24h',
+        groups: names,
+      });
+      mockListAllInferenceDeployments.mockResolvedValue(
+        names.map(linkedDeployment),
+      );
+      mockGetInferenceModel.mockImplementation(
+        async (name: string) =>
+          ({
+            metadata: { name },
+            status: { imageMetadata: { model: { tags: modelTags[name] } } },
+          }) as unknown as Awaited<ReturnType<typeof getInferenceModel>>,
+      );
+    };
+
+    afterEach(() => {
+      mockGetInferenceModel.mockResolvedValue(
+        null as unknown as Awaited<ReturnType<typeof getInferenceModel>>,
+      );
+    });
+
+    it.each([
+      ['video generation', ['text-to-video']],
+      ['speech-to-text', ['speech-to-text']],
+    ])('tells the user a %s deployment may not be counted', async (_, tags) => {
+      linkKeyTo({ 'service-a': tags });
+
+      await act(async () => {
+        render(<ApiKeyMetricsDashboard {...defaultProps} />, { wrapper });
+      });
+
+      expect(
+        await screen.findByTestId('metrics-non-chat-notice'),
+      ).toHaveTextContent('details.nonChatUsageNotMetered');
+    });
+
+    it('shows no notice when every linked deployment is chat', async () => {
+      linkKeyTo({ 'service-a': ['text-generation'], 'service-b': [] });
+
+      await act(async () => {
+        render(<ApiKeyMetricsDashboard {...defaultProps} />, { wrapper });
+      });
+
+      await waitFor(() => {
+        expect(mockGetInferenceModel).toHaveBeenCalledTimes(2);
+      });
+      expect(
+        screen.queryByTestId('metrics-non-chat-notice'),
+      ).not.toBeInTheDocument();
+    });
+
+    it('keeps the usage metrics for a key with chat and video deployments', async () => {
+      linkKeyTo({
+        'service-a': ['text-generation'],
+        'service-b': ['diffusion'],
+      });
+
+      await act(async () => {
+        render(<ApiKeyMetricsDashboard {...defaultProps} />, { wrapper });
+      });
+
+      expect(
+        await screen.findByTestId('metrics-non-chat-notice'),
+      ).toBeInTheDocument();
+      expect(screen.getByTestId('metrics-stat-cards')).toBeInTheDocument();
+      expect(
+        screen.getByText('details.stats.totalRequests'),
+      ).toBeInTheDocument();
     });
   });
 });

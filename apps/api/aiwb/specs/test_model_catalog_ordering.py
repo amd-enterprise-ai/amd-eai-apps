@@ -19,7 +19,10 @@ from ModelCatalog import (  # noqa: E402
 
 
 def _aim(resource_name, aim_id):
-    return {"metadata": {"name": resource_name}, "status": {"status": "Ready", "aimId": aim_id}}
+    return {
+        "metadata": {"name": resource_name},
+        "status": {"status": "Ready", "aimId": aim_id, "imageMetadata": {"model": {"tags": ["chat"]}}},
+    }
 
 
 def _profile(aim_id, gpus, name=""):

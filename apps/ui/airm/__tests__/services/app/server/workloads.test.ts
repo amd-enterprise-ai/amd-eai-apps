@@ -2,7 +2,11 @@
 //
 // SPDX-License-Identifier: MIT
 
-import { getClusterWorkloadsStats } from '@/services/server';
+import {
+  getClusterWorkloadsStats,
+  getWorkload,
+  getWorkloadsStats,
+} from '@/services/server';
 
 import { getErrorMessage } from '@amdenterpriseai/utils/app';
 
@@ -66,6 +70,80 @@ describe('workloads server service', () => {
       await expect(
         getClusterWorkloadsStats('cluster-123', 'token'),
       ).rejects.toThrow('Failed to get cluster workload stats: error message');
+      expect(getErrorMessage).toHaveBeenCalled();
+    });
+  });
+
+  describe('getWorkload', () => {
+    it('returns workload on success', async () => {
+      const mockJson = { id: 'workload-1', status: 'Running' };
+      (global.fetch as any).mockResolvedValue({
+        ok: true,
+        json: vi.fn().mockResolvedValue(mockJson),
+      });
+
+      const result = await getWorkload({
+        accessToken: 'token',
+        workloadId: 'workload-1',
+      });
+
+      expect(global.fetch).toHaveBeenCalledWith(
+        'http://test-api/v1/workloads/workload-1',
+        expect.objectContaining({
+          method: 'GET',
+          headers: expect.objectContaining({
+            Authorization: 'Bearer token',
+          }),
+        }),
+      );
+      expect(result).toEqual(mockJson);
+    });
+
+    it('throws generic error when request fails', async () => {
+      (global.fetch as any).mockResolvedValue({
+        ok: false,
+        json: vi.fn(),
+      });
+
+      await expect(
+        getWorkload({
+          accessToken: 'token',
+          workloadId: 'workload-1',
+        }),
+      ).rejects.toThrow('Failed to get workload');
+    });
+  });
+
+  describe('getWorkloadsStats', () => {
+    it('returns workloads stats on success', async () => {
+      const mockJson = { totalWorkloads: 10, statusCounts: [] };
+      (global.fetch as any).mockResolvedValue({
+        ok: true,
+        json: vi.fn().mockResolvedValue(mockJson),
+      });
+
+      const result = await getWorkloadsStats('token');
+
+      expect(global.fetch).toHaveBeenCalledWith(
+        'http://test-api/v1/workloads/stats',
+        expect.objectContaining({
+          headers: expect.objectContaining({
+            Authorization: 'Bearer token',
+          }),
+        }),
+      );
+      expect(result).toEqual(mockJson);
+    });
+
+    it('throws error on failure', async () => {
+      (global.fetch as any).mockResolvedValue({
+        ok: false,
+        json: vi.fn(),
+      });
+
+      await expect(getWorkloadsStats('token')).rejects.toThrow(
+        'Failed to get workloads stats: error message',
+      );
       expect(getErrorMessage).toHaveBeenCalled();
     });
   });

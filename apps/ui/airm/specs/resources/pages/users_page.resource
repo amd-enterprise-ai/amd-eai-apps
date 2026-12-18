@@ -143,24 +143,32 @@ Click invite submit button
 Click invite form role selector trigger
     [Documentation]    Opens the role dropdown in the invite user drawer (first select trigger).
 
-    VAR    ${trigger}    css=[role="dialog"] [data-slot="trigger"] >> nth=0
+    VAR    ${trigger}    css=[role="dialog"] [data-slot="select-trigger"] >> nth=0
     Wait For Elements State    ${trigger}    visible    timeout=10s
     Click    ${trigger}
 
 Click invite form project selector trigger
     [Documentation]    Opens the project dropdown in the invite user drawer (second select trigger).
 
-    VAR    ${trigger}    css=[role="dialog"] [data-slot="trigger"] >> nth=1
+    VAR    ${trigger}    css=[role="dialog"] [data-slot="select-trigger"] >> nth=1
     Wait For Elements State    ${trigger}    visible    timeout=10s
     Click    ${trigger}
 
 Invite overlay option with text is clicked
-    [Documentation]    Clicks a listbox option in an open overlay by visible label text.
+    [Documentation]    Clicks a listbox option in an open overlay by its exact label text.
     [Arguments]    ${text}
 
-    VAR    ${option}    css=[role="option"]:has-text("${text}")
+    # Exact match: substring matching hits every project whose name contains ${text}.
+    VAR    ${option}    role=option[name=/^${{re.escape($text)}}$/]
     Wait For Elements State    ${option}    visible    timeout=10s
     Click    ${option}
+
+Invite overlay is closed
+    [Documentation]    Closes an open listbox overlay; the multi-select project picker stays
+    ...                open after a pick and its underlay would swallow the "Send invite" click.
+
+    Keyboard Key    press    Escape
+    Wait For Elements State    css=[role="listbox"]    detached    timeout=5s
 
 # =============================================================================
 # Invited users table
@@ -194,6 +202,22 @@ Click cancel invitation action
     VAR    ${cancel_item}    css=[role="menuitem"]:has-text("Cancel")
     Wait For Elements State    ${cancel_item}    visible    timeout=5s
     Click    ${cancel_item}
+
+Count resend actions in the invited user actions menu
+    [Documentation]    Returns how many "Resend" actions the open invited user actions menu offers, then closes the menu.
+
+    Wait For Elements State    [role="menu"]    visible    timeout=5s
+    ${count}=    Get Element Count    css=[role="menuitem"]:has-text("Resend")
+    Keyboard Key    press    Escape
+    RETURN    ${count}
+
+Count cancel actions in the invited user actions menu
+    [Documentation]    Returns how many "Cancel" actions the open invited user actions menu offers, without closing it.
+    ...                A menu that has loaded its items offers Cancel, so this is the positive control for a "not offered" check.
+
+    Wait For Elements State    css=[role="menuitem"]:has-text("Cancel")    visible    timeout=5s
+    ${count}=    Get Element Count    css=[role="menuitem"]:has-text("Cancel")
+    RETURN    ${count}
 
 Click resend invitation action
     [Documentation]    Clicks "Resend" in the invited user actions menu.
@@ -336,11 +360,11 @@ Select role in drawer
     [Documentation]    Selects a role in the role edit drawer.
     [Arguments]    ${role_text}
 
-    VAR    ${trigger}    css=[role="dialog"] [data-slot="trigger"]
+    VAR    ${trigger}    css=[role="dialog"] [data-slot="select-trigger"]
     Wait For Elements State    ${trigger}    visible    timeout=5s
     Click    ${trigger}
 
-    VAR    ${option}    css=[role="option"]:has-text("${role_text}")
+    VAR    ${option}    role=option[name=/^${{re.escape($role_text)}}$/]
     Wait For Elements State    ${option}    visible    timeout=5s
     Click    ${option}
 

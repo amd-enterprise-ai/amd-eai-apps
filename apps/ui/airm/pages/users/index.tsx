@@ -26,20 +26,13 @@ import { UsersResponse } from '@/types/users';
 import { ActiveUsersTab, InvitedUsersTab } from '@/components/features/users';
 import InviteUserModal from '@/components/features/users/InviteUserModal';
 import { useAccessControl } from '@/hooks/useAccessControl';
-import {
-  DOCS_RESOURCE_MANAGER_BASE,
-  WithDocumentationLink,
-} from '@amdenterpriseai/utils/app';
 
 interface Props {
   users: UsersResponse;
   invitedUsers: InvitedUsersResponse;
 }
 
-const UsersPage: React.FC<Props> & WithDocumentationLink = ({
-  users,
-  invitedUsers,
-}: Props) => {
+const UsersPage: React.FC<Props> = ({ users, invitedUsers }: Props) => {
   const { t } = useTranslation('users');
   const { isOpen, onOpen, onOpenChange } = useOverlayState();
   const { isInviteEnabled } = useAccessControl();
@@ -76,8 +69,6 @@ const UsersPage: React.FC<Props> & WithDocumentationLink = ({
     </div>
   );
 };
-
-UsersPage.documentationLink = `${DOCS_RESOURCE_MANAGER_BASE}/users/overview.html`;
 
 export default UsersPage;
 

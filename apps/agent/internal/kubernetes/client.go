@@ -17,6 +17,14 @@ import (
 	"k8s.io/client-go/util/homedir"
 )
 
+// client-go otherwise allows 5 requests per second with a burst of 10. The project pass sends
+// one access review per project namespace on this client, which the message consumer shares, so
+// the default holds both for the length of that pass.
+const (
+	clientQPS   = 50
+	clientBurst = 100
+)
+
 type Client struct {
 	Clientset     kubernetes.Interface
 	DynamicClient dynamic.Interface
@@ -53,6 +61,7 @@ func NewClient(logger logr.Logger) (*Client, error) {
 		logger.Info("using kubeconfig file", "path", kubeconfig)
 	}
 
+	ApplyClientRateLimit(config)
 	clientset, err := kubernetes.NewForConfig(config)
 	if err != nil {
 		logger.Error(err, "kubernetes client init failed", "config_type", configType)
@@ -72,4 +81,10 @@ func NewClient(logger logr.Logger) (*Client, error) {
 		DynamicClient: dynamicClient,
 		logger:        logger,
 	}, nil
+}
+
+// ApplyClientRateLimit raises the request rate on the config clients are built from.
+func ApplyClientRateLimit(config *rest.Config) {
+	config.QPS = clientQPS
+	config.Burst = clientBurst
 }

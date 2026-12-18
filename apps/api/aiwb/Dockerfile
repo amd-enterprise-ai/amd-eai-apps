@@ -34,7 +34,15 @@ USER apiserver
 
 # Install dependencies with uv as non-root user
 WORKDIR /code/apps/api/aiwb
-RUN uv sync --locked --no-dev
+# Precompile bytecode so every pod start skips compiling the whole import graph (roughly halves
+# time to ready). app and both path dependencies are editable installs, which --compile-bytecode
+# skips, so they are compiled explicitly.
+RUN uv sync --locked --no-dev --compile-bytecode && \
+    .venv/bin/python -m compileall -q app /code/apps/api/api_common /code/apps/api/workloads_manager
+
+# The chart's charts-registration init container overrides CMD with a bare `uv run`; a released
+# chart predating --no-sync would otherwise re-sync dev dependencies at boot.
+ENV UV_NO_SYNC=1
 
 # Run the application
-CMD ["uv", "run", "uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8080"]
+CMD ["uv", "run", "--no-sync", "uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8080"]

@@ -16,6 +16,7 @@ import {
   resolveDeploymentAimId,
 } from '@/lib/app/deployment-model';
 import {
+  DeploymentChangedError,
   invalidateAdapterQueries,
   updateInferenceAdapters,
 } from '@/lib/app/inference';
@@ -51,6 +52,10 @@ export const EditLoraAdaptersModal = ({
   const queryClient = useQueryClient();
   const [selectedNames, setSelectedNames] = useState<string[]>([]);
   const wasOpen = useRef(false);
+  // The deployment version the selection started from. Sent with the update so
+  // a deployment edited by someone else while the modal was open is refused
+  // rather than overwritten; later prop refreshes must not move it.
+  const startingGeneration = useRef<number | null | undefined>(undefined);
   const attachedNames = useMemo(
     () => deployment.spec?.adapters?.map((adapter) => adapter.name) ?? [],
     [deployment.spec?.adapters],
@@ -266,21 +271,45 @@ export const EditLoraAdaptersModal = ({
     submittedNames.length === attachedNames.length &&
     submittedNames.every((name) => attachedNames.includes(name));
   useEffect(() => {
-    if (isOpen && !wasOpen.current) setSelectedNames(attachedNames);
+    if (isOpen && !wasOpen.current) {
+      setSelectedNames(attachedNames);
+      startingGeneration.current = deployment.metadata.generation;
+    }
     wasOpen.current = isOpen;
-  }, [attachedNames, isOpen]);
+  }, [attachedNames, deployment.metadata.generation, isOpen]);
 
   const updateMutation = useMutation({
     mutationFn: (names: string[]) =>
-      updateInferenceAdapters(namespace, deployment.id!, names),
+      updateInferenceAdapters(
+        namespace,
+        deployment.id!,
+        names,
+        startingGeneration.current,
+      ),
     onSuccess: async () => {
       await invalidateAdapterQueries(queryClient, namespace);
       onSuccess?.();
       toast.success(t('details.loraAdapters.edit.success'));
       onOpenChange(false);
     },
-    onError: () => {
-      toast.error(t('details.loraAdapters.edit.error'));
+    onError: async (error: Error) => {
+      if (!(error instanceof DeploymentChangedError)) {
+        toast.error(t('details.loraAdapters.edit.error'));
+        return;
+      }
+      // The API reports the deployment's own version back when it gave up
+      // because the deployment could not be written, not because anyone else
+      // edited it; nothing changed, so the selection stays for another try.
+      if (
+        error.currentGeneration !== undefined &&
+        error.currentGeneration === startingGeneration.current
+      ) {
+        toast.error(t('details.loraAdapters.edit.conflictRetry'));
+        return;
+      }
+      toast.error(t('details.loraAdapters.edit.conflict'));
+      await invalidateAdapterQueries(queryClient, namespace);
+      onOpenChange(false);
     },
   });
 

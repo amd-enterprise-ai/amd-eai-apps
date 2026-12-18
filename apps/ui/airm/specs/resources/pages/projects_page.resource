@@ -6,6 +6,7 @@
 Documentation       Page object for AIRM UI projects page.
 ...                 Provides selectors and atomic interactions for project list, dashboard,
 ...                 creation drawer, edit tabs, and deletion flow.
+Library             ../../libraries/ProjectUserTables.py
 
 
 *** Keywords ***
@@ -142,9 +143,9 @@ Select cluster in create form
 
 Toggle preemption switch
     [Documentation]    Toggles the GPU preemption switch in the create project drawer.
-    ...                The switch renders with role="switch" in a clickable container.
+    ...                The role="switch" input is visually hidden, so click its visible control.
 
-    VAR    ${switch_container}    css=[role="dialog"] [role="switch"]
+    VAR    ${switch_container}    css=[role="dialog"] [data-slot="switch-control"]
     Wait For Elements State    ${switch_container}    visible    timeout=5s
     Click    ${switch_container}
 
@@ -263,7 +264,7 @@ Quota table should contain resource types
     [Documentation]    Asserts that the quota table contains all four resource type rows.
 
     VAR    ${gpu_row}    css=#guaranteed-quota [role="row"]:has-text("GPUs")
-    VAR    ${cpu_row}    css=#guaranteed-quota [role="row"]:has-text("CPU Cores")
+    VAR    ${cpu_row}    css=#guaranteed-quota [role="row"]:has-text("CPU cores")
     VAR    ${ram_row}    css=#guaranteed-quota [role="row"]:has-text("System Memory")
     VAR    ${disk_row}    css=#guaranteed-quota [role="row"]:has-text("Ephemeral Disk")
     Wait For Elements State    ${gpu_row}    visible    timeout=10s
@@ -286,14 +287,14 @@ Discard changes button should be visible
 Note current CPU guaranteed allocation on quota tab
     [Documentation]    Stores the numeric value shown for CPU guaranteed allocation
     ...                in a test-scoped variable for later comparison after discard.
-    VAR    ${cpu_input}    css=#guaranteed-quota [role="row"]:has-text("CPU Cores") [role="textbox"]
+    VAR    ${cpu_input}    css=#guaranteed-quota [role="row"]:has-text("CPU cores") input[data-slot="number-field-input"]
     Wait For Elements State    ${cpu_input}    visible    timeout=10s
     ${val}=    Get Attribute    ${cpu_input}    value
     VAR    ${NOTED_CPU_QUOTA}    ${val}    scope=TEST
 
 Increase CPU guaranteed allocation once without saving
     [Documentation]    Clicks the increment control once for the CPU allocation row.
-    VAR    ${inc_btn}    css=#guaranteed-quota [role="row"]:has-text("CPU Cores") button[aria-label="Increase"]
+    VAR    ${inc_btn}    css=#guaranteed-quota [role="row"]:has-text("CPU cores") button[aria-label="Increase"]
     Wait For Elements State    ${inc_btn}    visible    timeout=10s
     Wait For Elements State    ${inc_btn}    enabled    timeout=10s
     Click    ${inc_btn}
@@ -306,7 +307,7 @@ Click discard changes on project settings
 
 CPU guaranteed allocation should match noted value
     [Documentation]    Asserts the CPU allocation input matches the value stored earlier.
-    VAR    ${cpu_input}    css=#guaranteed-quota [role="row"]:has-text("CPU Cores") [role="textbox"]
+    VAR    ${cpu_input}    css=#guaranteed-quota [role="row"]:has-text("CPU cores") input[data-slot="number-field-input"]
     Wait For Elements State    ${cpu_input}    visible    timeout=10s
     ${current}=    Get Attribute    ${cpu_input}    value
     Should Be Equal    ${current}    ${NOTED_CPU_QUOTA}
@@ -382,12 +383,21 @@ Click add to project button
     # Wait for the drawer to close
     Wait For Elements State    ${add_btn}    detached    timeout=15s
 
-Member should be in members table
-    [Documentation]    Asserts that a user with the given name appears in the members table.
-    [Arguments]    ${member_name}
+Filter project members by name
+    [Documentation]    Fills the members table search box (the first on the users tab) so a
+    ...                matching member is on the first page however many members exist.
+    [Arguments]    ${name}
 
-    VAR    ${member_row}    css=[role="grid"] [role="row"]:has-text("${member_name}")
-    Wait For Elements State    ${member_row}    visible    timeout=10s
+    VAR    ${search_input}    css=input[placeholder="Search"] >> nth=0
+    Wait For Elements State    ${search_input}    visible    timeout=10s
+    Fill Text    ${search_input}    ${name}
+
+User should be in project users tables
+    [Documentation]    Asserts that a row for the given name is in the members table or in the
+    ...                invited users table (which has no search, so it is paged by the library).
+    [Arguments]    ${name}
+
+    ProjectUserTables.User should be in project users tables    ${name}    timeout_seconds=120
 
 # =============================================================================
 # Secrets tab

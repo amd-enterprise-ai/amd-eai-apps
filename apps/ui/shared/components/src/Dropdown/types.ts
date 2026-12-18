@@ -16,11 +16,14 @@ export type DropdownActionItem = {
   className?: string;
   onPress: () => void;
   startContent?: ReactNode;
+  /** Rendered after the label; a submenu parent shows its chevron instead. */
+  endContent?: ReactNode;
   color?: string;
   label: string;
   hint?: DropdownItemHint[];
   isDisabled?: boolean;
   description?: string | ReactNode;
+  /** Draws a separator after the item, or after the section it heads. */
   showDivider?: boolean;
   actions?: DropdownActionItem[];
   isSection?: boolean;

@@ -4,8 +4,12 @@
 
 # Robot Framework Arguments File for AIWB E2E Tests
 #
-# SAFE TO USE WITH ALL TESTS - the AimCatalogGenerator listener only activates
-# for aim_catalog.robot and has no effect on other test suites.
+# SAFE TO USE WITH ALL TESTS - the AimCatalogGenerator listener generates tests only
+# for aim_catalog.robot and generates none for any other suite.
+#
+# It is not inert elsewhere, though: its log_message hook redacts bearer tokens and JWTs
+# from EVERY suite's log messages, which is why it belongs in this shared argument file
+# rather than only on the catalog run.
 #
 # Usage:
 #   uv run --project .. robot --argumentfile arguments.txt .
@@ -38,6 +42,18 @@ libraries
 --pythonpath
 ../../airm/specs/libraries
 
+# Install adopted-project cleanup on the actual execution root, including single-file runs.
+--prerunmodifier
+AdoptedProjectCleanupModifier.AdoptedProjectCleanupModifier
+
+# Tests declare the hardware they need as requires-gpu / requires-gpu-model:<model> tags; a cluster
+# without it does not run them and reports them as not applicable (results/not-applicable.json).
+--prerunmodifier
+HardwareRequirements.HardwareRequirements
+# A cluster may leave a selection with nothing applicable (one GPU test on a CPU cluster). That is
+# a successful run that reports everything as not applicable, not a Robot error.
+--runemptysuite
+
 # Dynamic test generator for aim_catalog.robot
 # Discovers all Ready AIM models from the cluster by default.
 # Safe for all test runs — only activates when running aim_catalog.robot.
@@ -46,6 +62,10 @@ libraries
 #   robot --argumentfile arguments.txt --variable AIM_CATALOG_FILTER:config/silogen-0.11.0.txt aim_catalog.robot
 --listener
 AimCatalogGenerator
+
+# Apply hardware requirements after runtime catalog generation and all selections.
+--listener
+HardwareRequirements.HardwareRequirementsFilter
 
 # Helper that prints guidance on using robot-extract after test execution
 # Note: This listener is in AIRM specs, accessible via pythonpath

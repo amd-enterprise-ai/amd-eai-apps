@@ -1,0 +1,7 @@
+{
+  "get aimmodels.aim.eai.amd.com -A -o json": [
+    0,
+    "{\"items\": [{\"metadata\": {\"namespace\": \"project-example\", \"name\": \"fine-tuned-failed\"}, \"status\": {\"status\": \"Failed\", \"conditions\": [{\"type\": \"ManagedProfilesReady\", \"status\": \"False\", \"reason\": \"ImagePullFailed\"}]}}, {\"metadata\": {\"namespace\": \"project-example\", \"name\": \"fine-tuned-ready\"}, \"status\": {\"status\": \"Ready\"}}]}",
+    ""
+  ]
+}

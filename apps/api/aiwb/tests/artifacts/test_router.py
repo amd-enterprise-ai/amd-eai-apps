@@ -2,19 +2,29 @@
 #
 # SPDX-License-Identifier: MIT
 
-"""TestClient tests for the artifact endpoints (create, list, get, delete).
+"""TestClient tests for the artifact endpoints (create, list, get, delete, multipart upload).
 
 These tests cover HTTP-level behaviour: status codes, camelCase serialization,
 and error response shapes.
-Service functions are patched so these tests exercise only the router layer.
+Service functions are patched so these tests exercise only the router layer, except the export's 429
+tests, which run the real export against the real slot cap to prove a busy refusal reaches the client.
 """
 
+import asyncio
 import datetime
-from unittest.mock import patch
+import io
+import threading
+import zipfile
+from collections.abc import Iterator
+from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID
 
-from fastapi import status
+import httpx
+import pytest
+from fastapi import FastAPI, status
 from fastapi.testclient import TestClient
+from minio.error import S3Error
+from starlette.responses import StreamingResponse
 
 from api_common.collections import PaginationMetadata
 from api_common.exceptions import (
@@ -27,9 +37,15 @@ from api_common.exceptions import (
 )
 from app import app  # type: ignore[attr-defined]
 from app.aims.crds import AIMArtifactResource, AIMArtifactSpec
+from app.artifacts import service
 from app.artifacts.manifest import ADAPTER_MANIFEST_FILENAME
 from app.artifacts.schemas import (
     MAX_ARTIFACT_FILES,
+    MULTIPART_MAX_PART_COUNT,
+    MULTIPART_MAX_SIGN_BATCH,
+    MULTIPART_PART_SIZE_BYTES,
+    MULTIPART_PATH_MAX_BYTES,
+    MULTIPART_UPLOAD_ID_MAX_LENGTH,
     ArtifactDownloadResponse,
     ArtifactResponse,
     ArtifactsList,
@@ -37,12 +53,26 @@ from app.artifacts.schemas import (
     ArtifactType,
     CreateArtifactResponse,
     DownloadInstruction,
+    MultipartUploadPartInstruction,
     ReadinessState,
+    SignMultipartPartsResponse,
+    StartMultipartUploadResponse,
     UploadInstruction,
 )
+from app.artifacts.service import (
+    MANAGED_STORAGE_URI_ANNOTATION,
+    MAX_CONCURRENT_EXPORTS,
+    UPLOAD_FILE_DIGESTS_ANNOTATION,
+    ExportBusyException,
+    _ArtifactFiles,
+    _StoredFile,
+    digest_upload_path,
+)
 from app.dispatch.crds import K8sMetadata
-from app.minio import get_minio_client, get_minio_client_optional, get_minio_external_client
-from tests.dependency_overrides import BASE_OVERRIDES, override_dependencies
+from app.minio import MinioClient, get_minio_client, get_minio_client_optional, get_minio_external_client
+from app.minio.config import MINIO_BUCKET
+from app.models.utils import get_adapter_artifact_prefix
+from tests.dependency_overrides import BASE_OVERRIDES, override_dependencies, runtime_dependency_overrides
 
 ARTIFACT_OVERRIDES = {
     **BASE_OVERRIDES,
@@ -62,6 +92,7 @@ URL = "/v1/projects/test-namespace/artifacts"
 GET_URL = "/v1/projects/test-namespace/artifacts/my-adapter"
 DELETE_URL = "/v1/projects/test-namespace/artifacts/my-adapter"
 DOWNLOAD_URL = "/v1/projects/test-namespace/artifacts/my-adapter/download"
+EXPORT_URL = "/v1/projects/test-namespace/artifacts/my-adapter/export"
 
 
 def _raise_minio_unavailable() -> None:
@@ -204,7 +235,7 @@ def test_create_artifact_missing_required_fields_returns_422() -> None:
                 "files": ["adapter_config.json"],
             },
         )
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies(ARTIFACT_OVERRIDES)
@@ -213,7 +244,7 @@ def test_create_artifact_upload_omitted_files_returns_422() -> None:
     body = {k: v for k, v in _VALID_BODY.items() if k != "files"}
     with TestClient(app) as client:
         response = client.post(URL, json=body)
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies(ARTIFACT_OVERRIDES)
@@ -221,7 +252,7 @@ def test_create_artifact_upload_empty_files_returns_422() -> None:
     """POST with upload source and files=[] returns 422 — files must be non-empty for uploads."""
     with TestClient(app) as client:
         response = client.post(URL, json={**_VALID_BODY, "files": []})
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies(ARTIFACT_OVERRIDES)
@@ -234,7 +265,7 @@ def test_create_artifact_traversal_file_path_returns_422() -> None:
             URL,
             json={**_VALID_BODY, "files": ["../../other-project/adapters/x/adapter_config.json"]},
         )
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies(ARTIFACT_OVERRIDES)
@@ -246,7 +277,7 @@ def test_create_artifact_current_directory_file_path_returns_422() -> None:
             URL,
             json={**_VALID_BODY, "files": ["adapter_config.json", "adapter_model.safetensors", "./config.json"]},
         )
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies(ARTIFACT_OVERRIDES)
@@ -261,7 +292,7 @@ def test_create_artifact_interior_current_directory_file_path_returns_422() -> N
                 "files": ["adapter_config.json", "adapter_model.safetensors", "checkpoint-500/./optimizer.pt"],
             },
         )
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies(ARTIFACT_OVERRIDES)
@@ -277,7 +308,7 @@ def test_create_artifact_windows_drive_qualified_file_path_returns_422() -> None
                 "files": ["adapter_config.json", "adapter_model.safetensors", "C:/outside/file.bin"],
             },
         )
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies(ARTIFACT_OVERRIDES)
@@ -293,7 +324,7 @@ def test_create_artifact_drive_relative_file_path_returns_422() -> None:
                 "files": ["adapter_config.json", "adapter_model.safetensors", "C:outside/file.bin"],
             },
         )
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies(ARTIFACT_OVERRIDES)
@@ -305,7 +336,7 @@ def test_create_artifact_lowercase_drive_relative_file_path_returns_422() -> Non
             URL,
             json={**_VALID_BODY, "files": ["adapter_config.json", "adapter_model.safetensors", "c:evil.bin"]},
         )
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies(ARTIFACT_OVERRIDES)
@@ -320,7 +351,7 @@ def test_create_artifact_backslash_traversal_file_path_returns_422() -> None:
                 "files": ["adapter_config.json", "adapter_model.safetensors", "checkpoint-500\\..\\..\\stolen.bin"],
             },
         )
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies(ARTIFACT_OVERRIDES)
@@ -332,7 +363,22 @@ def test_create_artifact_backslash_rooted_file_path_returns_422() -> None:
             URL,
             json={**_VALID_BODY, "files": ["adapter_config.json", "adapter_model.safetensors", "\\outside\\file.bin"]},
         )
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+
+
+@override_dependencies(ARTIFACT_OVERRIDES)
+def test_create_artifact_file_path_holding_a_nul_returns_422() -> None:
+    """Download and export refuse a stored path with a NUL, and a zip entry name would be cut short
+    at it, so an artifact declaring one could be registered but never handed back."""
+    with TestClient(app) as client:
+        response = client.post(
+            URL,
+            json={
+                **_VALID_BODY,
+                "files": ["adapter_config.json", "adapter_model.safetensors", "adapter_model.safetensors\u0000extra"],
+            },
+        )
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies(ARTIFACT_OVERRIDES)
@@ -386,7 +432,7 @@ def test_create_artifact_nested_required_file_returns_422() -> None:
             URL,
             json={**_VALID_BODY, "files": ["subdir/adapter_config.json", "adapter_model.safetensors"]},
         )
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies(ARTIFACT_OVERRIDES)
@@ -422,7 +468,7 @@ def test_create_artifact_declaring_more_files_than_one_upload_covers_returns_422
     ]
     with TestClient(app) as client:
         response = client.post(URL, json={**_VALID_BODY, "files": files})
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
     assert "files one upload covers" in response.json()["detail"][0]["msg"]
 
 
@@ -439,7 +485,7 @@ def test_create_artifact_counts_a_manifest_nested_below_the_prefix_as_a_file() -
     ]
     with TestClient(app) as client:
         response = client.post(URL, json={**_VALID_BODY, "files": files})
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
     assert "files one upload covers" in response.json()["detail"][0]["msg"]
 
 
@@ -452,7 +498,7 @@ def test_create_artifact_repeating_the_manifest_does_not_unbound_the_list() -> N
     files = ["adapter_config.json", "adapter_model.safetensors", *([ADAPTER_MANIFEST_FILENAME] * 10_000)]
     with TestClient(app) as client:
         response = client.post(URL, json={**_VALID_BODY, "files": files})
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies(ARTIFACT_OVERRIDES)
@@ -468,7 +514,7 @@ def test_create_artifact_cannot_spend_a_second_manifest_entry_on_another_file() 
     ]
     with TestClient(app) as client:
         response = client.post(URL, json={**_VALID_BODY, "files": files})
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies(ARTIFACT_OVERRIDES)
@@ -477,7 +523,7 @@ def test_create_artifact_unprefixed_compatible_with_returns_422() -> None:
     here so the caller gets a field-level 422 naming the value rather than an API-server failure."""
     with TestClient(app) as client:
         response = client.post(URL, json={**_VALID_BODY, "compatibleWith": ["gemma-3-1b"]})
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies(ARTIFACT_OVERRIDES)
@@ -486,7 +532,7 @@ def test_create_artifact_duplicate_compatible_with_returns_422() -> None:
     where the response can name the duplicate."""
     with TestClient(app) as client:
         response = client.post(URL, json={**_VALID_BODY, "compatibleWith": ["org/base-model", "org/base-model"]})
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies(ARTIFACT_OVERRIDES)
@@ -497,7 +543,7 @@ def test_create_artifact_invalid_source_type_returns_422() -> None:
             URL,
             json={**_VALID_BODY, "source": {"type": "hf"}},
         )
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies(ARTIFACT_OVERRIDES)
@@ -519,7 +565,7 @@ def test_create_artifact_empty_compatible_with_returns_422() -> None:
     body = {**_VALID_BODY, "compatibleWith": []}
     with TestClient(app) as client:
         response = client.post(URL, json=body)
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies(ARTIFACT_OVERRIDES)
@@ -615,7 +661,7 @@ def test_create_artifact_s3_source_missing_uri_returns_422() -> None:
             URL,
             json={**_S3_BODY, "source": {"type": "s3"}},
         )
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 def _make_list(adapters: list[ArtifactResponse], page: int = 1, page_size: int = 10) -> ArtifactsList:
@@ -727,7 +773,7 @@ def test_list_artifacts_non_uuid_servable_by_returns_422() -> None:
     reaching the service and silently resolving to no deployment at all."""
     with TestClient(app) as client:
         response = client.get(URL, params={"servableBy": "not-a-deployment-id"})
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies(ARTIFACT_OVERRIDES)
@@ -755,7 +801,7 @@ def test_list_artifacts_unexposed_type_returns_422() -> None:
     the delete guard and the readiness check are adapter-specific, so widening is a deliberate act."""
     with TestClient(app) as client:
         response = client.get(URL, params={"type": "model"})
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies(ARTIFACT_OVERRIDES)
@@ -763,7 +809,7 @@ def test_list_artifacts_unknown_readiness_value_returns_422() -> None:
     """A value outside the enum is rejected at the query boundary rather than silently ignored."""
     with TestClient(app) as client:
         response = client.get(URL, params={"readiness": "Stale"})
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies(ARTIFACT_OVERRIDES)
@@ -772,7 +818,7 @@ def test_list_artifacts_over_long_readiness_filter_returns_422() -> None:
     past the number of states that exist."""
     with TestClient(app) as client:
         response = client.get(URL, params=[("readiness", "Ready")] * (len(ReadinessState) + 1))
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies(ARTIFACT_OVERRIDES)
@@ -780,7 +826,7 @@ def test_list_artifacts_page_size_over_cap_returns_422() -> None:
     """pageSize above the 100 cap is rejected at the query boundary."""
     with TestClient(app) as client:
         response = client.get(URL, params={"pageSize": 500})
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies({**ARTIFACT_OVERRIDES, get_minio_client: _raise_minio_unavailable})
@@ -827,7 +873,7 @@ def test_get_artifact_invalid_name_returns_422() -> None:
     """A name violating the DNS-label pattern is rejected before the service is reached."""
     with TestClient(app) as client:
         response = client.get("/v1/projects/test-namespace/artifacts/Invalid_Name!")
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies({**ARTIFACT_OVERRIDES, get_minio_client: _raise_minio_unavailable})
@@ -908,7 +954,7 @@ def test_delete_artifact_non_boolean_force_returns_422() -> None:
     """A non-boolean force is a clean 422 rather than a silently ignored value."""
     with TestClient(app) as client:
         response = client.delete(f"{DELETE_URL}?force=maybe")
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies({**ARTIFACT_OVERRIDES, get_minio_client_optional: lambda: _MINIO_SENTINEL})
@@ -1023,11 +1069,222 @@ def test_download_artifact_unusable_storage_endpoint_returns_503(mock_download) 
 
 
 @override_dependencies(ARTIFACT_OVERRIDES)
+@patch(
+    "app.artifacts.router.export_project_artifact",
+    return_value=StreamingResponse(iter([b"PK"]), media_type="application/zip"),
+)
+def test_export_artifact_streams_the_archive(mock_export) -> None:  # type: ignore[misc, no-untyped-def]
+    with TestClient(app) as client:
+        response = client.get(EXPORT_URL)
+    assert response.status_code == status.HTTP_200_OK
+    assert response.headers["content-type"] == "application/zip"
+    assert response.content == b"PK"
+    assert mock_export.call_args.kwargs["namespace"] == "test-namespace"
+    assert mock_export.call_args.kwargs["name"] == "my-adapter"
+
+
+@override_dependencies(ARTIFACT_OVERRIDES)
+@patch(
+    "app.artifacts.router.export_project_artifact",
+    side_effect=NotFoundException("Artifact 'my-adapter' not found in namespace 'test-namespace'"),
+)
+def test_export_artifact_not_found_returns_404(mock_export) -> None:  # type: ignore[misc, no-untyped-def]
+    with TestClient(app) as client:
+        response = client.get(EXPORT_URL)
+    assert response.status_code == status.HTTP_404_NOT_FOUND
+
+
+@override_dependencies(ARTIFACT_OVERRIDES)
+@patch(
+    "app.artifacts.router.export_project_artifact",
+    side_effect=ConflictException("Artifact 'my-adapter' cannot be downloaded: its weights are not present"),
+)
+def test_export_artifact_without_weights_returns_409(mock_export) -> None:  # type: ignore[misc, no-untyped-def]
+    with TestClient(app) as client:
+        response = client.get(EXPORT_URL)
+    assert response.status_code == status.HTTP_409_CONFLICT
+
+
+@override_dependencies(ARTIFACT_OVERRIDES)
+@patch(
+    "app.artifacts.router.export_project_artifact",
+    side_effect=ExternalServiceError("Failed to read the files of artifact 'my-adapter'"),
+)
+def test_export_artifact_storage_failure_returns_502(mock_export) -> None:  # type: ignore[misc, no-untyped-def]
+    with TestClient(app) as client:
+        response = client.get(EXPORT_URL)
+    assert response.status_code == status.HTTP_502_BAD_GATEWAY
+
+
+def _resolved_export_files() -> _ArtifactFiles:
+    """What the lookup returns for an adapter holding one small weights file, so a request can run the
+    real export end to end without a cluster or storage behind it."""
+    prefix = "test-namespace/adapters/my-adapter/"
+    return _ArtifactFiles(
+        artifact=AIMArtifactResource(
+            metadata=K8sMetadata(name="my-adapter", namespace="test-namespace"),
+            spec=AIMArtifactSpec(type="adapter", source_uri=f"s3://{MINIO_BUCKET}/{prefix}", model_id="org/base"),
+        ),
+        bucket=MINIO_BUCKET,
+        prefix=prefix,
+        contents=[_StoredFile("adapter_model.safetensors", 7)],
+    )
+
+
+def _export_storage() -> MagicMock:
+    storage = MagicMock(spec=MinioClient)
+    storage.stream_object.side_effect = lambda *args, **kwargs: iter([b"weights"])
+    return storage
+
+
+@pytest.fixture
+def export_slots() -> Iterator[threading.BoundedSemaphore]:
+    """A fresh cap for the test, so slots held or leaked here never reach another test."""
+    slots = threading.BoundedSemaphore(MAX_CONCURRENT_EXPORTS)
+    with patch.object(service, "_export_slots", slots):
+        yield slots
+
+
+def test_export_artifact_over_the_cap_returns_429_with_a_retry_hint(export_slots: threading.BoundedSemaphore) -> None:
+    """Goes through real dispatch with the cap actually held. A busy server is worth retrying, unlike
+    the 503 of an install that cannot serve at all, and it must be answered as a status: once a 200
+    has been sent, a refusal can only show up as a download that breaks part-way."""
+    for _ in range(MAX_CONCURRENT_EXPORTS):
+        export_slots.acquire()
+
+    with (
+        runtime_dependency_overrides({**ARTIFACT_OVERRIDES, get_minio_client: _export_storage}),
+        patch("app.artifacts.service._resolve_artifact_files", AsyncMock(return_value=_resolved_export_files())),
+        TestClient(app) as client,
+    ):
+        response = client.get(EXPORT_URL)
+
+    assert response.status_code == status.HTTP_429_TOO_MANY_REQUESTS
+    assert response.headers["retry-after"] == "30"
+    assert response.headers["content-type"] == "application/json"
+    assert "PK" not in response.text
+    assert not export_slots.acquire(blocking=False)
+
+
+@pytest.mark.asyncio
+async def test_export_artifact_refuses_a_request_while_admitted_exports_have_not_started_streaming(
+    export_slots: threading.BoundedSemaphore,
+) -> None:
+    """A slot has to be held from admission, not from the first chunk. Between the endpoint returning
+    and the body being read, an admitted export is not yet streaming; if it holds nothing there, a
+    third request is let in as well and fails after its 200 has gone out, as a broken download."""
+    original_call = StreamingResponse.__call__
+    admitted: list[None] = []
+    both_admitted = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hold_the_first_exports_before_streaming(self, scope, receive, send):  # type: ignore[no-untyped-def]
+        if len(admitted) < MAX_CONCURRENT_EXPORTS:
+            admitted.append(None)
+            if len(admitted) == MAX_CONCURRENT_EXPORTS:
+                both_admitted.set()
+            await release.wait()
+        await original_call(self, scope, receive, send)
+
+    with (
+        runtime_dependency_overrides({**ARTIFACT_OVERRIDES, get_minio_client: _export_storage}),
+        patch("app.artifacts.service._resolve_artifact_files", AsyncMock(return_value=_resolved_export_files())),
+        patch.object(StreamingResponse, "__call__", hold_the_first_exports_before_streaming),
+    ):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+            waiting = [asyncio.create_task(client.get(EXPORT_URL)) for _ in range(MAX_CONCURRENT_EXPORTS)]
+            await asyncio.wait_for(both_admitted.wait(), timeout=10)
+
+            refused = await client.get(EXPORT_URL)
+
+            release.set()
+            served = await asyncio.gather(*waiting)
+
+    assert refused.status_code == status.HTTP_429_TOO_MANY_REQUESTS
+    assert refused.headers["retry-after"] == "30"
+    assert [response.status_code for response in served] == [status.HTTP_200_OK] * MAX_CONCURRENT_EXPORTS
+    assert all(zipfile.is_zipfile(io.BytesIO(response.content)) for response in served)
+    assert all(export_slots.acquire(blocking=False) for _ in range(MAX_CONCURRENT_EXPORTS))
+
+
+def test_export_artifact_is_served_when_a_slot_is_free_and_gives_it_back(
+    export_slots: threading.BoundedSemaphore,
+) -> None:
+    for _ in range(MAX_CONCURRENT_EXPORTS - 1):
+        export_slots.acquire()
+
+    with (
+        runtime_dependency_overrides({**ARTIFACT_OVERRIDES, get_minio_client: _export_storage}),
+        patch("app.artifacts.service._resolve_artifact_files", AsyncMock(return_value=_resolved_export_files())),
+        TestClient(app) as client,
+    ):
+        response = client.get(EXPORT_URL)
+
+    assert response.status_code == status.HTTP_200_OK
+    assert response.headers["content-type"] == "application/zip"
+    assert zipfile.ZipFile(io.BytesIO(response.content)).read("my-adapter/adapter_model.safetensors") == b"weights"
+    assert export_slots.acquire(blocking=False)
+
+
+@override_dependencies(
+    {
+        **ARTIFACT_OVERRIDES,
+        get_minio_client: lambda: _MINIO_SENTINEL,
+    }
+)
+@patch(
+    "app.artifacts.router.export_project_artifact",
+    side_effect=ExportBusyException("This server is already preparing 2 exports. Retry shortly."),
+)
+def test_export_artifact_maps_a_busy_server_to_429_with_a_retry_hint(mock_export) -> None:  # type: ignore[misc, no-untyped-def]
+    with TestClient(app) as client:
+        response = client.get(EXPORT_URL)
+    assert response.status_code == status.HTTP_429_TOO_MANY_REQUESTS
+    assert response.headers["retry-after"] == "30"
+    assert response.json() == {"detail": "This server is already preparing 2 exports. Retry shortly."}
+
+
+def test_a_busy_export_is_a_429_wherever_it_is_raised() -> None:
+    """The mapping belongs to the application, as for its other exceptions, so a caller of the
+    export other than this route does not turn a busy server into a 500."""
+    other = FastAPI()
+    for exception_class, handler in app.exception_handlers.items():
+        other.add_exception_handler(exception_class, handler)
+
+    @other.get("/busy")
+    async def busy() -> None:
+        raise ExportBusyException("This server is already preparing 2 exports. Retry shortly.")
+
+    response = TestClient(other).get("/busy")
+
+    assert response.status_code == status.HTTP_429_TOO_MANY_REQUESTS
+    assert response.headers["retry-after"] == "30"
+
+
+@override_dependencies({**ARTIFACT_OVERRIDES, get_minio_client: _raise_minio_unavailable})
+def test_export_artifact_requires_configured_storage() -> None:
+    """Like a download, an export cannot degrade: with no storage there are no files to carry, so it
+    takes the strict dependency and reports the same upstream failure as unreachable storage rather
+    than an unexplained 500."""
+    with TestClient(app) as client:
+        response = client.get(EXPORT_URL)
+    assert response.status_code == status.HTTP_502_BAD_GATEWAY
+    assert "Object storage is not available" in response.json()["detail"]
+
+
+@override_dependencies(ARTIFACT_OVERRIDES)
+def test_export_artifact_invalid_name_returns_422() -> None:
+    with TestClient(app) as client:
+        response = client.get("/v1/projects/test-namespace/artifacts/Not_A_Valid_Name/export")
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+
+
+@override_dependencies(ARTIFACT_OVERRIDES)
 def test_download_artifact_invalid_name_returns_422() -> None:
     """A name violating the DNS-label pattern is rejected before the service is reached."""
     with TestClient(app) as client:
         response = client.get("/v1/projects/test-namespace/artifacts/Invalid_Name!/download")
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies(
@@ -1057,3 +1314,423 @@ def test_download_artifact_requires_configured_storage() -> None:
         response = client.get(DOWNLOAD_URL)
     assert response.status_code == status.HTTP_502_BAD_GATEWAY
     assert "Object storage is not available" in response.json()["detail"]
+
+
+# ---------------------------------------------------------------------------
+# Multipart upload
+# ---------------------------------------------------------------------------
+
+MULTIPART_URL = "/v1/projects/test-namespace/artifacts/my-adapter/multipart"
+MULTIPART_PARTS_URL = f"{MULTIPART_URL}/parts"
+MULTIPART_COMPLETE_URL = f"{MULTIPART_URL}/complete"
+
+
+@override_dependencies(ARTIFACT_OVERRIDES)
+@patch(
+    "app.artifacts.router.start_adapter_multipart_upload",
+    return_value=StartMultipartUploadResponse(upload_id="upload-1", part_size_bytes=MULTIPART_PART_SIZE_BYTES),
+)
+def test_start_multipart_upload_returns_201(mock_start) -> None:  # type: ignore[misc, no-untyped-def]
+    with TestClient(app) as client:
+        response = client.post(MULTIPART_URL, json={"path": "weights.bin"})
+    assert response.status_code == status.HTTP_201_CREATED
+    body = response.json()
+    assert body == {"uploadId": "upload-1", "partSizeBytes": MULTIPART_PART_SIZE_BYTES}
+
+
+@override_dependencies(ARTIFACT_OVERRIDES)
+def test_start_multipart_upload_rejects_the_manifest_path_returns_422() -> None:
+    with TestClient(app) as client:
+        response = client.post(MULTIPART_URL, json={"path": ADAPTER_MANIFEST_FILENAME})
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+
+
+@override_dependencies(ARTIFACT_OVERRIDES)
+def test_start_multipart_upload_rejects_a_traversal_path_returns_422() -> None:
+    with TestClient(app) as client:
+        response = client.post(MULTIPART_URL, json={"path": "../escape.bin"})
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+
+
+@override_dependencies(ARTIFACT_OVERRIDES)
+@patch(
+    "app.artifacts.router.start_adapter_multipart_upload",
+    side_effect=ValidationException("Artifact 'my-adapter' was not created for upload and has no multipart target."),
+)
+def test_start_multipart_upload_non_upload_artifact_returns_400(mock_start) -> None:  # type: ignore[misc, no-untyped-def]
+    with TestClient(app) as client:
+        response = client.post(MULTIPART_URL, json={"path": "weights.bin"})
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+
+
+@override_dependencies(ARTIFACT_OVERRIDES)
+@patch(
+    "app.artifacts.router.start_adapter_multipart_upload",
+    side_effect=NotFoundException("Artifact 'my-adapter' not found in namespace 'test-namespace'"),
+)
+def test_start_multipart_upload_missing_artifact_returns_404(mock_start) -> None:  # type: ignore[misc, no-untyped-def]
+    with TestClient(app) as client:
+        response = client.post(MULTIPART_URL, json={"path": "weights.bin"})
+    assert response.status_code == status.HTTP_404_NOT_FOUND
+
+
+@override_dependencies(ARTIFACT_OVERRIDES)
+@patch(
+    "app.artifacts.router.sign_adapter_multipart_parts",
+    return_value=SignMultipartPartsResponse(
+        parts=[
+            MultipartUploadPartInstruction(part_number=1, url="https://storage.example.com/p1", expires_at=_EXPIRES_AT),
+            MultipartUploadPartInstruction(part_number=2, url="https://storage.example.com/p2", expires_at=_EXPIRES_AT),
+        ]
+    ),
+)
+def test_sign_multipart_parts_returns_200(mock_sign) -> None:  # type: ignore[misc, no-untyped-def]
+    with TestClient(app) as client:
+        response = client.post(
+            MULTIPART_PARTS_URL,
+            json={"path": "weights.bin", "uploadId": "upload-1", "partNumbers": [1, 2]},
+        )
+    assert response.status_code == status.HTTP_200_OK
+    body = response.json()
+    assert [part["partNumber"] for part in body["parts"]] == [1, 2]
+    assert all(part["method"] == "PUT" for part in body["parts"])
+
+
+@override_dependencies(ARTIFACT_OVERRIDES)
+def test_sign_multipart_parts_rejects_duplicate_part_numbers_returns_422() -> None:
+    with TestClient(app) as client:
+        response = client.post(
+            MULTIPART_PARTS_URL,
+            json={"path": "weights.bin", "uploadId": "upload-1", "partNumbers": [1, 1]},
+        )
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+
+
+@override_dependencies(ARTIFACT_OVERRIDES)
+@patch(
+    "app.artifacts.router.sign_adapter_multipart_parts",
+    side_effect=UnhealthyException("Object storage endpoint is not reachable from outside the cluster"),
+)
+def test_sign_multipart_parts_unusable_storage_endpoint_returns_503(mock_sign) -> None:  # type: ignore[misc, no-untyped-def]
+    with TestClient(app) as client:
+        response = client.post(
+            MULTIPART_PARTS_URL,
+            json={"path": "weights.bin", "uploadId": "upload-1", "partNumbers": [1]},
+        )
+    assert response.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+
+
+@override_dependencies(ARTIFACT_OVERRIDES)
+@patch("app.artifacts.router.complete_adapter_multipart_upload", return_value=None)
+def test_complete_multipart_upload_returns_204(mock_complete) -> None:  # type: ignore[misc, no-untyped-def]
+    with TestClient(app) as client:
+        response = client.post(
+            MULTIPART_COMPLETE_URL,
+            json={"path": "weights.bin", "uploadId": "upload-1", "parts": [{"number": 1, "etag": "e1"}]},
+        )
+    assert response.status_code == status.HTTP_204_NO_CONTENT
+
+
+@override_dependencies(ARTIFACT_OVERRIDES)
+def test_complete_multipart_upload_rejects_duplicate_part_numbers_returns_422() -> None:
+    with TestClient(app) as client:
+        response = client.post(
+            MULTIPART_COMPLETE_URL,
+            json={
+                "path": "weights.bin",
+                "uploadId": "upload-1",
+                "parts": [{"number": 1, "etag": "e1"}, {"number": 1, "etag": "e2"}],
+            },
+        )
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+
+
+@override_dependencies(ARTIFACT_OVERRIDES)
+@patch(
+    "app.artifacts.router.complete_adapter_multipart_upload",
+    side_effect=NotFoundException("upload-1 is unknown"),
+)
+def test_complete_multipart_upload_unknown_upload_id_returns_404(mock_complete) -> None:  # type: ignore[misc, no-untyped-def]
+    with TestClient(app) as client:
+        response = client.post(
+            MULTIPART_COMPLETE_URL,
+            json={"path": "weights.bin", "uploadId": "upload-1", "parts": [{"number": 1, "etag": "e1"}]},
+        )
+    assert response.status_code == status.HTTP_404_NOT_FOUND
+
+
+@override_dependencies(ARTIFACT_OVERRIDES)
+def test_multipart_endpoints_reject_an_invalid_artifact_name_returns_422() -> None:
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/projects/test-namespace/artifacts/Invalid_Name!/multipart",
+            json={"path": "weights.bin"},
+        )
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+
+
+_TRAVERSAL_PATHS = [
+    "../escape.bin",
+    "weights/../../escape.bin",
+    "/absolute.bin",
+    "weights//x.bin",
+    "C:escape.bin",
+    "x\x00y.bin",
+]
+
+
+@override_dependencies(ARTIFACT_OVERRIDES)
+@pytest.mark.parametrize("path", _TRAVERSAL_PATHS)
+def test_multipart_endpoints_reject_a_traversal_path_returns_422(path: str) -> None:
+    with TestClient(app) as client:
+        start = client.post(MULTIPART_URL, json={"path": path})
+        sign = client.post(MULTIPART_PARTS_URL, json={"path": path, "uploadId": "upload-1", "partNumbers": [1]})
+        complete = client.post(
+            MULTIPART_COMPLETE_URL,
+            json={"path": path, "uploadId": "upload-1", "parts": [{"number": 1, "etag": "e1"}]},
+        )
+    assert start.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert sign.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert complete.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+
+
+@override_dependencies(ARTIFACT_OVERRIDES)
+@pytest.mark.parametrize("path", ["a" * (MULTIPART_PATH_MAX_BYTES + 1), "é" * (MULTIPART_PATH_MAX_BYTES // 2 + 1)])
+def test_multipart_endpoints_reject_a_path_too_long_for_a_storage_key_returns_422(path: str) -> None:
+    with TestClient(app) as client:
+        responses = [
+            client.post(MULTIPART_URL, json={"path": path}),
+            client.post(MULTIPART_PARTS_URL, json={"path": path, "uploadId": "upload-1", "partNumbers": [1]}),
+            client.post(
+                MULTIPART_COMPLETE_URL,
+                json={"path": path, "uploadId": "upload-1", "parts": [{"number": 1, "etag": "e1"}]},
+            ),
+        ]
+    assert [response.status_code for response in responses] == [status.HTTP_422_UNPROCESSABLE_CONTENT] * 3
+
+
+@override_dependencies(ARTIFACT_OVERRIDES)
+@pytest.mark.parametrize("upload_id", ["", "u" * (MULTIPART_UPLOAD_ID_MAX_LENGTH + 1)])
+def test_multipart_endpoints_reject_an_out_of_bounds_upload_id_returns_422(upload_id: str) -> None:
+    with TestClient(app) as client:
+        sign = client.post(MULTIPART_PARTS_URL, json={"path": "weights.bin", "uploadId": upload_id, "partNumbers": [1]})
+        complete = client.post(
+            MULTIPART_COMPLETE_URL,
+            json={"path": "weights.bin", "uploadId": upload_id, "parts": [{"number": 1, "etag": "e1"}]},
+        )
+    assert sign.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert complete.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+
+
+@override_dependencies(ARTIFACT_OVERRIDES)
+@pytest.mark.parametrize(
+    "part_numbers",
+    [
+        [0],
+        [MULTIPART_MAX_PART_COUNT + 1],
+        [],
+        list(range(1, MULTIPART_MAX_SIGN_BATCH + 2)),
+    ],
+    ids=["zero", "above-the-storage-maximum", "empty", "over-the-batch-cap"],
+)
+def test_sign_multipart_parts_rejects_unusable_part_numbers_returns_422(part_numbers: list[int]) -> None:
+    with TestClient(app) as client:
+        response = client.post(
+            MULTIPART_PARTS_URL,
+            json={"path": "weights.bin", "uploadId": "upload-1", "partNumbers": part_numbers},
+        )
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+
+
+@override_dependencies(ARTIFACT_OVERRIDES)
+@pytest.mark.parametrize(
+    "parts",
+    [
+        [{"number": 0, "etag": "e1"}],
+        [{"number": MULTIPART_MAX_PART_COUNT + 1, "etag": "e1"}],
+        [],
+    ],
+    ids=["zero", "above-the-storage-maximum", "empty"],
+)
+def test_complete_multipart_upload_rejects_unusable_parts_returns_422(parts: list[dict]) -> None:
+    with TestClient(app) as client:
+        response = client.post(
+            MULTIPART_COMPLETE_URL,
+            json={"path": "weights.bin", "uploadId": "upload-1", "parts": parts},
+        )
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+
+
+@override_dependencies(ARTIFACT_OVERRIDES)
+def test_complete_multipart_upload_rejects_more_parts_than_storage_allows_returns_422() -> None:
+    parts = [{"number": 1, "etag": "e1"}] * (MULTIPART_MAX_PART_COUNT + 1)
+    with TestClient(app) as client:
+        response = client.post(
+            MULTIPART_COMPLETE_URL,
+            json={"path": "weights.bin", "uploadId": "upload-1", "parts": parts},
+        )
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+
+
+def _s3_error(code: str) -> S3Error:
+    return S3Error(
+        code=code,
+        message=code,
+        resource="/bucket/object",
+        request_id="request123",
+        host_id="host123",
+        response=MagicMock(status=400),
+    )
+
+
+def _upload_target_artifact() -> AIMArtifactResource:
+    prefix = get_adapter_artifact_prefix("test-namespace", "my-adapter")
+    return AIMArtifactResource(
+        metadata=K8sMetadata(
+            name="my-adapter",
+            namespace="test-namespace",
+            labels={"app.kubernetes.io/managed-by": "aiwb"},
+            annotations={
+                MANAGED_STORAGE_URI_ANNOTATION: f"s3://{MINIO_BUCKET}/{prefix}",
+                UPLOAD_FILE_DIGESTS_ANNOTATION: digest_upload_path("weights.bin"),
+            },
+        ),
+        spec=AIMArtifactSpec(type="adapter"),
+    )
+
+
+# Storage refusals reach the client through the real service, so the status each one maps to is
+# what is under test; only storage itself is replaced.
+@pytest.mark.parametrize(
+    "failure",
+    [_s3_error("InternalError"), ConnectionError("connection reset by peer")],
+    ids=["s3-error", "transport-error"],
+)
+def test_start_multipart_upload_reports_a_storage_failure_as_502(failure: Exception) -> None:
+    storage = MagicMock(spec=MinioClient)
+    storage.create_multipart_upload.side_effect = failure
+
+    with (
+        runtime_dependency_overrides({**ARTIFACT_OVERRIDES, get_minio_client: lambda: storage}),
+        patch("app.artifacts.service.get_aim_artifact", AsyncMock(return_value=_upload_target_artifact())),
+        TestClient(app) as client,
+    ):
+        response = client.post(MULTIPART_URL, json={"path": "weights.bin"})
+
+    assert response.status_code == status.HTTP_502_BAD_GATEWAY
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [_s3_error("InternalError"), ConnectionError("connection reset by peer")],
+    ids=["s3-error", "transport-error"],
+)
+def test_sign_multipart_parts_reports_a_storage_failure_as_502(failure: Exception) -> None:
+    external_storage = MagicMock(spec=MinioClient)
+    external_storage.is_externally_addressable.return_value = True
+    external_storage.generate_presigned_multipart_part_url.side_effect = failure
+
+    with (
+        runtime_dependency_overrides({**ARTIFACT_OVERRIDES, get_minio_external_client: lambda: external_storage}),
+        patch("app.artifacts.service.get_aim_artifact", AsyncMock(return_value=_upload_target_artifact())),
+        TestClient(app) as client,
+    ):
+        response = client.post(
+            MULTIPART_PARTS_URL,
+            json={"path": "weights.bin", "uploadId": "upload-1", "partNumbers": [1]},
+        )
+
+    assert response.status_code == status.HTTP_502_BAD_GATEWAY
+
+
+@override_dependencies(
+    {
+        **ARTIFACT_OVERRIDES,
+        get_minio_client: lambda: _MINIO_SENTINEL,
+        get_minio_external_client: lambda: _EXTERNAL_MINIO_SENTINEL,
+    }
+)
+@patch(
+    "app.artifacts.router.start_adapter_multipart_upload",
+    return_value=StartMultipartUploadResponse(upload_id="upload-1", part_size_bytes=MULTIPART_PART_SIZE_BYTES),
+)
+def test_start_multipart_upload_uses_the_in_cluster_storage_client(mock_start) -> None:  # type: ignore[misc, no-untyped-def]
+    """Starting talks to storage itself, so it needs the in-cluster endpoint, not the one URLs are signed for."""
+    with TestClient(app) as client:
+        client.post(MULTIPART_URL, json={"path": "weights.bin"})
+    assert mock_start.await_args.kwargs["minio_client"] is _MINIO_SENTINEL
+
+
+@override_dependencies(
+    {
+        **ARTIFACT_OVERRIDES,
+        get_minio_client: lambda: _MINIO_SENTINEL,
+        get_minio_external_client: lambda: _EXTERNAL_MINIO_SENTINEL,
+    }
+)
+@patch(
+    "app.artifacts.router.sign_adapter_multipart_parts",
+    return_value=SignMultipartPartsResponse(parts=[]),
+)
+def test_sign_multipart_parts_uses_the_external_storage_client(mock_sign) -> None:  # type: ignore[misc, no-untyped-def]
+    """The in-cluster host is one the browser cannot use, so signing must get the external endpoint."""
+    with TestClient(app) as client:
+        client.post(MULTIPART_PARTS_URL, json={"path": "weights.bin", "uploadId": "upload-1", "partNumbers": [1]})
+    assert mock_sign.await_args.kwargs["minio_external_client"] is _EXTERNAL_MINIO_SENTINEL
+    assert "minio_client" not in mock_sign.await_args.kwargs
+
+
+@override_dependencies(
+    {
+        **ARTIFACT_OVERRIDES,
+        get_minio_client: lambda: _MINIO_SENTINEL,
+        get_minio_external_client: lambda: _EXTERNAL_MINIO_SENTINEL,
+    }
+)
+@patch("app.artifacts.router.complete_adapter_multipart_upload", return_value=None)
+def test_complete_multipart_upload_uses_the_in_cluster_storage_client(mock_complete) -> None:  # type: ignore[misc, no-untyped-def]
+    with TestClient(app) as client:
+        client.post(
+            MULTIPART_COMPLETE_URL,
+            json={"path": "weights.bin", "uploadId": "upload-1", "parts": [{"number": 1, "etag": "e1"}]},
+        )
+    assert mock_complete.await_args.kwargs["minio_client"] is _MINIO_SENTINEL
+
+
+@pytest.mark.parametrize(
+    ("storage_code", "expected_status"),
+    [
+        ("InvalidPart", status.HTTP_400_BAD_REQUEST),
+        ("InvalidPartOrder", status.HTTP_400_BAD_REQUEST),
+        ("EntityTooSmall", status.HTTP_400_BAD_REQUEST),
+        ("NoSuchUpload", status.HTTP_404_NOT_FOUND),
+        ("InternalError", status.HTTP_502_BAD_GATEWAY),
+    ],
+)
+def test_complete_multipart_upload_maps_storage_errors_to_the_right_status(
+    storage_code: str, expected_status: int
+) -> None:
+    storage = MagicMock(spec=MinioClient)
+    storage.complete_multipart_upload.side_effect = _s3_error(storage_code)
+    _assert_complete_status(storage, expected_status)
+
+
+def test_complete_multipart_upload_reports_a_transport_failure_as_502() -> None:
+    storage = MagicMock(spec=MinioClient)
+    storage.complete_multipart_upload.side_effect = ConnectionError("connection reset by peer")
+    _assert_complete_status(storage, status.HTTP_502_BAD_GATEWAY)
+
+
+def _assert_complete_status(storage: MagicMock, expected_status: int) -> None:
+
+    with (
+        runtime_dependency_overrides({**ARTIFACT_OVERRIDES, get_minio_client: lambda: storage}),
+        patch("app.artifacts.service.get_aim_artifact", AsyncMock(return_value=_upload_target_artifact())),
+        TestClient(app) as client,
+    ):
+        response = client.post(
+            MULTIPART_COMPLETE_URL,
+            json={"path": "weights.bin", "uploadId": "upload-1", "parts": [{"number": 1, "etag": "e1"}]},
+        )
+
+    assert response.status_code == expected_status

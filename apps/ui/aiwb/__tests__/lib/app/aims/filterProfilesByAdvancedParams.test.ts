@@ -4,6 +4,7 @@
 
 import {
   ADVANCED_PARAM_AUTOMATIC,
+  ADVANCED_PROFILE_CUSTOM,
   filterProfilesByAdvancedParams,
 } from '@/lib/app/aims/filterProfilesByAdvancedParams';
 import { AIMClusterProfile, AIM_PROFILE_TYPE_OPTIMIZED } from '@/types/aims';
@@ -207,6 +208,25 @@ describe('filterProfilesByAdvancedParams', () => {
         profileName: 'missing',
       });
       expect(out).toEqual([]);
+    });
+
+    it('does not treat the custom upload row as the name of a catalog profile', () => {
+      const out = filterProfilesByAdvancedParams([latencyA, latencyB], {
+        profileName: ADVANCED_PROFILE_CUSTOM,
+        optimizationClass: ADVANCED_PARAM_AUTOMATIC,
+        gpuModel: ADVANCED_PARAM_AUTOMATIC,
+        precision: ADVANCED_PARAM_AUTOMATIC,
+        gpuCount: ADVANCED_PARAM_AUTOMATIC,
+      });
+      expect(out.map((p) => p.metadata.name)).toEqual(['a', 'b']);
+    });
+
+    it('still applies the advanced dimensions while the custom upload row is selected', () => {
+      const out = filterProfilesByAdvancedParams([latencyA, latencyB], {
+        profileName: ADVANCED_PROFILE_CUSTOM,
+        gpuModel: 'MI250',
+      });
+      expect(out).toEqual([latencyB]);
     });
 
     it('narrows automatic profile selection by advanced dimensions', () => {

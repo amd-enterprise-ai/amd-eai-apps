@@ -32,11 +32,7 @@ import { useCallback, useMemo, useState } from 'react';
 
 import { useTranslation } from 'next-i18next';
 
-import {
-  DOCS_WORKBENCH_BASE,
-  displayHumanReadableBytes,
-  WithDocumentationLink,
-} from '@amdenterpriseai/utils/app';
+import { displayHumanReadableBytes } from '@amdenterpriseai/utils/app';
 import {
   deleteDatasets,
   downloadDatasetById,
@@ -84,7 +80,7 @@ const API_REQUEST_DEFAULTS: CollectionRequestParams<DatasetResponse> = {
   filter: [],
 };
 
-const DatasetsPage: React.FC & WithDocumentationLink = () => {
+const DatasetsPage: React.FC = () => {
   const { toast } = useSystemToast();
   const { t } = useTranslation('datasets');
   const { activeProject } = useProject();
@@ -445,5 +441,3 @@ export async function getServerSideProps(context: GetServerSidePropsContext) {
 }
 
 export default DatasetsPage;
-
-DatasetsPage.documentationLink = `${DOCS_WORKBENCH_BASE}/training/datasets.html`;

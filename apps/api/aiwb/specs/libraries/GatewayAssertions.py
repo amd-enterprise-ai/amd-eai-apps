@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: MIT
 
-"""Behavioral assertions about who answered an AI Gateway request.
+"""Behavioral assertions about who answered an AI Gateway request, and in what shape.
 
 Kept in Python rather than a Robot ``Evaluate`` one-liner because this is real logic and
 because the judgment is worth regression-testing directly: the scenarios that use it are
@@ -79,3 +79,52 @@ def response_should_come_from_the_model(response: Any) -> None:
         raise AssertionError(
             f"Response is not an OpenAI-shaped reply from the model (no result content, no error object): {body}"
         )
+
+
+def response_should_be_an_anthropic_message(response: Any) -> None:
+    """Fail unless ``response`` is a 200 Anthropic message carrying content.
+
+    ``response`` is a ``requests`` response; the full body is quoted on failure so the component
+    that answered is visible.
+    """
+    body = response.text
+    status = response.status_code
+
+    if status != 200:
+        raise AssertionError(f"Expected 200, got {status}: {body}")
+
+    try:
+        payload = json.loads(body)
+    except (TypeError, ValueError):
+        raise AssertionError(f"Expected an Anthropic message, got a non-JSON body: {body}") from None
+
+    if not isinstance(payload, dict) or payload.get("type") != "message":
+        raise AssertionError(f"Expected an Anthropic message, got: {body}")
+    if not payload.get("content"):
+        raise AssertionError(f"Anthropic message should carry content: {body}")
+
+
+def response_should_be_an_anthropic_model_list_containing(response: Any, model_id: str) -> None:
+    """Fail unless ``response`` is an Anthropic models listing that includes ``model_id``.
+
+    The gateway answers a model listing with 203 rather than 200, because a literal 200 from its
+    authorizer would let the request through to an unscoped list. An OpenAI-shaped list fails here
+    even when it contains the model, since an Anthropic SDK cannot page through it.
+    """
+    body = response.text
+    status = response.status_code
+
+    if status not in (200, 203):
+        raise AssertionError(f"Expected 200 or 203, got {status}: {body}")
+
+    try:
+        payload = json.loads(body)
+    except (TypeError, ValueError):
+        raise AssertionError(f"Expected an Anthropic model list, got a non-JSON body: {body}") from None
+
+    if not isinstance(payload, dict) or "has_more" not in payload or not isinstance(payload.get("data"), list):
+        raise AssertionError(f"Expected an Anthropic model list (data and has_more), got: {body}")
+    if any(not isinstance(m, dict) or m.get("type") != "model" for m in payload["data"]):
+        raise AssertionError(f"Every Anthropic model entry should have type model: {body}")
+    if model_id not in [m.get("id") for m in payload["data"]]:
+        raise AssertionError(f"Model {model_id} is not in the Anthropic model list: {body}")

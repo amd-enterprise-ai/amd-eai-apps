@@ -44,7 +44,7 @@ controller:
   gateway:
     name: https
     namespace: envoy-gateway-system
-    # Host header added to every AIGatewayRoute so AI traffic is distinguished
+    # Hostname set on every AIGatewayRoute so AI traffic is distinguished
     # from regular apps sharing the same Gateway listener. MUST be set
     # per-cluster (e.g. "gateway.<cluster-domain>") — the controller refuses
     # to start if this is empty, because an absent host filter would allow
@@ -58,6 +58,12 @@ controller:
     timeouts:
       request: 30m
       backendRequest: 30m
+
+  # The controller writes into an InferenceService's namespace only where its "<release>-project"
+  # ClusterRole is bound there. With AIRM, the agent binds it in every project namespace through
+  # its default airm.agent.projectGrants entry, so leave this empty. Without AIRM (standalone AIWB),
+  # list the namespaces whose InferenceServices this controller should publish, e.g. [workbench].
+  projectNamespaces: []
 
   # Namespace used by the controller to look up gateway resources.
   # Must be the namespace where the Envoy AI Gateway controller is running.

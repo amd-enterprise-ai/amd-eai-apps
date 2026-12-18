@@ -13,19 +13,24 @@ Resource            aiwb_common.resource
 Resource            aiwb_datasets.resource
 Library             Process
 Library             String
+Library             libraries/ApiExec.py
 
 
 *** Variables ***
 ${CLEANUP_NAMESPACE}        aiwb
 ${CLEANUP_DEPLOYMENT}       deploy/aiwb-api
+# A run whose API is a local container rather than the chart's deployment names that container.
+${AIWB_CONTAINER}           ${EMPTY}
+# A run whose API is a pod of its own rather than the chart's deployment names that pod.
+${AIWB_POD}                 ${EMPTY}
 
 
 *** Keywords ***
 The platform reclaims data from deleted projects
     [Documentation]    Runs reclamation now rather than waiting for its interval.
+    @{exec}=    The command that reaches the API
     ${result}=    Run Process
-    ...    kubectl    exec    -n    ${CLEANUP_NAMESPACE}    ${CLEANUP_DEPLOYMENT}
-    ...    --    uv    run    reclaim-orphans
+    ...    @{exec}    uv    run    reclaim-orphans
     ...    stderr=STDOUT
     Log    ${result.stdout}
     Should Be Equal As Integers    ${result.rc}    0
@@ -45,9 +50,9 @@ The project's stored data should be gone
 
 A preview of what reclamation would remove is produced
     [Documentation]    Reads what is currently reclaimable without changing anything.
+    @{exec}=    The command that reaches the API
     ${result}=    Run Process
-    ...    kubectl    exec    -n    ${CLEANUP_NAMESPACE}    ${CLEANUP_DEPLOYMENT}
-    ...    --    uv    run    reclaim-orphans    --dry-run
+    ...    @{exec}    uv    run    reclaim-orphans    --dry-run
     ...    stderr=STDOUT
     Log    ${result.stdout}
     Should Be Equal As Integers    ${result.rc}    0
@@ -89,3 +94,9 @@ Project namespace should be gone
     ...    stderr=STDOUT
     Should Not Be Equal As Integers    ${result.rc}    0
     ...    msg=Namespace ${namespace} still exists
+
+The command that reaches the API
+    [Documentation]    The chart's deployment, or the run's own API container or pod when it names one.
+    @{exec}=    Command That Reaches The API
+    ...    ${AIWB_CONTAINER}    ${AIWB_POD}    ${CLEANUP_NAMESPACE}    ${CLEANUP_DEPLOYMENT}
+    RETURN    @{exec}

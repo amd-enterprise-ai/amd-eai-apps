@@ -97,6 +97,21 @@ Chart sections should be visible on metrics page
     Inference requests chart should be visible
     Token consumption chart should be visible
 
+Linked deployments should be reported as unavailable
+    [Documentation]    Verifies the linked-deployments section says the deployments could not
+    ...                be loaded, and the count reads as unknown rather than zero, so an
+    ...                outage cannot be mistaken for a key with no deployments.
+
+    Wait for load error in    ${METRICS_LINKED_DEPLOYMENTS_TABLE}
+    Wait Until Keyword Succeeds    15s    1s    Linked deployments count should read as unknown
+
+Linked deployments count should read as unknown
+    [Documentation]    The stat card shows "No data" instead of a number.
+
+    ${text}=    Get linked deployments stat card text
+    Should Contain    ${text}    No data
+    Should Not Match Regexp    ${text}    \\b0\\b    msg=Linked deployments count shows 0 for a read failure
+
 7 day time range should be selected
     [Documentation]    Verifies the "7 days" tab is the active selection in the time range selector.
 

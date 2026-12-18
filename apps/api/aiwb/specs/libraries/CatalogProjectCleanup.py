@@ -4,12 +4,11 @@
 
 """Scoped adopted-project tracking-list logic for AIWB E2E teardowns.
 
-``Clean Up Adopted Projects`` (airm_projects.resource) drains the ENTIRE
-run-scoped ``ADOPTED_PROJECT_IDS`` list — correct at its one intended call site
-(the parent directory's Suite Teardown, which owns every adopted project by the
-time it runs) but wrong for a child suite that is also run standalone: draining
-the whole list there would delete sibling suites' still-shared projects too, if
-this suite ever ran nested mid-directory instead.
+``Clean Up Adopted Projects`` (airm_projects.resource) drains the ENTIRE run-scoped
+``ADOPTED_PROJECT_IDS`` list — correct at its one intended call site (the execution root's
+teardown, which owns every adopted project by the time it runs) but wrong for a child
+suite: draining the whole list there would delete sibling suites' still-shared projects
+when this suite runs nested mid-directory.
 
 This keeps the list-scoping decision in one small, directly testable function so
 "only remove the one id this suite owns, never anyone else's" is a property a

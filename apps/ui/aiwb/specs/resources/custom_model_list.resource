@@ -29,10 +29,15 @@ A custom model with display name "${name}" is imported into the project
     [Documentation]    Onboards the public test fixture via the API with a user-supplied
     ...                display name so UI assertions can use a known, predictable label.
 
+    Custom model onboard image is resolved for this cluster
     A custom model preview is requested for "${CUSTOM_MODELS_PUBLIC_REPO}"
     Custom model preview response status should be "200"
     The previewed custom model is onboarded with image "${CUSTOM_MODELS_ONBOARD_IMAGE}" overriding display name to "${name}"
     Custom model onboard response status should be "204"
+    # Suites share a namespace in CI, so a model left behind here is found by later suites.
+    Custom AIMModel for source "${CUSTOM_MODELS_PUBLIC_REPO}" should exist in the namespace
+    ${namespace}=    Get Project Namespace
+    Track Custom Model For Cleanup    ${namespace}    ${CUSTOM_MODEL_AIM_CR}[metadata][name]
 
 # =============================================================================
 # Then keywords (verification)

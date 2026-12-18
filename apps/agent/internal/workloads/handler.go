@@ -12,12 +12,15 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/google/uuid"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/discovery/cached/memory"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/restmapper"
 
+	agent "github.com/silogen/agent/internal/common"
 	"github.com/silogen/agent/internal/messaging"
 	common "github.com/silogen/agent/internal/workloads/common"
 )
@@ -102,14 +105,28 @@ func (h *Handler) HandleDelete(ctx context.Context, msg *messaging.RawMessage) e
 		return err
 	}
 
+	// Searching one namespace costs a request per resource kind, while searching every project
+	// namespace grows with the number of projects and holds up the queue, so use the namespace
+	// the message names whenever it has one.
+	namespaces, err := h.namespacesToSearch(ctx, deleteMsg.Namespace)
+	if err != nil {
+		return err
+	}
+
 	labelSelector := common.WorkloadIDLabelSelector(deleteMsg.WorkloadID)
-	deletedCount := DeleteKnownWorkloadComponents(
+	deletedCount, err := DeleteKnownWorkloadComponents(
 		ctx,
 		h.dynamicClient,
 		h.mapper,
 		h.publisher,
+		namespaces,
 		labelSelector,
 	)
+	// An unsearchable namespace may still hold the workload, so reporting it deleted would
+	// acknowledge a deletion that never ran. Failing makes the consumer deliver the message again.
+	if err != nil {
+		return fmt.Errorf("failed to search for workload %s: %w", deleteMsg.WorkloadID, err)
+	}
 	if deletedCount > 0 {
 		return nil
 	}
@@ -129,4 +146,40 @@ func (h *Handler) HandleDelete(ctx context.Context, msg *messaging.RawMessage) e
 
 func (h *Handler) HandleUpdate(ctx context.Context, msg *messaging.RawMessage) error {
 	return errors.New("update operation not supported")
+}
+
+// namespacesToSearch returns the project namespaces a deletion should look in. A namespace that
+// is gone, terminating or not a project has nothing left to search: its grants are revoked or were
+// never given, so listing there can only fail and, with one message handled at a time, would hold
+// the queue behind a message that can never succeed. A failed read is returned as an error and retried.
+func (h *Handler) namespacesToSearch(ctx context.Context, namespace string) ([]string, error) {
+	if namespace == "" {
+		// A failed lookup must not be read as "nothing to delete", which reports the workload gone.
+		projects, listErr := h.clientset.CoreV1().Namespaces().List(ctx, metav1.ListOptions{LabelSelector: agent.ProjectIDLabel})
+		if listErr != nil {
+			return nil, fmt.Errorf("failed to list project namespaces: %w", listErr)
+		}
+		namespaces := make([]string, 0, len(projects.Items))
+		for _, ns := range projects.Items {
+			if ns.DeletionTimestamp == nil {
+				namespaces = append(namespaces, ns.Name)
+			}
+		}
+		return namespaces, nil
+	}
+
+	ns, getErr := h.clientset.CoreV1().Namespaces().Get(ctx, namespace, metav1.GetOptions{})
+	if apierrors.IsNotFound(getErr) {
+		return nil, nil
+	}
+	if getErr != nil {
+		return nil, fmt.Errorf("failed to read project namespace %s: %w", namespace, getErr)
+	}
+	if ns.DeletionTimestamp != nil {
+		return nil, nil
+	}
+	if _, isProject := ns.Labels[agent.ProjectIDLabel]; !isProject {
+		return nil, nil
+	}
+	return []string{namespace}, nil
 }

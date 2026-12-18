@@ -240,8 +240,8 @@ def test_list_project_fine_tuned_models_rejects_invalid_page_size() -> None:
         too_small = client.get(f"/v1/projects/{NAMESPACE}/fine-tuning/models?pageSize=0")
         too_large = client.get(f"/v1/projects/{NAMESPACE}/fine-tuning/models?pageSize=101")
 
-    assert too_small.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
-    assert too_large.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert too_small.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert too_large.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies(BASE_OVERRIDES)
@@ -250,7 +250,7 @@ def test_list_project_fine_tuned_models_rejects_invalid_page() -> None:
     with TestClient(app) as client:
         response = client.get(f"/v1/projects/{NAMESPACE}/fine-tuning/models?page=0")
 
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 # =============================================================================
@@ -454,7 +454,7 @@ def test_create_fine_tuning_job_invalid_name_rejected() -> None:
             f"/v1/projects/{NAMESPACE}/fine-tuning/jobs",
             json={"baseModel": "meta-llama/Llama-3.1-8B", "displayName": "", "datasetId": str(dataset_id)},
         )
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY, "Expected 422 for empty displayName"
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT, "Expected 422 for empty displayName"
 
 
 @override_dependencies(SESSION_OVERRIDES)
@@ -467,7 +467,7 @@ def test_create_fine_tuning_job_missing_base_model_rejected() -> None:
             json={"displayName": "my-finetune", "datasetId": str(dataset_id)},
         )
 
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 # =============================================================================

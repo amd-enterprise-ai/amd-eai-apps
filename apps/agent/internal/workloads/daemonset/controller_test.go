@@ -35,6 +35,7 @@ func setupReconciler(objs ...client.Object) *Reconciler {
 
 func setupReconcilerWithPublisher(publisher messaging.MessagePublisher, objs ...client.Object) *Reconciler {
 	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
 	_ = appsv1.AddToScheme(scheme)
 
 	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
@@ -299,6 +300,7 @@ func TestReconcile_DaemonSet_WithoutRequiredLabels(t *testing.T) {
 
 func TestReconcile_DaemonSet_AutoDiscoveryPublishFailure(t *testing.T) {
 	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
 	_ = appsv1.AddToScheme(scheme)
 
 	daemonSet := &appsv1.DaemonSet{

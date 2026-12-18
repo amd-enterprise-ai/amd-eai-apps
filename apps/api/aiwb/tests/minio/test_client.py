@@ -7,6 +7,7 @@ Tests for the MinioClient class and related functionality.
 """
 
 import datetime
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -16,8 +17,9 @@ from minio.datatypes import Object
 from minio.deleteobjects import DeleteError, DeleteObject
 from minio.error import S3Error
 
-from api_common.exceptions import ExternalServiceError
+from api_common.exceptions import ExternalServiceError, NotFoundException, ValidationException
 from app.minio import MinioClient, get_minio_client, get_minio_external_client
+from app.minio.client import map_s3_error_to_domain_exception
 
 
 def test_init_with_custom_values():
@@ -370,6 +372,194 @@ def test_presigned_urls_carry_the_signing_instant_they_are_given():
 
     client.get_presigned_url.assert_called_once_with("PUT", "bucket", "object", expires, request_date=signed_at)
     client.presigned_get_object.assert_called_once_with("bucket", "object", expires=expires, request_date=signed_at)
+
+
+def test_create_multipart_upload():
+    """create_multipart_upload starts an upload and returns its ID."""
+    client = MagicMock(spec=Minio)
+    client._create_multipart_upload.return_value = "upload-id-1"
+    minio_client = MinioClient(host="http://localhost:9000", access_key="access_key", secret_key="secret_key")
+    minio_client.client = client
+
+    result = minio_client.create_multipart_upload("bucket", "object")
+
+    assert result == "upload-id-1"
+    client._create_multipart_upload.assert_called_once_with("bucket", "object", headers={})
+
+
+def test_generate_presigned_multipart_part_url():
+    """Part URLs are signed with partNumber and uploadId as extra query parameters."""
+    client = MagicMock(spec=Minio)
+    client.get_presigned_url.return_value = "https://storage.example.com/presigned-part"
+    minio_client = MinioClient(host="http://localhost:9000", access_key="access_key", secret_key="secret_key")
+    minio_client.client = client
+
+    expires = datetime.timedelta(minutes=15)
+    signed_at = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
+    result = minio_client.generate_presigned_multipart_part_url(
+        "bucket", "object", "upload-id-1", 3, expires, request_date=signed_at
+    )
+
+    assert result == "https://storage.example.com/presigned-part"
+    client.get_presigned_url.assert_called_once_with(
+        "PUT",
+        "bucket",
+        "object",
+        expires,
+        request_date=signed_at,
+        extra_query_params={"partNumber": "3", "uploadId": "upload-id-1"},
+    )
+
+
+def test_complete_multipart_upload():
+    """complete_multipart_upload turns (number, etag) pairs into the SDK's Part objects."""
+    client = MagicMock(spec=Minio)
+    minio_client = MinioClient(host="http://localhost:9000", access_key="access_key", secret_key="secret_key")
+    minio_client.client = client
+
+    minio_client.complete_multipart_upload("bucket", "object", "upload-id-1", [(1, "etag-1"), (2, "etag-2")])
+
+    client._complete_multipart_upload.assert_called_once()
+    call_args = client._complete_multipart_upload.call_args
+    assert call_args.args[0] == "bucket"
+    assert call_args.args[1] == "object"
+    assert call_args.args[2] == "upload-id-1"
+    parts = call_args.args[3]
+    assert [(part.part_number, part.etag) for part in parts] == [(1, "etag-1"), (2, "etag-2")]
+
+
+def test_abort_multipart_upload():
+    """abort_multipart_upload delegates to the underlying SDK call."""
+    client = MagicMock(spec=Minio)
+    minio_client = MinioClient(host="http://localhost:9000", access_key="access_key", secret_key="secret_key")
+    minio_client.client = client
+
+    minio_client.abort_multipart_upload("bucket", "object", "upload-id-1")
+
+    client._abort_multipart_upload.assert_called_once_with("bucket", "object", "upload-id-1")
+
+
+def test_list_multipart_uploads_pages_through_results():
+    """Listing follows the key/upload-id marker pair across pages and keeps only uploads under the prefix."""
+    client = MagicMock(spec=Minio)
+    minio_client = MinioClient(host="http://localhost:9000", access_key="access_key", secret_key="secret_key")
+    minio_client.client = client
+
+    first_page = SimpleNamespace(
+        uploads=[
+            SimpleNamespace(object_name="prefix/a", upload_id="upload-a"),
+            SimpleNamespace(object_name="other/c", upload_id="upload-c"),
+        ],
+        is_truncated=True,
+        next_key_marker="prefix/a",
+        next_upload_id_marker="upload-a",
+    )
+    second_page = SimpleNamespace(
+        uploads=[SimpleNamespace(object_name="prefix/b", upload_id="upload-b")],
+        is_truncated=False,
+        next_key_marker=None,
+        next_upload_id_marker=None,
+    )
+    client._list_multipart_uploads.side_effect = [first_page, second_page]
+
+    result = minio_client.list_multipart_uploads("bucket", "prefix/")
+
+    assert result == [("prefix/a", "upload-a"), ("prefix/b", "upload-b")]
+    assert client._list_multipart_uploads.call_count == 2
+    client._list_multipart_uploads.assert_any_call("bucket", key_marker=None, upload_id_marker=None)
+    client._list_multipart_uploads.assert_any_call("bucket", key_marker="prefix/a", upload_id_marker="upload-a")
+
+
+def _page(uploads: list[tuple[str, str]], *, truncated: bool, next_key_marker: str | None) -> SimpleNamespace:
+    """A page as minio-py 7.2.20 builds it: the next upload ID marker is never readable."""
+    return SimpleNamespace(
+        uploads=[SimpleNamespace(object_name=name, upload_id=upload_id) for name, upload_id in uploads],
+        is_truncated=truncated,
+        next_key_marker=next_key_marker,
+        next_upload_id_marker=None,
+    )
+
+
+def _minio_client_with_pages(*pages: SimpleNamespace) -> tuple[MinioClient, MagicMock]:
+    client = MagicMock(spec=Minio)
+    minio_client = MinioClient(host="http://localhost:9000", access_key="access_key", secret_key="secret_key")
+    minio_client.client = client
+    client._list_multipart_uploads.side_effect = list(pages)
+    return minio_client, client
+
+
+def test_list_multipart_uploads_resumes_after_the_last_upload_when_the_sdk_omits_the_id_marker():
+    """Resuming from the key alone would skip the rest of a key's uploads that straddle the page boundary."""
+    minio_client, client = _minio_client_with_pages(
+        _page([("prefix/a", "upload-a1")], truncated=True, next_key_marker="prefix/a"),
+        _page([("prefix/a", "upload-a2")], truncated=False, next_key_marker=None),
+    )
+
+    result = minio_client.list_multipart_uploads("bucket", "prefix/")
+
+    assert result == [("prefix/a", "upload-a1"), ("prefix/a", "upload-a2")]
+    client._list_multipart_uploads.assert_any_call("bucket", key_marker="prefix/a", upload_id_marker="upload-a1")
+
+
+def test_list_multipart_uploads_fails_when_a_truncated_page_has_no_next_key_marker():
+    """A partial list would let the caller abort some uploads and then discard the record needed to find the rest."""
+    minio_client, client = _minio_client_with_pages(
+        _page([("prefix/a", "upload-a")], truncated=True, next_key_marker=None),
+    )
+
+    with pytest.raises(ExternalServiceError):
+        minio_client.list_multipart_uploads("bucket", "prefix/")
+
+    assert client._list_multipart_uploads.call_count == 1
+
+
+def test_list_multipart_uploads_fails_when_a_truncated_page_has_an_empty_next_key_marker():
+    minio_client, client = _minio_client_with_pages(
+        _page([], truncated=True, next_key_marker=""),
+    )
+
+    with pytest.raises(ExternalServiceError):
+        minio_client.list_multipart_uploads("bucket", "prefix/")
+
+    assert client._list_multipart_uploads.call_count == 1
+
+
+def test_list_multipart_uploads_fails_rather_than_repeat_a_page_it_already_resumed_from():
+    stuck_page = _page([("prefix/a", "upload-a")], truncated=True, next_key_marker="prefix/a")
+    minio_client, client = _minio_client_with_pages(stuck_page, stuck_page, stuck_page)
+
+    with pytest.raises(ExternalServiceError):
+        minio_client.list_multipart_uploads("bucket", "prefix/")
+
+    assert client._list_multipart_uploads.call_count == 2
+
+
+def _s3_error(code: str) -> S3Error:
+    return S3Error(
+        code=code,
+        message=code,
+        resource="/bucket/object",
+        request_id="request123",
+        host_id="host123",
+        response=MagicMock(status=400),
+    )
+
+
+@pytest.mark.parametrize(
+    "code",
+    ["InvalidPart", "InvalidPartOrder", "EntityTooSmall", "EntityTooLarge", "InvalidArgument"],
+)
+def test_map_s3_error_treats_what_the_caller_sent_as_a_validation_error(code: str) -> None:
+    assert isinstance(map_s3_error_to_domain_exception(_s3_error(code), "ctx"), ValidationException)
+
+
+def test_map_s3_error_treats_an_unknown_multipart_upload_as_not_found():
+    assert isinstance(map_s3_error_to_domain_exception(_s3_error("NoSuchUpload"), "ctx"), NotFoundException)
+
+
+@pytest.mark.parametrize("code", ["InternalError", "SlowDown", "ServiceUnavailable"])
+def test_map_s3_error_keeps_upstream_failures_as_external_service_errors(code: str) -> None:
+    assert isinstance(map_s3_error_to_domain_exception(_s3_error(code), "ctx"), ExternalServiceError)
 
 
 if __name__ == "__main__":

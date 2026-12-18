@@ -17,7 +17,7 @@ Resource            resources/workloads.resource
 Resource            resources/aiwb_aims.resource
 Resource            resources/airm_projects.resource
 
-Suite Teardown      Clean Up All Created Projects
+Suite Teardown      Run Keywords    AIM deployments created by this suite are removed    AND    Clean Up All Created Projects
 Test Setup          Open test browser
 Test Teardown       Close test browser
 
@@ -26,9 +26,10 @@ Test Teardown       Close test browser
 Connection snippet is accessible from AIM details output card
     [Documentation]    Verifies that the model connection dialog is accessible directly from the
     ...                Output card on the AIM details page, without navigating to the models page.
-    [Tags]    ui    aims    workloads    connect    gpu
+    [Tags]    ui    aims    workloads    connect    requires-gpu    needs-aim-images    requires-gpu-unallocated:1
 
     Given a ready project with user access exists
+    And the project has GPU quota available
     And AIM is deployed and running
     And user is logged in
     And project "${TEST_PROJECT}[name]" is selected

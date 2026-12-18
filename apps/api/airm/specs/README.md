@@ -75,11 +75,11 @@ cd specs
 # Run all tests using arguments.txt (recommended)
 uv run --project .. robot --argumentfile arguments.txt .
 
-# Run smoke tests (quick validation)
+# Run the smoke tests applicable to the current cluster
 uv run --project .. robot --argumentfile arguments.txt --include smoke .
 
-# Exclude GPU-intensive tests
-uv run --project .. robot --argumentfile arguments.txt --exclude gpu .
+# Exclude GPU-tagged tests (without this, a GPU cluster runs them and a CPU cluster reports them not applicable)
+uv run --project .. robot --argumentfile arguments.txt --exclude "requires-gpu*" .
 
 # Run a single test suite
 uv run --project .. robot --argumentfile arguments.txt projects.robot
@@ -97,11 +97,11 @@ uv run --project .. robot --argumentfile arguments.txt --rerunfailed results/out
 **Common tag filtering patterns:**
 
 ```bash
-# Quick smoke test (no GPU required)
-uv run --project .. robot --argumentfile arguments.txt --include smoke --exclude gpu .
+# Quick smoke test with no GPU-tagged tests
+uv run --project .. robot --argumentfile arguments.txt --include smoke --exclude "requires-gpu*" .
 
-# Run all tests except GPU-intensive ones
-uv run --project .. robot --argumentfile arguments.txt --exclude gpu .
+# Run every test applicable to the current cluster, minus GPU-tagged ones
+uv run --project .. robot --argumentfile arguments.txt --exclude "requires-gpu*" .
 
 # Run only project-related tests
 uv run --project .. robot --argumentfile arguments.txt --include projects .
@@ -156,11 +156,14 @@ Tests use Robot Framework tags for filtering and test selection. Use tags to run
 
 **General-Purpose Tags:**
 
-| Tag       | Purpose                               | Usage                                                                                                      |
-| --------- | ------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| `smoke`   | Fast tests for quick validation       | Quick smoke testing without waiting. Typically completes in <1 minute per test. Use: `--include smoke`     |
-| `gpu`     | Tests requiring GPU resources         | Excludes GPU-intensive tests (AIM deployments, finetuning). Use: `--exclude gpu` for CPU-only environments |
-| `kubectl` | Tests using kubectl/helm verification | Tests that interact directly with Kubernetes resources. Useful for isolating K8s-specific tests            |
+| Tag            | Purpose                                                                                                                                                                                                                                                               | Usage                                                                                                                                                                                                         |
+| -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `smoke`        | Fast tests for quick validation                                                                                                                                                                                                                                       | Quick smoke testing without waiting. Typically completes in <1 minute per test. Use: `--include smoke`                                                                                                        |
+| `requires-gpu` | Tests requiring GPU resources (`requires-gpu-model:<model>` for a specific model, `requires-gpu-count:<n>` for n GPUs on one node, `requires-gpu-total:<n>` for n GPUs across the cluster, `requires-cpu-total:<cores>` for allocatable CPU cores across the cluster) | Not run on a cluster without the hardware; reported not applicable with the reason                                                                                                                            |
+| `kubectl`      | Tests using kubectl/helm verification                                                                                                                                                                                                                                 | Tests that interact directly with Kubernetes resources. Useful for isolating K8s-specific tests                                                                                                               |
+| `disruptive`   | Tests that disrupt shared platform components                                                                                                                                                                                                                         | They take a dependency out of reach or restart a component, which breaks anything else on the same cluster, so they skip themselves unless the run owns the cluster: `--variable ALLOW_DISRUPTIVE_TESTS:true` |
+
+**Cluster under test:** tests run on the cluster named by `--variable CLUSTER_NAME:<name>` or `--variable CLUSTER_ID:<id>`; when neither is set, the only non-simulated cluster is used and an environment with several real clusters fails until one is named. Health and GPU count do not influence the choice.
 
 **Feature-Specific Tags:**
 

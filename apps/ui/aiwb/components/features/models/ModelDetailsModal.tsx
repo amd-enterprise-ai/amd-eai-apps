@@ -11,9 +11,14 @@ import {
   AIM_MODEL_SOURCE_DESCRIPTION_ANNOTATION,
 } from '@/types/aims';
 import type { components } from '@/types/api';
-import { resolveBaseModelSource } from '@/lib/app/aims';
 
 import AIMConditionsList from '@/components/shared/AIMConditionsList';
+import { DetailsField } from '@/components/shared/DetailsField';
+import { TrainingProvenanceFields } from '@/components/shared/TrainingProvenanceFields';
+import {
+  parseFineTuningProvenance,
+  resolveBaseModelSource,
+} from '@/lib/app/aims';
 
 interface Props {
   model: components['schemas']['AIMModelResource'] | undefined;
@@ -33,7 +38,20 @@ const ModelDetailsModal = ({ model, isOpen, onOpenChange }: Props) => {
     : undefined;
   const description =
     model?.metadata.annotations?.[AIM_MODEL_SOURCE_DESCRIPTION_ANNOTATION];
+  const { hyperparameters, datasets } = parseFineTuningProvenance(
+    model?.metadata.annotations,
+  );
   const conditions = model?.status?.conditions ?? [];
+  const provenanceLabels = {
+    hyperparameters: t('list.actions.details.modal.fields.hyperparameters'),
+    epochs: t('list.actions.details.modal.fields.epochs'),
+    learningRate: t('list.actions.details.modal.fields.learningRate'),
+    batchSize: t('list.actions.details.modal.fields.batchSize'),
+    loraRank: t('list.actions.details.modal.fields.loraRank'),
+    loraAlpha: t('list.actions.details.modal.fields.loraAlpha'),
+    loraDropout: t('list.actions.details.modal.fields.loraDropout'),
+    datasets: t('list.actions.details.modal.fields.datasets'),
+  };
 
   return (
     <>
@@ -48,43 +66,39 @@ const ModelDetailsModal = ({ model, isOpen, onOpenChange }: Props) => {
           size="lg"
         >
           {model ? (
-            <div className="space-y-4">
+            <div className="space-y-4" data-testid="model-details-modal">
               <div className="grid grid-cols-2 gap-4 text-sm">
-                <div>
-                  <p className="font-semibold text-foreground">
-                    {t('list.actions.details.modal.fields.name')}
-                  </p>
+                <DetailsField
+                  label={t('list.actions.details.modal.fields.name')}
+                >
                   <p>{name}</p>
-                </div>
+                </DetailsField>
                 {canonicalName && (
-                  <div>
-                    <p className="font-semibold text-foreground">
-                      {t('list.actions.details.modal.fields.baseModel')}
-                    </p>
+                  <DetailsField
+                    label={t('list.actions.details.modal.fields.baseModel')}
+                  >
                     <p className="font-mono">{canonicalName}</p>
-                  </div>
+                  </DetailsField>
                 )}
                 {description && (
-                  <div className="col-span-2">
-                    <p className="font-semibold text-foreground">
-                      {t('list.actions.details.modal.fields.description')}
-                    </p>
-                    <p className="whitespace-pre-wrap break-words">
+                  <DetailsField
+                    label={t('list.actions.details.modal.fields.description')}
+                    className="col-span-2"
+                  >
+                    <p className="whitespace-pre-wrap wrap-break-word">
                       {description}
                     </p>
-                  </div>
+                  </DetailsField>
                 )}
-                <div>
-                  <p className="font-semibold text-foreground">
-                    {t('list.actions.details.modal.fields.resourceName')}
-                  </p>
+                <DetailsField
+                  label={t('list.actions.details.modal.fields.resourceName')}
+                >
                   <p className="font-mono text-xs">{model.metadata.name}</p>
-                </div>
+                </DetailsField>
                 {model.status?.status && (
-                  <div>
-                    <p className="font-semibold text-foreground">
-                      {t('list.actions.details.modal.fields.status')}
-                    </p>
+                  <DetailsField
+                    label={t('list.actions.details.modal.fields.status')}
+                  >
                     <Chip
                       size="sm"
                       color={
@@ -99,17 +113,23 @@ const ModelDetailsModal = ({ model, isOpen, onOpenChange }: Props) => {
                     >
                       {model.status.status}
                     </Chip>
-                  </div>
+                  </DetailsField>
                 )}
+                <TrainingProvenanceFields
+                  hyperparameters={hyperparameters}
+                  datasets={datasets}
+                  labels={provenanceLabels}
+                />
               </div>
 
               {conditions.length > 0 && (
-                <div>
-                  <p className="font-semibold text-foreground mb-2">
-                    {t('list.actions.details.modal.fields.conditions')}
-                  </p>
-                  <AIMConditionsList conditions={conditions} />
-                </div>
+                <DetailsField
+                  label={t('list.actions.details.modal.fields.conditions')}
+                >
+                  <div className="mt-2">
+                    <AIMConditionsList conditions={conditions} />
+                  </div>
+                </DetailsField>
               )}
             </div>
           ) : (

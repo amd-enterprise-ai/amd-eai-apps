@@ -11,3 +11,4 @@ import os
 # ============================================================================
 MAX_FILE_SIZE_MB = int(os.getenv("MAX_FILE_SIZE_MB", "100"))
 MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024  # Convert MB to bytes
+MAX_DATASET_NAME_LENGTH = 1024

@@ -112,7 +112,7 @@ Importing a custom model with runtime profile settings persists them
     ...                engine-arguments and environment-variables YAML and onboarding must persist
     ...                those values on the model, so a later deploy runs with them. Verified through
     ...                the API to prove the wizard wrote them to the backend, not just the form.
-    [Tags]    ui    models    custom-models    import    profile
+    [Tags]    ui    models    custom-models    import    profile    needs-aim-images
 
     Given a ready project with user access exists
     And user is logged in
@@ -130,10 +130,14 @@ Importing a custom model with runtime profile settings persists them
 Importing a custom model with a non-default precision persists it
     [Documentation]    Step 3 of the import wizard lets the user pick a precision. Because the
     ...                AIMModel CRD prunes spec.profiles.overrides.precision, a non-default
-    ...                choice (FP8) must be preserved on a durable annotation so a later edit
-    ...                and deploy honour it. Verified through the API to prove the wizard wrote
-    ...                the selection to the backend, not just the form.
-    [Tags]    ui    models    custom-models    import    profile
+    ...                choice must be preserved on a durable annotation so a later edit and
+    ...                deploy honour it. The user picks a non-default precision the base
+    ...                template offers, so the scenario has a premise only where the template
+    ...                offers more than one (a single-precision template is valid and reports
+    ...                the test as not applicable). Verified through the API to prove the wizard
+    ...                wrote the selection to the backend, not just the form.
+    [Tags]    ui    models    custom-models    import    profile    needs-aim-images
+    ...    requires-second-runtime-precision
 
     Given a ready project with user access exists
     And user is logged in
@@ -143,15 +147,15 @@ Importing a custom model with a non-default precision persists it
     And user enters source "${CUSTOM_MODEL_IMPORT_PREVIEW_SOURCE}" in the import wizard
     And user attempts to advance from the source step
     And user advances to the runtime profile step
-    When user selects runtime profile precision "fp8"
+    When user selects a non-default runtime profile precision the wizard offers
     And user saves the runtime profile and starts onboarding
-    Then the onboarded model should use precision "fp8"
+    Then the onboarded model should use the chosen precision
 
 Importing a custom model on a runtime combination the wizard offers succeeds
     [Documentation]    The wizard offers only runtime choices the base supports, so a user can
     ...                pick a combination the model actually runs and onboarding is accepted,
     ...                rather than being left with a submit that fails on an unsupported choice.
-    [Tags]    ui    models    custom-models    import    profile
+    [Tags]    ui    models    custom-models    import    profile    needs-aim-images
 
     Given a ready project with user access exists
     And user is logged in
@@ -168,7 +172,7 @@ Runtime profile image picker lists base families and latest tags first
     [Documentation]    The import wizard runtime profile should offer discovered
     ...                (non-automatic) image families and default the version field to
     ...                the newest option for the selected family.
-    [Tags]    ui    models    custom-models    import    profile
+    [Tags]    ui    models    custom-models    import    profile    needs-aim-images
 
     Given a ready project with user access exists
     And user is logged in
@@ -310,7 +314,7 @@ Completing the import wizard onboards the model and shows it in the list
     ...                see the model card appear on the Custom Models tab in Ready state,
     ...                confirming the onboard API accepted the request and the list page
     ...                reflects the new model.
-    [Tags]    ui    models    custom-models    import    smoke
+    [Tags]    ui    models    custom-models    import    smoke    needs-aim-images
 
     Given a ready project with user access exists
     And user is logged in

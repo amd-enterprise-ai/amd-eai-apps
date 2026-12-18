@@ -80,13 +80,16 @@ vi.mock('@amdenterpriseai/layouts', () => ({
   AppLayout: ({
     children,
     pageBreadcrumb,
+    documentationHref,
   }: {
     children: React.ReactNode;
     pageBreadcrumb?: PageBreadcrumbs;
+    documentationHref?: string;
   }) => (
     <div
       data-testid="app-layout"
       data-breadcrumb-count={pageBreadcrumb?.length || 0}
+      data-documentation-href={documentationHref}
     >
       {children}
     </div>
@@ -240,6 +243,17 @@ describe('App Component', () => {
       expect(screen.getByTestId('session-provider')).toHaveAttribute(
         'data-session',
         'authenticated',
+      );
+    });
+  });
+
+  describe('Documentation link', () => {
+    it('should point AppLayout at the Resource Manager docs index', () => {
+      render(<App {...baseAppProps} />);
+
+      expect(screen.getByTestId('app-layout')).toHaveAttribute(
+        'data-documentation-href',
+        'https://enterprise-ai.docs.amd.com/en/latest/resource-manager/overview.html',
       );
     });
   });

@@ -1,0 +1,7 @@
+{
+  "logs -n aiwb -l app=aiwb-api --all-containers --prefix --since=30m --tail=10000 --max-log-requests=20": [
+    0,
+    "",
+    ""
+  ]
+}

@@ -20,6 +20,7 @@ from kubernetes_asyncio.client import ApiException
 from loguru import logger
 from minio.error import S3Error
 from pydantic import ValidationError
+from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 from api_common.exceptions import (
     ConflictException,
@@ -38,6 +39,7 @@ from ..aims.constants import (
     AIM_API_GROUP,
     AIM_API_VERSION,
     AIM_PROFILE_SET_RESOURCE,
+    AIM_PROFILE_SOURCE_MODEL_LABEL,
     PROFILE_ORIGIN_AIWB,
     PROFILE_ORIGIN_LABEL,
 )
@@ -55,6 +57,7 @@ from ..aims.crds import (
     ProfileSelector,
     ProfileSelectorModelRef,
 )
+from ..aims.enums import ResolutionScope
 from ..aims.utils import (
     classify_default_profile_set,
     effective_profile_for_set,
@@ -69,6 +72,7 @@ from ..config import SUBMITTER_ANNOTATION
 from ..dispatch.crds import K8sMetadata
 from ..dispatch.kube_client import KubernetesClient
 from ..dispatch.utils import sanitize_label_value
+from ..inference.enums import InferenceCapability
 from ..minio.client import MinioClient, map_s3_error_to_domain_exception
 from ..minio.config import MINIO_BUCKET, MINIO_URL
 from ..models.utils import (
@@ -85,13 +89,17 @@ from ..workloads.constants import (
     DISPLAY_NAME_ANNOTATION,
     MODEL_NAME_LABEL,
     MODEL_SOURCE_TYPE_LABEL,
+    WORKLOAD_ID_LABEL,
+    WORKLOAD_TYPE_LABEL,
 )
 from ..workloads.enums import ModelSourceType
 from .asr import (
-    ASR_IDENTITY_AXES,
     apply_asr_preset,
     is_asr_source,
     is_audio_capable_base_image,
+    onboard_capability,
+    recorded_capability,
+    stored_capability,
 )
 from .constants import (
     AIM_BASE_MODEL_NAME,
@@ -99,9 +107,14 @@ from .constants import (
     AIM_PROFILE_POLL_INTERVAL_SECONDS,
     AIM_PROFILE_WAIT_TIMEOUT_SECONDS,
     CANONICAL_REPO_ID_ANNOTATION,
+    CAPABILITY_ANNOTATION,
     COMPONENT_ID_ANNOTATION,
     DEFAULT_AIM_DEPLOYMENT_IMAGE_REF,
     DEFAULT_PROFILE_ALIAS,
+    HF_CONNECT_ATTEMPTS,
+    HF_CONNECT_RETRY_ERRORS,
+    HF_CONNECT_RETRY_MAX_WAIT_SECONDS,
+    HF_CONNECT_RETRY_WAIT_SECONDS,
     HF_MAX_RESPONSE_BYTES,
     HF_REQUEST_TIMEOUT,
     IMPORT_ERROR_ANNOTATION,
@@ -252,20 +265,32 @@ async def _get_hf_token(kube_client: KubernetesClient, namespace: str, secret_na
     return token
 
 
+@retry(
+    retry=retry_if_exception_type(HF_CONNECT_RETRY_ERRORS),
+    wait=wait_exponential(multiplier=HF_CONNECT_RETRY_WAIT_SECONDS, max=HF_CONNECT_RETRY_MAX_WAIT_SECONDS),
+    stop=stop_after_attempt(HF_CONNECT_ATTEMPTS),
+    reraise=True,
+)
+async def _stream_hub_response(repo_id: str, url: str, params: dict, headers: dict) -> tuple[int, bytes]:
+    # A failure to connect means the GET never reached the Hub, so retrying it is safe and turns
+    # a momentary network blip into a slower answer instead of a 502 to the user.
+    async with httpx.AsyncClient(timeout=HF_REQUEST_TIMEOUT) as client:
+        async with client.stream("GET", url, params=params, headers=headers) as response:
+            chunks: list[bytes] = []
+            size = 0
+            async for chunk in response.aiter_bytes():
+                size += len(chunk)
+                if size > HF_MAX_RESPONSE_BYTES:
+                    raise ExternalServiceError(
+                        f"Hugging Face Hub response for '{repo_id}' exceeded {HF_MAX_RESPONSE_BYTES} bytes."
+                    )
+                chunks.append(chunk)
+            return response.status_code, b"".join(chunks)
+
+
 async def _get_hub_response(repo_id: str, url: str, params: dict, headers: dict) -> tuple[int, bytes]:
     try:
-        async with httpx.AsyncClient(timeout=HF_REQUEST_TIMEOUT) as client:
-            async with client.stream("GET", url, params=params, headers=headers) as response:
-                chunks: list[bytes] = []
-                size = 0
-                async for chunk in response.aiter_bytes():
-                    size += len(chunk)
-                    if size > HF_MAX_RESPONSE_BYTES:
-                        raise ExternalServiceError(
-                            f"Hugging Face Hub response for '{repo_id}' exceeded {HF_MAX_RESPONSE_BYTES} bytes."
-                        )
-                    chunks.append(chunk)
-                return response.status_code, b"".join(chunks)
+        return await _stream_hub_response(repo_id, url, params, headers)
     except httpx.TimeoutException as e:
         raise ExternalServiceError(f"Timed out contacting Hugging Face Hub for '{repo_id}'") from e
     except httpx.RequestError as e:
@@ -376,14 +401,137 @@ async def _resolve_cluster_scoped_base_model_name(kube_client: KubernetesClient,
     return sorted(matches)[0]
 
 
-def _selected_base_image_conflict(namespace: str, model_name: str, current_image_ref: str, image_ref: str) -> None:
+def _selected_base_image_conflict(
+    namespace: str, model_name: str, current_image_ref: str, image_ref: str, blocker: str
+) -> None:
     raise ConflictException(
         f"Base model '{model_name}' in project '{namespace}' already uses image "
         f"'{current_image_ref}', which conflicts with requested image '{image_ref}'. "
-        "Keep the existing runtime tag, or onboard in a project that does not already "
-        "provision this family. To change only this model's container image without "
+        f"{blocker} Keep the existing runtime tag, or onboard in a project that does not "
+        "already provision this family. To change only this model's container image without "
         "repointing the shared family, update the model instead of re-onboarding."
     )
+
+
+def _selector_may_derive_from(selector: ProfileSelector | None, base_model_name: str) -> bool:
+    """Whether a profile ``selector`` may match profiles of the namespace base ``base_model_name``.
+
+    Only an explicitly cluster-scoped reference is ruled out: ``Auto``, which
+    fine-tuned models use, resolves namespace-first, so a same-named namespace
+    model is the one it derives from. A selector that filters profiles without
+    naming a source model at all can match this base's profiles too, so it counts.
+    """
+    if selector is None:
+        return False
+    model_ref = selector.model_ref
+    if model_ref is None or not model_ref.name:
+        return bool(selector.model_dump(exclude_none=True, exclude={"model_ref"}))
+    return model_ref.scope != "Cluster" and model_ref.name == base_model_name
+
+
+def _model_may_derive_from(model: AIMModelResource, base_model_name: str) -> bool:
+    profiles = model.spec.profiles
+    return _selector_may_derive_from(profiles.derived_from.selector if profiles else None, base_model_name)
+
+
+def _is_orphaned_profile_set(profile_set: AIMProfileSetResource, models: list[AIMModelResource]) -> bool:
+    """Whether every owner of ``profile_set`` is a deleted AIMModel, leaving the set to garbage collection.
+
+    Deleting a custom model removes its sets in the background, so they outlive it
+    briefly. Counting them would refuse an import made right after the last model
+    was deleted. Garbage collection keeps a set while any owner remains, and only
+    AIMModel owners can be checked against the listing, so a set with no owners or
+    with an owner of another kind is never treated as orphaned.
+    """
+    owners = profile_set.metadata.owner_references
+    if not owners or any(ref.get("kind") != _AIM_MODEL_KIND for ref in owners):
+        return False
+    live_uids = {m.metadata.uid for m in models if m.metadata.uid}
+    live_names = {m.metadata.name for m in models}
+    return not any(ref.get("uid") in live_uids if ref.get("uid") else ref.get("name") in live_names for ref in owners)
+
+
+# Labels that identify a model rather than a bare base. The base AIWB provisions carries none of them.
+_MODEL_IDENTITY_LABELS = (MODEL_SOURCE_TYPE_LABEL, WORKLOAD_TYPE_LABEL, WORKLOAD_ID_LABEL)
+
+
+def _is_plain_base_model(model: AIMModelResource) -> bool:
+    """Whether ``model`` is a bare base-image AIMModel rather than another model sharing its name.
+
+    Only a plain base may be repointed to another tag. A model carrying a
+    profiles derivation, weights, a custom section, its own ``aimId`` or a
+    label naming it as a custom import or a workload's output (such as a
+    fine-tuned model in the legacy flat shape) belongs to someone else.
+    """
+    spec = model.spec
+    labels = model.metadata.labels or {}
+    return (
+        spec.profiles is None
+        and not spec.model_sources
+        and spec.custom is None
+        and not spec.aim_id
+        and not any(label in labels for label in _MODEL_IDENTITY_LABELS)
+    )
+
+
+def _serves_namespace_model(service: AIMServiceResource) -> bool:
+    """Whether ``service`` may serve the namespace AIMModel its ``spec.model.name`` names.
+
+    A same-named AIMClusterModel can take that name too; a service the engine
+    resolved to cluster scope serves that one instead. Unresolved services count.
+    """
+    resolved = service.status.resolved_model
+    return resolved is None or resolved.scope != ResolutionScope.CLUSTER
+
+
+async def _base_model_repoint_blocker(
+    kube_client: KubernetesClient, namespace: str, base_model: AIMModelResource
+) -> str | None:
+    """Why ``base_model`` cannot move to another image tag, or ``None`` when nothing uses it.
+
+    A base nothing uses can move to another image tag of its family, since no
+    model's derived profiles would change underneath it. Every model in the
+    namespace is checked, not only custom imports, because anything else can
+    derive from the base too. Profile sets are checked separately: a named set
+    keeps the base it was created against when its model is re-onboarded onto
+    another family. The listings raise rather than skip a resource they cannot
+    parse, so an unreadable one blocks the repoint instead of reading as unused.
+    """
+    if not _is_plain_base_model(base_model):
+        return f"'{base_model.metadata.name}' is not a base-image model, so it cannot be repointed."
+    base_model_name = base_model.metadata.name
+    try:
+        models, profile_sets, serving = await asyncio.gather(
+            aims_gateway.list_aim_models(kube_client, namespace, strict=True),
+            aims_gateway.list_aim_profile_sets_for_model(kube_client, namespace, strict=True),
+            aims_gateway.list_aim_services_for_model(kube_client, namespace, base_model_name),
+        )
+    except ApiException as e:
+        raise ExternalServiceError(
+            f"Failed to check whether base model '{base_model_name}' in project '{namespace}' is in use: {e.reason}"
+        ) from e
+    except InconsistentStateException as e:
+        raise InconsistentStateException(
+            f"{e.message} Whether base model '{base_model_name}' is still in use cannot be determined, so it "
+            "is not repointed to another tag. Keep the existing runtime tag, or ask a cluster administrator "
+            "to repair or remove the unreadable model."
+        ) from e
+    dependents = sorted(m.metadata.name for m in models if _model_may_derive_from(m, base_model_name))
+    if dependents:
+        return f"Models {', '.join(dependents)} are built on it; deleting them frees the tag."
+    dependent_sets = sorted(
+        s.metadata.name
+        for s in profile_sets
+        if _selector_may_derive_from(s.spec.selector, base_model_name) and not _is_orphaned_profile_set(s, models)
+    )
+    if dependent_sets:
+        return (
+            f"Profile sets {', '.join(dependent_sets)} derive from it; deleting them, or the models they "
+            "belong to, frees the tag."
+        )
+    if any(_serves_namespace_model(s) for s in serving):
+        return "A deployment serves it directly; deleting that deployment frees the tag."
+    return None
 
 
 async def ensure_namespace_aim_base_model(
@@ -397,43 +545,74 @@ async def ensure_namespace_aim_base_model(
     When ``image_ref`` is not supplied, the base image is resolved from the
     cluster's detected accelerators rather than a static default.
 
+    A selected ``image_ref`` whose tag differs from the existing base is a
+    conflict while any model derives from that base or a deployment serves
+    it, since repointing it would change their runtime too, and whenever the
+    same-named model is not a bare base. A base nothing uses, such as one left
+    behind after its last custom model was deleted, is repointed to the selected tag.
+
     When the configured base-model scope is not ``Namespace``, this still
     derives the family from a selected ``image_ref`` by matching an existing
     cluster-scoped AIMClusterModel (without creating or patching a namespaced
     AIMModel).
     """
+    model_name, _ = await _ensure_namespace_aim_base_model(kube_client, namespace, image_ref, model_name)
+    return model_name
+
+
+async def _ensure_namespace_aim_base_model(
+    kube_client: KubernetesClient,
+    namespace: str,
+    image_ref: str | None,
+    model_name: str | None,
+) -> tuple[str, bool]:
+    """``ensure_namespace_aim_base_model``, also reporting whether this call repointed the base's image."""
     image_ref_was_selected = image_ref is not None
     if image_ref is None:
         if AIM_BASE_MODEL_SCOPE != "Namespace":
-            return AIM_BASE_MODEL_NAME
+            return AIM_BASE_MODEL_NAME, False
         image_refs = await get_cluster_base_image_refs(kube_client)
         image_ref = (
             DEFAULT_AIM_DEPLOYMENT_IMAGE_REF if DEFAULT_AIM_DEPLOYMENT_IMAGE_REF in image_refs else image_refs[0]
         )
     if AIM_BASE_MODEL_SCOPE != "Namespace":
-        return await _resolve_cluster_scoped_base_model_name(kube_client, image_ref)
+        return await _resolve_cluster_scoped_base_model_name(kube_client, image_ref), False
 
     if model_name is None:
         model_name = _base_model_name_from_image_ref(image_ref, fallback=not image_ref_was_selected)
     _require_valid_base_model_name(model_name, image_ref)
 
-    existing = await aims_gateway.get_aim_model(kube_client, namespace, model_name)
-    if existing is not None:
+    try:
+        found = await aims_gateway.get_aim_model_with_resource_version(kube_client, namespace, model_name)
+    except ApiException as e:
+        raise ExternalServiceError(
+            f"Failed to read base model '{model_name}' in project '{namespace}': {e.reason}"
+        ) from e
+    if found is not None:
+        existing, resource_version = found
         current_image_ref = (existing.spec.image or "").strip()
         if not _image_refs_match(current_image_ref, image_ref):
             if image_ref_was_selected:
-                _selected_base_image_conflict(namespace, model_name, current_image_ref, image_ref)
+                blocker = await _base_model_repoint_blocker(kube_client, namespace, existing)
+                if blocker is not None:
+                    _selected_base_image_conflict(namespace, model_name, current_image_ref, image_ref, blocker)
+            # Conditional on the version the usage check read, so of two imports repointing the
+            # same base concurrently only the first wins and the other gets a retryable 409. An
+            # import that resolved the base on its old tag is caught after it creates its model,
+            # by _require_base_model_on_image.
             await aims_gateway.patch_aim_model(
                 kube_client,
                 namespace,
                 model_name,
                 {"spec": {"image": image_ref}},
+                resource_version=resource_version,
             )
             logger.info(
                 f"Re-pointed base-image AIMModel {model_name} in namespace {namespace} "
                 f"from {current_image_ref!r} to {image_ref!r}"
             )
-        return model_name
+            return model_name, True
+        return model_name, False
 
     manifest = _build_aim_base_model_manifest(namespace=namespace, image_ref=image_ref, model_name=model_name)
     try:
@@ -445,9 +624,15 @@ async def ensure_namespace_aim_base_model(
             raise
         current_image_ref = (raced.spec.image or "").strip()
         if image_ref_was_selected and not _image_refs_match(current_image_ref, image_ref):
-            _selected_base_image_conflict(namespace, model_name, current_image_ref, image_ref)
+            _selected_base_image_conflict(
+                namespace,
+                model_name,
+                current_image_ref,
+                image_ref,
+                "A concurrent onboard provisioned it with that image first.",
+            )
         logger.debug(f"Base-image AIMModel {model_name} already exists in namespace {namespace} after create race")
-    return model_name
+    return model_name, False
 
 
 # Keys in spec.profiles.overrides that the onboard/edit flow owns and stamps
@@ -464,6 +649,64 @@ _OVERRIDES_RESERVED_KEYS = (
     "image",
     "model_sources",
     "modelSources",
+)
+
+# The client-authorable fields of the ``overrides`` schema the AIMModel and
+# AIMProfileSet CRDs share (aim-engine config/crd/bases/aim.eai.amd.com_aimmodels.yaml),
+# minus the reserved keys above. No other customProfile key has a field there:
+# precision, metric and type exist only on ``derivedFrom.selector`` and the
+# derived profiles take them from the base profiles (the onboard-chosen precision
+# is kept on MODEL_PRECISION_ANNOTATION), and fields such as acceleratorType and
+# engine exist only on the AIMProfile — an edit merges them onto the live AIMProfile
+# through _runtime_override_fields.
+_OVERRIDES_CUSTOM_PROFILE_KEYS = frozenset(
+    {
+        "acceleratorCount",
+        "acceleratorModel",
+        "acceleratorPartitioningMode",
+        "acceleratorVendor",
+        "containerEnv",
+        "engineArgs",
+        "engineEnv",
+        "features",
+        "profileId",
+    }
+)
+
+
+# The fields of the AIMProfile v1alpha2 ``spec`` (aim-engine
+# config/crd/bases/aim.eai.amd.com_aimprofiles.yaml). An edit merges customProfile
+# keys onto the live AIMProfile, and a key outside this schema (such as the wizard's
+# imageFamilyId) would fail admission after the AIMModel was already patched.
+_AIM_PROFILE_SPEC_KEYS = frozenset(
+    {
+        "acceleratorCount",
+        "acceleratorModel",
+        "acceleratorPartitioningMode",
+        "acceleratorType",
+        "acceleratorVendor",
+        "aimId",
+        "autoSelectionPolicy",
+        "caching",
+        "containerEnv",
+        "engine",
+        "engineArgs",
+        "engineEnv",
+        "features",
+        "image",
+        "imagePullSecrets",
+        "manualSelectionOnly",
+        "metric",
+        "modelId",
+        "modelSources",
+        "precision",
+        "primary",
+        "profileId",
+        "resources",
+        "serviceAccountName",
+        "type",
+        "variant",
+    }
 )
 
 
@@ -486,17 +729,16 @@ def build_overrides_payload(
 ) -> dict[str, Any]:
     """Compose a ``spec.profiles.overrides`` payload from opaque customProfile fields plus the authoritative identity, image, and weights.
 
-    Client ``customProfile`` keys pass through verbatim (aim-engine validates
-    shape at admission); the reserved identity/image/weights keys are always
-    stamped by the server in their camelCase CRD spelling so the result is
-    applyable both through ``ProfileOverrides.model_validate`` (onboard) and as
-    a raw JSON merge-patch body (edit). ``null`` values inside ``customProfile``
-    are preserved so a merge-patch edit can delete (reset) an overridden field.
+    Only the ``customProfile`` keys the overrides schema has carry over, with
+    their values unvalidated (aim-engine validates shape at admission); any other
+    key is dropped. The reserved identity/image/weights keys are always stamped by
+    the server in their camelCase CRD spelling so the result is applyable both
+    through ``ProfileOverrides.model_validate`` (onboard) and as a raw JSON
+    merge-patch body (edit). ``null`` values inside ``customProfile`` are
+    preserved so a merge-patch edit can delete (reset) an overridden field.
     """
-    custom_profile = _normalize_engine_env(custom_profile)
-    payload: dict[str, Any] = dict(custom_profile) if custom_profile else {}
-    for reserved_key in _OVERRIDES_RESERVED_KEYS:
-        payload.pop(reserved_key, None)
+    custom_profile = _normalize_engine_env(custom_profile) or {}
+    payload = {key: value for key, value in custom_profile.items() if key in _OVERRIDES_CUSTOM_PROFILE_KEYS}
     model_source_identity = ""
     if model_sources:
         source_model_id = model_sources[0].get("modelId")
@@ -518,18 +760,24 @@ def build_overrides_payload(
 
 
 def _runtime_override_fields(custom_profile: dict[str, Any] | None) -> dict[str, Any]:
-    """Return only the opaque runtime knobs from a customProfile, dropping the server-owned identity/image/weights keys.
+    """Return only the runtime knobs from a customProfile that ``AIMProfile.spec`` has.
 
     The live AIMProfile derives identity, image, and weights from the AIMModel,
     so an edit must merge only the runtime tuning fields (engine, engineArgs,
-    precision, etc.) onto ``AIMProfile.spec`` — never the reserved keys, which
-    would clobber aim-engine-derived values. ``null`` values are preserved so a
-    merge-patch can reset a field.
+    precision, etc.) onto ``AIMProfile.spec``: never the reserved keys, which
+    would clobber aim-engine-derived values, and never a key the AIMProfile schema
+    lacks (such as the wizard's imageFamilyId), which would fail admission after the
+    AIMModel patch already landed. ``null`` values are preserved so a merge-patch
+    can reset a field.
     """
     if not custom_profile:
         return {}
     normalized = _normalize_engine_env(custom_profile) or {}
-    return {key: value for key, value in normalized.items() if key not in _OVERRIDES_RESERVED_KEYS}
+    return {
+        key: value
+        for key, value in normalized.items()
+        if key in _AIM_PROFILE_SPEC_KEYS and key not in _OVERRIDES_RESERVED_KEYS
+    }
 
 
 # Runtime knobs persisted as maps under ``spec.profiles.overrides``. A JSON
@@ -585,6 +833,7 @@ def _build_custom_aim_model_manifest(
     component_id: str,
     base_model_name: str = AIM_BASE_MODEL_NAME,
     model_source_env: list[AIMModelSourceEnvVar] | None = None,
+    capability: InferenceCapability | None = None,
 ) -> dict:
     """Build a profiles-only v1alpha2 AIMModel manifest with image-family base derivation and stamped repo/image/weights/customProfile overrides."""
     display_label_value = sanitize_label_value(source.display_name)
@@ -608,6 +857,12 @@ def _build_custom_aim_model_manifest(
         SOURCE_DESCRIPTION_ANNOTATION: source.description,
         SOURCE_TAGS_ANNOTATION: json.dumps(source.tags),
     }
+    # Onboarding passes the capability it decided with the runtime. A copy keeps
+    # its source's runtime, so it passes the source's stored capability; a source
+    # onboarded before capabilities were recorded has none, and its copy stays
+    # without one so both keep classifying from their tags at read time.
+    if capability is not None:
+        annotations[CAPABILITY_ANNOTATION] = capability
 
     # Precision is pruned from overrides; store it.
     precision = (source.custom_profile or {}).get("precision")
@@ -1226,6 +1481,41 @@ def _to_custom_model_response(
         status=cr.status,
         profiles=profiles,
         phase=composed_status,
+        capability=recorded_capability(cr.metadata.annotations or {}),
+    )
+
+
+async def _require_base_model_on_image(
+    kube_client: KubernetesClient,
+    namespace: str,
+    base_model_name: str,
+    image_ref: str | None,
+) -> None:
+    """Refuse a just-created custom model whose base moved to another image while it was being created.
+
+    The base only counts as in use once the custom model exists, so a concurrent import
+    on another tag can repoint it in between. Kept, the new model would derive its
+    runtime from a tag it was not imported with.
+    """
+    if AIM_BASE_MODEL_SCOPE != "Namespace" or not image_ref:
+        return
+    try:
+        base = await aims_gateway.get_aim_model(kube_client, namespace, base_model_name)
+    except ApiException as e:
+        raise ExternalServiceError(
+            f"Failed to confirm that base model '{base_model_name}' in project '{namespace}' still uses "
+            f"image '{image_ref}': {e.reason}"
+        ) from e
+    if base is None:
+        return
+    current_image_ref = (base.spec.image or "").strip()
+    if _image_refs_match(current_image_ref, image_ref):
+        return
+    raise ConflictException(
+        f"Base model '{base_model_name}' in project '{namespace}' was moved to image "
+        f"'{current_image_ref}' by a concurrent onboard while this model was being created "
+        f"for '{image_ref}'. Onboard again with the base's current tag, or once the other "
+        "onboard's models are deleted."
     )
 
 
@@ -1240,6 +1530,7 @@ async def _create_new_custom_model_from_onboard_request(
     source_uri: str | None = None,
     base_model_name: str = AIM_BASE_MODEL_NAME,
     model_source_env: list[AIMModelSourceEnvVar] | None = None,
+    capability: InferenceCapability | None = None,
 ) -> str:
     """Create a new custom AIMModel from an onboarding payload and sync manifest."""
     slug = slugify(request.display_name)[:_RESOURCE_NAME_SLUG_MAX_LENGTH] or "custom-model"
@@ -1258,28 +1549,34 @@ async def _create_new_custom_model_from_onboard_request(
         component_id=str(uuid4()),
         base_model_name=base_model_name,
         model_source_env=model_source_env,
+        capability=capability,
     )
 
     await aims_gateway.create_aim_model(kube_client, namespace, manifest)
     object_key = get_custom_model_manifest_path(namespace, resource_name)
     try:
+        await _require_base_model_on_image(kube_client, namespace, base_model_name, request.image)
         await _sync_manifest_to_s3(minio_client, object_key, manifest)
-    except Exception as s3_error:
+    except Exception as error:
         # S3 is a hard precondition for finalize_aim_profile_for_onboarded_model, so
         # a CR without its manifest would cause finalization to fail. Roll back the
         # CR so the caller can retry cleanly from a known-good state.
         logger.warning(
-            f"Created AIMModel {resource_name} in {namespace} but S3 manifest sync failed; "
-            f"rolling back CR so the operation is safe to retry. Error: {s3_error}"
+            f"Created AIMModel {resource_name} in {namespace} but could not complete the onboard; "
+            f"rolling back CR so the operation is safe to retry. Error: {error}"
         )
         try:
             await aims_gateway.delete_aim_model(kube_client, namespace, resource_name)
         except Exception as rollback_error:
             logger.warning(
-                f"Failed to roll back AIMModel {resource_name} after S3 sync failure; "
-                f"the CR exists without an S3 manifest and will need manual cleanup. "
-                f"Error: {rollback_error}"
+                f"Failed to roll back AIMModel {resource_name}; the CR exists without an S3 manifest "
+                f"and will need manual cleanup. Error: {rollback_error}"
             )
+            if isinstance(error, ConflictException | ExternalServiceError):
+                raise type(error)(
+                    f"{error.message} Removing the model this request created, '{resource_name}', "
+                    "also failed; delete it before onboarding again."
+                ) from error
         raise
 
     return resource_name
@@ -1655,9 +1952,11 @@ _RESOURCE_NAME_SEPARATOR_COUNT = 2
 _MIN_PROFILE_SLUG_LENGTH = 1
 
 
-# Typed narrowing axes composed into BOTH the AIMProfileSet selector and its
-# overrides. Composing from one source per axis is what stops the accelerator
-# count from disagreeing with the derived profile's tensor-parallel-size.
+# Typed narrowing axes. All four narrow the AIMProfileSet selector; only accelerator
+# model and count also go into its overrides (_override_axes), since the overrides
+# schema has no precision or metric. Composing both from one source per axis is
+# what stops the accelerator count from disagreeing with the derived profile's
+# tensor-parallel-size.
 def _narrowing_axes(request: CustomProfileCreateRequest) -> dict[str, Any]:
     return {
         "acceleratorModel": request.accelerator_model,
@@ -1679,6 +1978,16 @@ def _narrowing_axes_from_profile(profile: AIMProfileResource) -> dict[str, Any]:
 
 
 _NARROWING_AXIS_KEYS = ("acceleratorModel", "acceleratorCount", "precision", "metric")
+
+
+def _override_axes(axes: dict[str, Any]) -> dict[str, Any]:
+    """The narrowing axes the overrides schema has (accelerator model and count).
+
+    All four axes narrow ``selector``/``derivedFrom.selector``, but the AIMModel and
+    AIMProfileSet overrides schemas have no ``precision`` or ``metric``; the derived
+    profile carries those from the base profile the selector picks.
+    """
+    return {key: value for key, value in axes.items() if key in _OVERRIDES_CUSTOM_PROFILE_KEYS}
 
 
 def _submitted_narrowing_axes(custom_profile: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -1889,8 +2198,15 @@ def _assert_unique_profile_display_name(
             )
 
 
-def _require_base_derivation(model: AIMModelResource, namespace: str) -> None:
-    """Reject a model whose derivation cannot be narrowed into a new AIMProfileSet.
+def _derivation_base_model_name(model: AIMModelResource) -> str:
+    """The base-image model the custom model derives its profiles from, or "" when unset."""
+    profiles = model.spec.profiles
+    selector = profiles.derived_from.selector if profiles else None
+    return selector.model_ref.name if selector and selector.model_ref else ""
+
+
+def _require_base_derivation(model: AIMModelResource, namespace: str) -> str:
+    """Return the model's base-image model name, rejecting a derivation that cannot be narrowed.
 
     A new set copies the model's base derivation — ``role`` plus the base-image
     ``modelRef`` — and narrows it with the request's axes. Without that pair the
@@ -1900,7 +2216,7 @@ def _require_base_derivation(model: AIMModelResource, namespace: str) -> None:
     """
     profiles = model.spec.profiles
     selector = profiles.derived_from.selector if profiles else None
-    model_ref_name = selector.model_ref.name if selector and selector.model_ref else ""
+    model_ref_name = _derivation_base_model_name(model)
     if selector is None or not selector.role or not model_ref_name:
         raise ValidationException(
             message=(
@@ -1909,6 +2225,7 @@ def _require_base_derivation(model: AIMModelResource, namespace: str) -> None:
                 "model to restore the derivation before adding profiles."
             )
         )
+    return model_ref_name
 
 
 def _build_custom_profile_set_manifest(
@@ -1922,9 +2239,11 @@ def _build_custom_profile_set_manifest(
     """Compose an AIWB-authored AIMProfileSet that mirrors the model's derivation, narrowed to one base profile.
 
     The selector reuses the model's base derivation (role + base-image modelRef)
-    and adds the typed axes; the overrides copy the model's identity and weights
-    (so the profile is self-contained) and stamp the same typed axes plus the
-    opaque customProfile. A non-controller ownerReference to the AIMModel makes the
+    and adds all four typed axes; the overrides copy the model's identity and
+    weights (so the profile is self-contained) and stamp only the accelerator
+    model and count, plus the customProfile fields the overrides schema has.
+    ``precision`` and ``metric`` stay on the selector: the overrides schema has
+    neither, and the derived profile carries them from its base profile. A non-controller ownerReference to the AIMModel makes the
     set cascade on model delete; the engine's Default holds the single permitted
     controller owner on its own set.
     """
@@ -1938,7 +2257,7 @@ def _build_custom_profile_set_manifest(
         image=request.image,
         model_sources=_existing_model_source_dicts_for_profile_patch(model),
     )
-    overrides_payload.update(_narrowing_axes(request))
+    overrides_payload.update(_override_axes(_narrowing_axes(request)))
 
     spec: dict[str, Any] = {"selector": selector, "overrides": overrides_payload}
     if profiles and profiles.version_policy:
@@ -2002,12 +2321,12 @@ async def create_custom_model_profile(
 
     _assert_unique_profile_display_name(profile_sets, request.display_name, namespace=namespace, model_name=model_name)
 
-    _require_base_derivation(cr, namespace)
+    base_model_name = _require_base_derivation(cr, namespace)
 
     # strict=True so a real Kubernetes failure surfaces as a 502 rather than an
     # empty list that _resolve_single_base_profile would misread as a 400
     # ("zero base profiles"), which the endpoint's contract documents as 502.
-    base_profiles = await list_base_role_profiles(kube_client, namespace, strict=True)
+    base_profiles = await list_base_role_profiles(kube_client, namespace, model_name=base_model_name, strict=True)
     _resolve_single_base_profile(base_profiles, request)
 
     # Classify the Default before mutating the cluster: an inconsistent model
@@ -2135,17 +2454,19 @@ async def _compose_profile_config_patch(
     """Compose the AIMProfileSet ``spec`` patch for a configuration edit.
 
     Rebuilds selector and overrides from one axis set so the accelerator count
-    cannot drift apart from the derived profile's tensor-parallel-size. The axes
+    cannot drift apart from the derived profile's tensor-parallel-size. The
+    selector takes all four axes; the overrides take only accelerator model and
+    count, since the overrides schema has no ``precision`` or ``metric``. The axes
     must still resolve to exactly one base profile (else 400); weights and
     identity are carried verbatim from the parent model so the profile stays
     self-contained. Opaque overrides use merge-patch semantics: an omitted key is
     left unchanged, and a dropped ``engineArgs``/``engineEnv`` map key is
     tombstoned so it is actually deleted.
     """
-    _require_base_derivation(model, namespace)
+    base_model_name = _require_base_derivation(model, namespace)
     effective_axes = _effective_narrowing_axes(target, request)
 
-    base_profiles = await list_base_role_profiles(kube_client, namespace, strict=True)
+    base_profiles = await list_base_role_profiles(kube_client, namespace, model_name=base_model_name, strict=True)
     _assert_single_base_profile(base_profiles, effective_axes)
 
     effective_image = request.image or target.spec.overrides.image or extract_overrides_image(model)
@@ -2173,7 +2494,7 @@ async def _compose_profile_config_patch(
         image=effective_image,
         model_sources=_existing_model_source_dicts_for_profile_patch(model),
     )
-    overrides_payload.update(effective_axes)
+    overrides_payload.update(_override_axes(effective_axes))
     return {"selector": selector, "overrides": overrides_payload}
 
 
@@ -2393,12 +2714,16 @@ async def get_base_runtime_profile_options(
 ) -> RuntimeProfileOptions:
     """Return the runtime options a custom model will support in this namespace.
 
-    Derived from the base-image model's base-role AIMProfiles: a BYOM model
-    inherits exactly that runtime matrix, so onboarding should offer (and
-    preset) these accelerator/precision/count/optimization values rather than a
-    free-form precision the AIMModel CRD silently prunes. Returns empty lists
-    when the base model has not emitted profiles yet, so the client can fall
-    back to static defaults.
+    Derived from the base-role AIMProfiles of every base-image model in the
+    namespace: a BYOM model inherits its own base's runtime matrix, so
+    onboarding should offer (and preset) these accelerator/precision/count/
+    optimization values rather than a free-form precision the AIMModel CRD
+    silently prunes. Returns empty lists when no base model has emitted profiles
+    yet, so the client can fall back to static defaults.
+
+    The matrix is the union across base models and does not know which base the
+    caller's model derives from: a tuple ambiguous inside one base but unique in
+    another is offered, and create/update for a model of the first base reject it.
     """
     profiles = await list_base_role_profiles(kube_client, namespace)
 
@@ -2407,12 +2732,15 @@ async def get_base_runtime_profile_options(
     accelerator_counts: set[int] = set()
     optimization_classes: set[str] = set()
     metrics: set[str] = set()
-    # Count base profiles per four-axis tuple so we can drop any tuple that more
-    # than one base profile matches: create/update require the axes to resolve to
-    # exactly one base profile (``_assert_single_base_profile``), so advertising an
+    # Count base profiles per four-axis tuple within each base model so we can
+    # drop any tuple that more than one of its profiles matches: create/update
+    # require the axes to resolve to exactly one base profile of the custom
+    # model's own base (``_assert_single_base_profile``), so advertising an
     # ambiguous tuple (e.g. two profiles differing only by optimization ``type``)
     # would let the form submit a combination the API then rejects with a 400.
-    combination_counts: Counter[tuple[str, int, str, str]] = Counter()
+    # Two base images sharing a tuple (aim-base and the audio base both serve
+    # MI300X 1x fp16) are not ambiguous: each model resolves within its own base.
+    combination_counts: Counter[tuple[str, tuple[str, int, str, str]]] = Counter()
     for profile in profiles:
         spec = profile.spec
         if spec.accelerator_model:
@@ -2434,12 +2762,14 @@ async def get_base_runtime_profile_options(
             and spec.accelerator_count
             and (spec.accelerator_count > 0)
         ):
-            combination_counts[(spec.accelerator_model, spec.accelerator_count, spec.precision, spec.metric)] += 1
+            source_model = (profile.metadata.labels or {}).get(AIM_PROFILE_SOURCE_MODEL_LABEL, "")
+            combination = (spec.accelerator_model, spec.accelerator_count, spec.precision, spec.metric)
+            combination_counts[(source_model, combination)] += 1
 
+    resolvable = {combination for (_, combination), cardinality in combination_counts.items() if cardinality == 1}
     sorted_combinations = [
         RuntimeProfileCombination(accelerator_model=model, accelerator_count=count, precision=precision, metric=metric)
-        for (model, count, precision, metric), cardinality in sorted(combination_counts.items())
-        if cardinality == 1
+        for model, count, precision, metric in sorted(resolvable)
     ]
     return RuntimeProfileOptions(
         accelerator_models=sorted(accelerator_models),
@@ -2498,33 +2828,59 @@ async def copy_custom_model(
         name_suffix=None,
         source_uri=source_uri,
         base_model_name=base_model_name,
+        capability=stored_capability(source_annotations),
     )
 
 
-async def _resolve_asr_axis_defaults(
+async def _list_asr_base_profiles(
     kube_client: KubernetesClient, namespace: str, base_model_name: str
-) -> dict[str, Any]:
-    """Identity-axis values the audio base model's profiles unanimously agree on.
-
-    Only an axis whose base profiles all carry the same value is safe to stamp;
-    an axis with several candidates has no single right answer at onboard time,
-    and leaving it unset lets each derived copy keep its source profile's value.
+) -> list[AIMProfileResource]:
+    """The base-role profiles of the audio base model the speech model derives from.
 
     Scoped to ``base_model_name`` because a namespace holds one base model per
-    image family: an earlier chat onboard leaves ``aim-base`` behind, so reading
-    every base-role profile would stamp the chat image's precision — and through
-    it the vLLM dtype — onto a speech model derived from the audio image.
+    image family: an earlier chat onboard leaves ``aim-base`` behind, and reading
+    every base-role profile would take the chat image's precision for a speech
+    model derived from the audio image.
     """
     # strict=True so a real Kubernetes failure surfaces as a 502 rather than an
     # empty list, which is indistinguishable from "this namespace legitimately
-    # has no base profiles yet" and would silently drop the dtype this resolves.
-    profiles = await list_base_role_profiles(kube_client, namespace, model_name=base_model_name, strict=True)
-    defaults: dict[str, Any] = {}
-    for axis in ASR_IDENTITY_AXES:
-        values = {value for value in (getattr(profile.spec, axis, None) for profile in profiles) if value}
-        if len(values) == 1:
-            defaults[axis] = values.pop()
-    return defaults
+    # has no base profiles yet" and would silently skip what these profiles decide.
+    return await list_base_role_profiles(kube_client, namespace, model_name=base_model_name, strict=True)
+
+
+def _unanimous_base_precision(profiles: list[AIMProfileResource]) -> str | None:
+    """The precision every base profile declares, if they all declare the same one.
+
+    It only chooses the vLLM ``dtype``; the derived profiles carry the base's own
+    precision either way. Profiles that disagree, or one that declares no
+    precision, give no single right answer at onboard time, so no dtype is chosen
+    and vLLM auto-detects it.
+    """
+    # A missing precision counts as its own value: the dtype lands on every derived
+    # profile, including the one copied from a base that declares none.
+    precisions = {profile.spec.precision or None for profile in profiles}
+    return precisions.pop() if len(precisions) == 1 else None
+
+
+def _assert_chosen_precision_offered(request: OnboardRequest, profiles: list[AIMProfileResource]) -> None:
+    """Reject a chosen precision the audio base has no profile for.
+
+    The chosen precision is recorded on the model and deploy prefers a profile at
+    that precision, falling back to another when none exists. Recording one no base
+    profile offers would deploy a different precision than the user picked, so it
+    is refused while that is still visible. Before the base has emitted profiles
+    there is nothing to check against, and the onboard proceeds.
+    """
+    # Matched exactly as deploy matches the recorded precision (case-insensitive, not
+    # trimmed), so a value accepted here is one deploy can find.
+    chosen = str((request.custom_profile or {}).get("precision") or "")
+    offered = {profile.spec.precision for profile in profiles if profile.spec.precision}
+    if not chosen or not offered or chosen.lower() in {precision.lower() for precision in offered}:
+        return
+    raise ValidationException(
+        f"'{request.repo_id}' cannot be onboarded at precision '{chosen}': the audio runtime image "
+        f"'{request.image}' offers only {', '.join(sorted(offered))}. Choose one of those precisions."
+    )
 
 
 def _assert_asr_runtime_supported(request: OnboardRequest) -> None:
@@ -2560,21 +2916,30 @@ async def _apply_asr_onboard_preset(
     namespace: str,
     request: OnboardRequest,
     base_model_name: str,
+    *,
+    base_repointed: bool = False,
 ) -> OnboardRequest:
     """Stamp the speech-to-text runtime preset onto an ASR onboard request.
 
     Non-speech sources pass through untouched. The base image is known to be
     audio-capable by now: ``_assert_asr_runtime_supported`` rejects the
     alternative at the service boundary.
+
+    A base this request just repointed still lists the profiles aim-engine
+    emitted for its previous tag, whose precisions need not match the new one.
+    It is treated like a freshly provisioned base with no profiles yet: the
+    chosen precision is not checked and no dtype is pinned.
     """
     if not is_asr_source(request.tags):
         return request
 
-    axis_defaults = await _resolve_asr_axis_defaults(kube_client, namespace, base_model_name)
-    custom_profile = apply_asr_preset(request.custom_profile, axis_defaults)
+    base_profiles = [] if base_repointed else await _list_asr_base_profiles(kube_client, namespace, base_model_name)
+    _assert_chosen_precision_offered(request, base_profiles)
+    base_precision = _unanimous_base_precision(base_profiles)
+    custom_profile = apply_asr_preset(request.custom_profile, base_precision)
     logger.info(
         f"Onboarding '{request.repo_id}' as speech-to-text on image {request.image}; "
-        f"stamped identity axes {axis_defaults} and ASR engine args."
+        f"applied ASR engine args for base precision {base_precision}."
     )
     return request.model_copy(update={"custom_profile": custom_profile})
 
@@ -2595,14 +2960,15 @@ async def onboard_custom_model_source(
     A same-name request pointing at a different source raises ConflictException
     so the FE prompts for a new name. Re-submitting the same form, including the
     same runtime image, is idempotent. A different tag of a family already
-    provisioned in the project raises ConflictException instead of repointing
-    the shared base-model CR.
+    provisioned in the project repoints the shared base-model CR when nothing
+    uses it, and raises ConflictException while any model is built on it,
+    a deployment serves it, or the same-named model is not a bare base.
 
     Ordering: the AIMModel CR is the source of truth; the S3 manifest is a DR
     mirror. We write k8s first, then S3. On the **create** path, an S3 failure
-    rolls back the CR so the next call retries from a clean slate. On the
-    **patch** path the CR is preserved as the authority; the next call re-syncs
-    the mirror.
+    rolls back the custom-model CR so the next call retries from a clean slate.
+    On the **patch** path the CR is preserved as the authority; the next call
+    re-syncs the mirror.
 
     Once the CR and manifest are in place, HuggingFace sources keep an
     ``hf://owner/model`` sourceUri and optional ``HF_TOKEN`` env on the
@@ -2661,16 +3027,17 @@ async def onboard_custom_model_source(
                 f"A custom model named '{request.display_name}' already exists in namespace '{namespace}' with a different source."
             )
 
-    base_model_name = await ensure_namespace_aim_base_model(
-        kube_client,
-        namespace,
-        image_ref=request.image,
+    base_model_name, base_repointed = await _ensure_namespace_aim_base_model(
+        kube_client, namespace, request.image, None
     )
 
     # Runs after the base model exists so any base profiles aim-engine has
-    # already emitted for it are visible. Both the create and re-onboard
+    # already emitted for its current tag are visible; a base this call just
+    # repointed has none for its new tag yet. Both the create and re-onboard
     # branches below build their manifest from `request`.
-    request = await _apply_asr_onboard_preset(kube_client, namespace, request, base_model_name)
+    request = await _apply_asr_onboard_preset(
+        kube_client, namespace, request, base_model_name, base_repointed=base_repointed
+    )
 
     if existing is not None:
         resource_name = existing.metadata.name
@@ -2685,11 +3052,18 @@ async def onboard_custom_model_source(
             component_id=component_id,
             base_model_name=base_model_name,
             model_source_env=model_source_env,
+            capability=onboard_capability(request.tags),
         )
+        annotations: dict[str, str | None] = dict(manifest["metadata"].get("annotations", {}))
+        # Re-onboarding replaces the onboard choices, but a merge-patch keeps any key it
+        # omits. Without a chosen precision, clear the earlier one explicitly, or deploy
+        # would keep preferring a precision this onboard did not choose (and, for a
+        # speech model, one that was never checked against the current audio base).
+        annotations.setdefault(MODEL_PRECISION_ANNOTATION, None)
         patch_body = {
             "metadata": {
                 "labels": manifest["metadata"].get("labels", {}),
-                "annotations": manifest["metadata"].get("annotations", {}),
+                "annotations": annotations,
             },
             "spec": manifest["spec"],
         }
@@ -2716,6 +3090,7 @@ async def onboard_custom_model_source(
         source_uri=source_uri,
         base_model_name=base_model_name,
         model_source_env=model_source_env,
+        capability=onboard_capability(request.tags),
     )
 
     logger.info(f"Created custom AIMModel {resource_name} in namespace {namespace}")
@@ -3203,9 +3578,10 @@ def _compose_narrowed_default_patch(
     """Return a ``spec.profiles`` fragment narrowing the Default to the submitted target, or None to skip.
 
     Pins the engine-owned Default derivation to the configuration the user
-    submitted, so the set stops fanning out. Composes the same axes
-    into both the selector and the overrides from one source, so the accelerator
-    count cannot drift from the derived profile's tensor-parallel-size.
+    submitted, so the set stops fanning out. Composes the selector and the
+    overrides from the same axes, so the accelerator count cannot drift from the
+    derived profile's tensor-parallel-size; only the axes the overrides schema has
+    go into the overrides.
 
     Returns None (leaving the Default broad but functional, never emptied) when
     the model has no narrowable derivation or the selector is already narrowed
@@ -3213,8 +3589,7 @@ def _compose_narrowed_default_patch(
     """
     profiles = model.spec.profiles
     selector = profiles.derived_from.selector if profiles else None
-    model_ref_name = selector.model_ref.name if selector and selector.model_ref else ""
-    if selector is None or not selector.role or not model_ref_name:
+    if selector is None or not selector.role or not _derivation_base_model_name(model):
         return None
 
     if _selector_carries_axes(selector, target_axes):
@@ -3222,7 +3597,7 @@ def _compose_narrowed_default_patch(
 
     narrowed_selector = selector.model_dump(by_alias=True, exclude_none=True)
     narrowed_selector.update(target_axes)
-    return {"derivedFrom": {"selector": narrowed_selector}, "overrides": dict(target_axes)}
+    return {"derivedFrom": {"selector": narrowed_selector}, "overrides": _override_axes(target_axes)}
 
 
 @dataclass(frozen=True)
@@ -3262,7 +3637,8 @@ async def _resolve_default_narrowing_patch(
     naming the blocking deployments.
     """
     submitted_axes = _submitted_narrowing_axes(custom_profile)
-    if submitted_axes is None:
+    base_model_name = _derivation_base_model_name(model)
+    if submitted_axes is None or not base_model_name:
         return None
 
     try:
@@ -3274,7 +3650,7 @@ async def _resolve_default_narrowing_patch(
 
     all_profiles, base_profiles = await asyncio.gather(
         list_aim_profiles(kube_client, namespace, model_name=model_name),
-        list_base_role_profiles(kube_client, namespace),
+        list_base_role_profiles(kube_client, namespace, model_name=base_model_name),
     )
     default_derived = profiles_derived_from_set(all_profiles, default_set.metadata.name)
     base_profile = _resolve_narrowing_base_profile(submitted_axes, base_profiles)
@@ -3793,7 +4169,10 @@ async def get_base_image_runtime_profile_options(
     ambiguous_tuples: set[tuple[str, int, str, str]] = set()
     has_matching_model = False
 
-    cluster_models = await aims_gateway.list_aim_cluster_models(kube_client)
+    # raise_on_error: this endpoint's empty answer is indistinguishable from "this image has no
+    # profile options", so a swallowed catalog failure would show the user a definitive "none"
+    # for a question that was never answered — and, with the retry, take seconds to do it.
+    cluster_models = await aims_gateway.list_aim_cluster_models(kube_client, raise_on_error=True)
     for model in cluster_models:
         spec = model.get("spec") if isinstance(model, dict) else None
         image_ref = (spec or {}).get("image")

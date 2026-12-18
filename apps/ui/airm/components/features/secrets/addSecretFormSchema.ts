@@ -12,7 +12,7 @@ import { Secret } from '@/types/secrets';
 import { EXTERNAL_SECRETS_KIND, KUBERNETES_SECRETS_KIND } from './constants';
 import type { ManifestYamlValidationResult } from './secretManifestYaml';
 
-import { type ZodType, type ZodTypeDef, z } from 'zod';
+import { type ZodType, z } from 'zod';
 
 const MALFORMED_YAML_KEY = 'form.add.field.manifest.error.yaml.malformed';
 
@@ -53,7 +53,7 @@ export function createAddSecretFormSchema({
   secrets,
   validateExternalSecretYaml,
   validateKubernetesSecretYaml,
-}: AddSecretFormSchemaParams): ZodType<AddSecretFormData, ZodTypeDef, unknown> {
+}: AddSecretFormSchemaParams): ZodType<AddSecretFormData, unknown> {
   return z
     .object({
       projectIds: z.preprocess((val: unknown) => {
@@ -62,13 +62,9 @@ export function createAddSecretFormSchema({
         return [];
       }, z.array(z.string())),
       manifest: z.string().optional(),
-      scope: z.union([z.nativeEnum(SecretScope), z.undefined(), z.literal('')]),
-      type: z.union([z.nativeEnum(SecretType), z.undefined(), z.literal('')]),
-      useCase: z.union([
-        z.nativeEnum(SecretUseCase),
-        z.undefined(),
-        z.literal(''),
-      ]),
+      scope: z.union([z.nativeEnum(SecretScope), z.literal('')]).optional(),
+      type: z.union([z.nativeEnum(SecretType), z.literal('')]).optional(),
+      useCase: z.union([z.nativeEnum(SecretUseCase), z.literal('')]).optional(),
       name: z.string().optional(),
       token: z.string().optional(),
     })

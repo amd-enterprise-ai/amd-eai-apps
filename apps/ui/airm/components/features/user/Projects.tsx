@@ -64,8 +64,7 @@ export const Projects: React.FC<Props> = ({ user, projects }) => {
           .string()
           .trim()
           .nonempty(
-            t('detail.projectsAndRoles.projects.validation.project.selected') ||
-              '',
+            t('detail.projectsAndRoles.projects.validation.project.selected'),
           ),
       }),
     [t],
@@ -140,9 +139,7 @@ export const Projects: React.FC<Props> = ({ user, projects }) => {
         </h3>
         <ActionButton
           tertiary
-          aria-label={
-            t('detail.projectsAndRoles.projects.actions.add.title') || ''
-          }
+          aria-label={t('detail.projectsAndRoles.projects.actions.add.title')}
           color="primary"
           size="sm"
           isDisabled={candidateProjects.length == 0}

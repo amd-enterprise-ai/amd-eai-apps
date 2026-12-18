@@ -9,6 +9,7 @@ import pytest
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from api_common.exceptions import ConflictException
 from app.clusters.messaging import ClusterNode, GPUInformation
 from app.clusters.repository import (
     create_cluster,
@@ -19,6 +20,8 @@ from app.clusters.repository import (
     get_cluster_node_by_id,
     get_cluster_nodes,
     get_cluster_nodes_by_cluster,
+    get_cluster_nodes_by_cluster_and_name,
+    get_cluster_nodes_by_cluster_ids,
     get_clusters,
     update_cluster,
     update_cluster_node,
@@ -162,10 +165,10 @@ async def test_get_cluster_nodes(db_session: AsyncSession) -> None:
 
 
 @pytest.mark.asyncio
-async def get_cluster_nodes_by_cluster_and_name(db_session: AsyncSession) -> None:
+async def test_get_cluster_nodes_by_cluster_and_name(db_session: AsyncSession) -> None:
     """Test getting cluster nodes."""
     env = await factory.create_basic_test_environment(db_session)
-    cluster2 = await factory.create_cluster(name="cluster2")
+    cluster2 = await factory.create_cluster(db_session, name="cluster2")
     _ = await factory.create_cluster_node(db_session, env.cluster, name="node-1", gpu_count=1)
     __ = await factory.create_cluster_node(db_session, env.cluster, name="node-2", gpu_count=0)
     __ = await factory.create_cluster_node(db_session, cluster2, name="node-1", gpu_count=0)
@@ -173,6 +176,51 @@ async def get_cluster_nodes_by_cluster_and_name(db_session: AsyncSession) -> Non
     assert await get_cluster_nodes_by_cluster_and_name(db_session, env.cluster, "node-1") is not None
     assert await get_cluster_nodes_by_cluster_and_name(db_session, cluster2, "node-1") is not None
     assert await get_cluster_nodes_by_cluster_and_name(db_session, cluster2, "node-2") is None
+
+
+@pytest.mark.asyncio
+async def test_get_cluster_nodes_by_cluster_ids(db_session: AsyncSession) -> None:
+    env = await factory.create_basic_test_environment(db_session)
+    cluster2 = await factory.create_cluster(db_session, name="cluster2")
+    unrequested_cluster = await factory.create_cluster(db_session, name="cluster3")
+    node1 = await factory.create_cluster_node(db_session, env.cluster, name="node-1", gpu_count=1)
+    node2 = await factory.create_cluster_node(db_session, cluster2, name="node-2", gpu_count=1)
+    await factory.create_cluster_node(db_session, unrequested_cluster, name="node-3", gpu_count=1)
+
+    nodes = await get_cluster_nodes_by_cluster_ids(db_session, [env.cluster.id, cluster2.id])
+
+    ids = {node.id for node in nodes}
+    assert ids == {node1.id, node2.id}, "nodes belonging to a cluster outside the id list must not be returned"
+
+
+@pytest.mark.asyncio
+async def test_create_cluster_nodes_duplicate_name_raises_conflict(db_session: AsyncSession) -> None:
+    env = await factory.create_basic_test_environment(db_session)
+    created_at = datetime.now(UTC)
+    duplicate_nodes = [
+        ClusterNode(
+            name="dup-node",
+            cpu_milli_cores=1000,
+            memory_bytes=1024,
+            ephemeral_storage_bytes=1024,
+            gpu_information=None,
+            status="Ready",
+            is_ready=True,
+        ),
+        ClusterNode(
+            name="dup-node",
+            cpu_milli_cores=1000,
+            memory_bytes=1024,
+            ephemeral_storage_bytes=1024,
+            gpu_information=None,
+            status="Ready",
+            is_ready=True,
+        ),
+    ]
+
+    with pytest.raises(ConflictException) as exc_info:
+        await create_cluster_nodes(db_session, env.cluster, duplicate_nodes, env.creator, created_at)
+    assert "same name already exist" in str(exc_info.value)
 
 
 @pytest.mark.asyncio
@@ -394,3 +442,23 @@ async def test_get_cluster_node_by_id(db_session: AsyncSession) -> None:
     assert found is not None
     assert found.id == node.id
     assert found.name == "node-1"
+
+
+@pytest.mark.asyncio
+async def test_create_cluster_nodes_reraises_unexpected_integrity_error(db_session: AsyncSession) -> None:
+    env = await factory.create_basic_test_environment(db_session)
+    nodes = [
+        ClusterNode(
+            name="node-1",
+            cpu_milli_cores=1000,
+            memory_bytes=1024,
+            ephemeral_storage_bytes=1024,
+            gpu_information=None,
+            status="Ready",
+            is_ready=True,
+        )
+    ]
+    await delete_cluster(db_session, env.cluster)
+
+    with pytest.raises(IntegrityError):
+        await create_cluster_nodes(db_session, env.cluster, nodes, env.creator, datetime.now(UTC))

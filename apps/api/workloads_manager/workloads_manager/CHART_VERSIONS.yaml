@@ -1,0 +1,11 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+#
+# Exact version of each workload chart, keyed by the name the chart is published under.
+
+aiworkload-dev-text2image-comfyui: 1.0.0
+aiworkload-dev-tracking-mlflow: 1.0.0
+aiworkload-dev-workspace-jupyterlab: 1.0.1
+aiworkload-dev-workspace-vscode: 1.0.0
+aiworkload-llm-finetune-silogen-engine: 1.2.2

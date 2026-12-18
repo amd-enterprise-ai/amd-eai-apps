@@ -19,10 +19,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fastapi import status
 from fastapi.testclient import TestClient
+from kubernetes_asyncio.client import ApiException
 
-from api_common.exceptions import NotFoundException
+from api_common.exceptions import ExternalServiceError, NotFoundException
 from app import app  # type: ignore[attr-defined]
-from app.aims.constants import AIM_MODEL_LABEL
+from app.aims.constants import AIM_MODEL_LABEL, AIM_PROFILE_SOURCE_MODEL_LABEL
 from app.aims.crds import (
     AIMImageMetadata,
     AIMModelProfilesDerivedFrom,
@@ -652,10 +653,15 @@ def _make_base_profile(
     accelerator_count: int = 1,
     profile_type: str = "general",
     metric: str = "latency",
+    source_model: str = "aim-base",
 ) -> AIMProfileResource:
     """Build a base-role AIMProfile carrying the runtime fields the wizard reads."""
     return AIMProfileResource(
-        metadata=K8sMetadata(name=f"aim-base-{precision}-tp{accelerator_count}-{metric}", namespace=_NAMESPACE),
+        metadata=K8sMetadata(
+            name=f"{source_model}-{precision}-tp{accelerator_count}-{metric}",
+            namespace=_NAMESPACE,
+            labels={AIM_PROFILE_SOURCE_MODEL_LABEL: source_model},
+        ),
         spec=AIMProfileSpec(
             aim_id="",
             accelerator_model=accelerator_model,
@@ -770,6 +776,96 @@ async def test_base_runtime_profile_options_omits_ambiguous_combinations() -> No
         RuntimeProfileCombination(accelerator_model="MI300X", accelerator_count=8, precision="fp8", metric="throughput")
     ]
     assert options.profiles_available is True
+
+
+@pytest.mark.asyncio
+async def test_base_runtime_profile_options_offers_tuples_shared_across_base_models() -> None:
+    """A tuple both the text and the audio base serve is offered once, not withheld as ambiguous.
+
+    Each custom model resolves against its own base model, so a project holding
+    aim-base and the audio base must still offer their shared MI300X 1x/2x tuples.
+    """
+    profiles = [
+        _make_base_profile(accelerator_count=count, source_model=source_model)
+        for source_model in ("aim-base", "aim-instinct-vllm-audio-base")
+        for count in (1, 2)
+    ] + [_make_base_profile(accelerator_count=4)]
+    kube = AsyncMock(spec=KubernetesClient)
+    with patch("app.custom_models.service.list_base_role_profiles", return_value=profiles):
+        options = await get_base_runtime_profile_options(kube, _NAMESPACE)
+
+    assert options.combinations == [
+        RuntimeProfileCombination(
+            accelerator_model="MI300X", accelerator_count=count, precision="fp16", metric="latency"
+        )
+        for count in (1, 2, 4)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_base_runtime_profile_options_offers_tuple_ambiguous_in_only_one_base_model() -> None:
+    """A tuple ambiguous inside aim-base but unique in the audio base is still offered.
+
+    The namespace matrix does not know which base the caller's model derives from,
+    so it offers any tuple some base resolves; create/update for an aim-base model
+    still reject that tuple with a validation error.
+    """
+    profiles = [
+        _make_base_profile(profile_type="general"),
+        _make_base_profile(profile_type="optimized"),
+        _make_base_profile(source_model="aim-instinct-vllm-audio-base"),
+    ]
+    kube = AsyncMock(spec=KubernetesClient)
+    with patch("app.custom_models.service.list_base_role_profiles", return_value=profiles):
+        options = await get_base_runtime_profile_options(kube, _NAMESPACE)
+
+    assert options.combinations == [
+        RuntimeProfileCombination(accelerator_model="MI300X", accelerator_count=1, precision="fp16", metric="latency")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_base_runtime_profile_options_groups_unlabelled_base_profiles_together() -> None:
+    """Profiles without a source-model label share one bucket, separate from every labelled base.
+
+    Two unlabelled profiles on the same tuple (one with empty labels, one whose
+    labels lack the source-model key) are ambiguous with each other, so that tuple is
+    withheld. A lone unlabelled tuple is offered, and so is a tuple an unlabelled
+    profile shares with a labelled aim-base profile.
+    """
+
+    def unlabelled(name: str, accelerator_count: int, labels: dict[str, str] | None = None) -> AIMProfileResource:
+        return AIMProfileResource(
+            metadata=K8sMetadata(name=name, namespace=_NAMESPACE, labels=labels or {}),
+            spec=AIMProfileSpec(
+                aim_id="",
+                accelerator_model="MI300X",
+                precision="fp16",
+                accelerator_count=accelerator_count,
+                metric="latency",
+            ),
+        )
+
+    profiles = [
+        unlabelled("lone", 1),
+        unlabelled("pair-a", 2),
+        unlabelled("pair-b", 2, labels={"app": "other"}),
+        unlabelled("beside-labelled", 4),
+        _make_base_profile(accelerator_count=4),
+    ]
+    kube = AsyncMock(spec=KubernetesClient)
+    with patch("app.custom_models.service.list_base_role_profiles", return_value=profiles):
+        options = await get_base_runtime_profile_options(kube, _NAMESPACE)
+
+    assert options.combinations == [
+        RuntimeProfileCombination(
+            accelerator_model="MI300X",
+            accelerator_count=count,
+            precision="fp16",
+            metric="latency",
+        )
+        for count in (1, 4)
+    ]
 
 
 @pytest.mark.asyncio
@@ -893,7 +989,7 @@ async def test_base_image_runtime_profile_options_surfaces_audio_capable_instinc
     """
     cluster_models = [
         {
-            "spec": {"image": "amdenterpriseai/aim-instinct-audio-base:2026.10"},
+            "spec": {"image": "amdenterpriseai/aim-instinct-vllm-audio-base:2026.12.0-rc1"},
             "status": {
                 "discoveredProfiles": {
                     "byHardware": [
@@ -915,12 +1011,12 @@ async def test_base_image_runtime_profile_options_surfaces_audio_capable_instinc
     with patch("app.custom_models.service.aims_gateway.list_aim_cluster_models", return_value=cluster_models):
         options = await get_base_image_runtime_profile_options(
             kube,
-            image_repository="amdenterpriseai/aim-instinct-audio-base",
-            image_tag="2026.10",
+            image_repository="amdenterpriseai/aim-instinct-vllm-audio-base",
+            image_tag="2026.12.0-rc1",
         )
 
-    assert options.image_repository == "amdenterpriseai/aim-instinct-audio-base"
-    assert options.image_tag == "2026.10"
+    assert options.image_repository == "amdenterpriseai/aim-instinct-vllm-audio-base"
+    assert options.image_tag == "2026.12.0-rc1"
     assert options.accelerator_types == ["gpu"]
     assert options.accelerator_models == ["MI300X"]
     assert options.accelerator_counts_by_model == {"MI300X": [1]}
@@ -1255,7 +1351,7 @@ def test_runtime_profile_options_by_image_endpoint_returns_camelcase_options(moc
 def test_runtime_profile_options_by_image_endpoint_requires_query_params(_mock_options: MagicMock) -> None:
     with TestClient(app) as client:
         response = client.get(_RUNTIME_OPTIONS_BY_IMAGE_URL)
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies(BASE_OVERRIDES)
@@ -1279,3 +1375,32 @@ def test_get_custom_model_endpoint_importing_phase_with_artifact(mock_get: Magic
     assert s["state"] == "Importing"
     assert s["templateReady"] is False
     assert s["artifactPhase"] == "Importing"
+
+
+@pytest.mark.asyncio
+async def test_base_image_runtime_profile_options_surfaces_a_failed_catalog_read() -> None:
+    """A catalog that could not be read must not be answered as "this image has no options".
+
+    The two are indistinguishable to the caller, so the swallowed form told the user a definitive
+    "none" to a question that was never answered — and, once the read gained a retry, took
+    seconds of backoff to do it.
+
+    The real `list_aim_cluster_models` runs here rather than a stand-in, because the whole point
+    is the `raise_on_error=True` argument this call site passes: a patched gateway function would
+    raise whatever it was told to and pass just as happily with the argument flipped back. Driven
+    from the kube client, flipping it yields `[]` and the endpoint answers NotFoundException —
+    the silent degrade — instead of surfacing the failure.
+    """
+    kube = MagicMock()
+    kube.custom_objects = MagicMock()
+    kube.custom_objects.list_cluster_custom_object = AsyncMock(side_effect=ApiException(status=403, reason="Forbidden"))
+
+    # ExternalServiceError, not the raw ApiException: the async client's exception class has no
+    # registered handler, so a bare re-raise reaches the catch-all and surfaces as an opaque 500.
+    # Wrapped, it is the documented 502.
+    with pytest.raises(ExternalServiceError):
+        await get_base_image_runtime_profile_options(
+            kube,
+            image_repository="amdenterpriseai/aim-base",
+            image_tag="0.13.1",
+        )

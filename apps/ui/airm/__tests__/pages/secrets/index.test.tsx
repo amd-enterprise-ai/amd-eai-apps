@@ -408,7 +408,7 @@ describe('secrets page', async () => {
     });
   });
 
-  it('disabled list to be paseed to AssignSecret correctly', () => {
+  it('disabled list to be passed to AssignSecret correctly', () => {
     const mockProjects = generateMockProjects(2);
     const mockSecrets = generateMockSecrets(1);
     mockProjects[0].status = ProjectStatus.READY;
@@ -498,6 +498,25 @@ describe('secrets page', async () => {
           storages: { data: [] },
         },
       });
+    });
+
+    it('redirects to home when server data loading fails', async () => {
+      const consoleErrorSpy = vi
+        .spyOn(console, 'error')
+        .mockImplementation(() => undefined);
+      (getServerSession as any).mockResolvedValue(mockSession);
+      (getProjects as any).mockRejectedValue(new Error('boom'));
+
+      const result = await getServerSideProps({
+        req: {},
+        res: {},
+        locale: 'en',
+      });
+
+      expect(result).toEqual({
+        redirect: { destination: '/', permanent: false },
+      });
+      consoleErrorSpy.mockRestore();
     });
   });
 });

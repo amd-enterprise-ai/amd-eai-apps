@@ -3,12 +3,13 @@
 // SPDX-License-Identifier: MIT
 
 import type { Workload } from '@/types/workloads';
+import type { WorkspaceCatalogItem } from '@/types/workspaces';
 
 import { v4 as uuidv4 } from 'uuid';
 
 export const generateMockWorkspaceWorkloads = (
   n: number,
-  name: string,
+  catalogItem: Pick<WorkspaceCatalogItem, 'id' | 'name'>,
   status: Workload['status'],
   type: Workload['type'],
 ): Workload[] => {
@@ -25,9 +26,11 @@ export const generateMockWorkspaceWorkloads = (
     name: '',
     status,
     type,
-    chartId: null,
+    chartId: catalogItem.id,
     datasetId: null,
   };
+  // Deployed workload names leave out the catalog item's published-name prefix.
+  const name = catalogItem.name.replace(/^aiworkload-/, '');
 
   const workloads = Array.from({ length: n }, () => {
     const workloadId = uuidv4();
@@ -41,7 +44,7 @@ export const generateMockWorkspaceWorkloads = (
         .toISOString()
         .replace(/[-:.TZ]/g, '')
         .slice(0, 14)}`,
-      name: `mw-dev-tracking-${name}-${Math.floor(Math.random() * 1000000000)}-${workloadId.slice(0, 4)}`,
+      name: `wb-${name}-${Math.floor(Math.random() * 1000000000)}-${workloadId.slice(0, 4)}`,
       status,
       type,
     };

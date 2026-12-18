@@ -15,12 +15,8 @@ Resource            pages/users_page.resource
 Resource            resources/airm_projects.resource
 
 Library             Collections
-Library             Process
+Library             TestPrefix
 Library             ../libraries/TemporaryUserManager.py
-
-
-*** Variables ***
-${USERS_API_PATH}    /v1/users
 
 
 *** Keywords ***
@@ -32,31 +28,16 @@ Initialize user management test suite
     [Documentation]    Resolves the AIRM API endpoint for user CRUD operations.
     ...                Must be called in Suite Setup.
 
-    ${api_endpoint}=    Derive AIRM API endpoint from kubectl context
-    Set Suite Variable    ${USERS_API_ENDPOINT}    ${api_endpoint}${USERS_API_PATH}
+    ${users_endpoint}=    Service API Endpoint    airm    endpoint=users
+    VAR    ${USERS_API_ENDPOINT}    ${users_endpoint}    scope=SUITE
+    ${organization_endpoint}=    Service API Endpoint    airm    endpoint=organization
+    VAR    ${ORGANIZATION_API_ENDPOINT}    ${organization_endpoint}    scope=SUITE
 
 Clean up test users
     [Documentation]    Deletes all temporary users created during this suite.
     ...                Must be called in Suite Teardown.
 
     Clean Up Temporary AIRM Users    ${USERS_API_ENDPOINT}
-
-Derive AIRM API endpoint from kubectl context
-    [Documentation]    Derives the AIRM API base URL from kubectl context.
-
-    ${result}=    Run Process    kubectl    config    view    --minify    -o    jsonpath\={.clusters[0].cluster.server}
-    IF    ${result.rc} != 0
-        Fail    Failed to get cluster server from kubectl config: ${result.stderr}
-    END
-
-    VAR    ${server}    ${result.stdout}
-    ${hostname}=    Evaluate    "${server}".split("//")[1].split(":")[0]
-    ${dot_index}=    Evaluate    "${hostname}".index(".")
-    ${domain}=    Evaluate    "${hostname}"[${dot_index}+1:]
-
-    VAR    ${url}    https://airmapi.${domain}
-    Log    Derived AIRM API URL: ${url} (from server: ${server})    INFO
-    RETURN    ${url}
 
 # =============================================================================
 # Precondition keywords (Given steps)
@@ -70,17 +51,20 @@ An admin user is on the users page
     Users page should be loaded
 
 An admin user is viewing a user's detail page
-    [Documentation]    Logs in as admin and navigates to a known active user's detail page.
-    ...                Finds the first non-admin user from the users table.
+    [Documentation]    Logs in as admin and opens the detail page of a throwaway team member.
+    ...                The user is created for this scenario because the scenarios that use it
+    ...                change role, name and projects; running them against a shared account
+    ...                (such as the one the RBAC suites authenticate as) leaves it altered
+    ...                whenever the restore step fails.
 
-    Admin user is logged in
-    Navigate to users page    ${UI_BASE_URL}
-    Users page should be loaded
-
-    # Find a non-admin user to use for testing (not the currently logged-in admin)
-    ${user_id}=    Find non-admin user id
+    A ready project with user access exists
+    VAR    ${project_id}    ${TEST_PROJECT}[id]
+    ${email}    ${password}    ${user_id}=    Create Temporary AIRM User
+    ...    ${USERS_API_ENDPOINT}    ${project_id}
+    Complete Temporary AIRM User Profile    ${USERS_API_ENDPOINT}    ${user_id}
     Set Test Variable    ${TEST_USER_ID}    ${user_id}
 
+    Admin user is logged in
     Navigate to user detail page    ${UI_BASE_URL}    ${user_id}
     User detail page should be loaded
 
@@ -118,9 +102,9 @@ Multiple users exist
 
 A pending invitation exists
     [Documentation]    Creates a temporary user via API (which creates an invitation).
-    ...                Sets TEST_INVITED_EMAIL for subsequent steps.
+    ...                Sets TEST_INVITED_EMAIL for subsequent steps. Needs the scenario's
+    ...                ready project, so it is a step of its own.
 
-    A ready project with user access exists
     VAR    ${project_id}    ${TEST_PROJECT}[id]
 
     ${email}    ${password}    ${user_id}=    Create Temporary AIRM User
@@ -132,9 +116,9 @@ A pending invitation exists
 A non-admin user exists on the users page
     [Documentation]    Ensures there is a removable (non-admin, non-self) user.
     ...                Creates a temporary user via API and waits for it to appear
-    ...                in the invited users list.
+    ...                in the invited users list. Needs the scenario's ready project,
+    ...                so it is a step of its own.
 
-    A ready project with user access exists
     VAR    ${project_id}    ${TEST_PROJECT}[id]
 
     ${email}    ${password}    ${user_id}=    Create Temporary AIRM User
@@ -147,31 +131,6 @@ A non-admin user exists on the users page
 # Helper keywords
 # =============================================================================
 
-Find non-admin user id
-    [Documentation]    Finds the first non-admin active user ID from the users table.
-    ...                Excludes the currently logged-in admin user.
-
-    ${user_id}=    Evaluate JavaScript    ${None}
-    ...    (elem) => {
-    ...        const rows = document.querySelectorAll('[role="row"]');
-    ...        for (const row of rows) {
-    ...            const header = row.querySelector('[role="rowheader"]');
-    ...            const cells = row.querySelectorAll('[role="gridcell"]');
-    ...            if (header && cells.length >= 3) {
-    ...                const role = cells[2] ? cells[2].textContent.trim() : '';
-    ...                const email = cells[0] ? cells[0].textContent.trim() : '';
-    ...                if (role === 'Team Member' && !email.includes('devuser')) {
-    ...                    return row.getAttribute('data-key') || '';
-    ...                }
-    ...            }
-    ...        }
-    ...        return '';
-    ...    }
-
-    Should Not Be Empty    ${user_id}
-    ...    msg=No non-admin user found on the users page. Ensure team member users exist on the cluster.
-    RETURN    ${user_id}
-
 # =============================================================================
 # Action keywords (When steps)
 # =============================================================================
@@ -180,7 +139,8 @@ The user invites a new user with email, role, and project assignment
     [Documentation]    Opens the invite drawer, fills in email/role, and submits.
 
     ${timestamp}=    Evaluate    str(int(__import__('time').time()))[-6:]
-    VAR    ${email}    e2e-invite-${timestamp}@test.local
+    ${local_part}=    Test Name    invite-${timestamp}
+    VAR    ${email}    ${local_part}@test.local
     Set Test Variable    ${TEST_INVITED_EMAIL}    ${email}
 
     Click invite user button
@@ -208,7 +168,8 @@ The user invites a new team member and assigns the prepared project
     ...                project from the precondition, fills temp password when required, and submits.
 
     ${timestamp}=    Evaluate    str(int(__import__('time').time()))[-6:]
-    VAR    ${email}    e2e-invite-tm-${timestamp}@test.local
+    ${local_part}=    Test Name    invite-tm-${timestamp}
+    VAR    ${email}    ${local_part}@test.local
     Set Test Variable    ${TEST_INVITED_EMAIL}    ${email}
     ${project_name}=    Get From Dictionary    ${TEST_PROJECT}    name
 
@@ -220,6 +181,7 @@ The user invites a new team member and assigns the prepared project
     Click invite form project selector trigger
     Wait Until Keyword Succeeds    30s    2s
     ...    Invite overlay option with text is clicked    ${project_name}
+    Invite overlay is closed
     ${temp_pw_visible}=    Run Keyword And Return Status
     ...    Wait For Elements State    css=[role="dialog"] input[name="tempPassword"]    visible    timeout=5s
     IF    ${temp_pw_visible}
@@ -285,7 +247,7 @@ The admin adds the user to a project
     Project drawer should be visible
 
     # Click the project selector and pick the first available
-    VAR    ${trigger}    css=[role="dialog"] [data-slot="trigger"]
+    VAR    ${trigger}    css=[role="dialog"] [data-slot="select-trigger"]
     Wait For Elements State    ${trigger}    visible    timeout=5s
     Click    ${trigger}
 
@@ -339,6 +301,19 @@ The admin cancels the invitation
 The admin resends the invitation
     [Documentation]    Resends a pending invitation from the invited users tab.
 
+    Open the invited user actions menu for the pending invitation
+    Click resend invitation action
+    Confirmation dialog should be visible
+    Click confirmation confirm button
+
+The admin opens the actions of the invitation
+    [Documentation]    Opens the actions menu of the pending invitation without choosing an action.
+
+    Open the invited user actions menu for the pending invitation
+
+Open the invited user actions menu for the pending invitation
+    [Documentation]    Finds the pending invitation in the invited users tab and opens its actions menu.
+
     Click invited users tab
     Wait For Elements State    ${USERS_TABLE_SELECTOR}    visible    timeout=15s
 
@@ -351,17 +326,19 @@ The admin resends the invitation
 
     Open invited user actions menu    ${TEST_INVITED_EMAIL}
 
-    # Resend is only available when SMTP is enabled
-    VAR    ${resend_item}    css=[role="menuitem"]:has-text("Resend")
-    ${resend_visible}=    Run Keyword And Return Status
-    ...    Wait For Elements State    ${resend_item}    visible    timeout=3s
-    IF    not ${resend_visible}
-        Skip    Resend invitation not available (SMTP likely disabled on this cluster)
-    END
+The organization has email sending enabled
+    [Documentation]    Precondition: the organization can send invitation emails.
 
-    Click resend invitation action
-    Confirmation dialog should be visible
-    Click confirmation confirm button
+    ${verify_ssl}=    Get Variable Value    ${VERIFY_SSL}    ${FALSE}
+    ${enabled}=    Organization Smtp Enabled    ${ORGANIZATION_API_ENDPOINT}    ${verify_ssl}
+    Should Be True    ${enabled}    msg=This scenario needs a cluster with SMTP enabled
+
+The organization has email sending disabled
+    [Documentation]    Precondition: the organization cannot send invitation emails.
+
+    ${verify_ssl}=    Get Variable Value    ${VERIFY_SSL}    ${FALSE}
+    ${enabled}=    Organization Smtp Enabled    ${ORGANIZATION_API_ENDPOINT}    ${verify_ssl}
+    Should Not Be True    ${enabled}    msg=This scenario needs a cluster with SMTP disabled
 
 # =============================================================================
 # Assertion keywords (Then steps)
@@ -388,6 +365,7 @@ The invited user appears in the invited users list
 
     Click invited users tab
     Wait For Elements State    ${USERS_TABLE_SELECTOR}    visible    timeout=15s
+    Type in search field    ${TEST_INVITED_EMAIL}
 
     Wait Until Keyword Succeeds    30s    3s
     ...    Invited user row should exist    ${TEST_INVITED_EMAIL}
@@ -524,7 +502,16 @@ The invitation status is updated
     [Documentation]    Verifies resend was successful.
 
     Wait for success toast
-
     # The invitation should still exist
     Invited user row should exist    ${TEST_INVITED_EMAIL}
     Log    Invitation for ${TEST_INVITED_EMAIL} was resent    INFO
+
+Resending the invitation is not offered
+    [Documentation]    Verifies the open actions menu has no Resend action.
+
+    # The menu must have populated first: an empty menu would also offer no Resend.
+    ${cancel_count}=    Count cancel actions in the invited user actions menu
+    Should Be True    ${cancel_count} > 0    The invited user actions menu did not list its actions
+    ${count}=    Count resend actions in the invited user actions menu
+    Should Be Equal As Integers    ${count}    0
+    ...    msg=Resend must not be offered when the organization has no SMTP server

@@ -45,10 +45,14 @@ export function resolveModelDeploymentName({
       }`.trim()
     : '';
 
+  // The workloads API reports the resolved model name as the display name when
+  // no deploy name was entered, so a display name equal to the canonical name
+  // is not a user choice and must not hide the version.
   if (
     normalizedDisplayName &&
     normalizedResourceName &&
-    normalizedDisplayName !== normalizedResourceName
+    normalizedDisplayName !== normalizedResourceName &&
+    normalizedDisplayName !== normalizedCanonicalName
   ) {
     return normalizedDisplayName;
   }

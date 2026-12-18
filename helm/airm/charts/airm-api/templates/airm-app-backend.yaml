@@ -45,6 +45,8 @@ spec:
         - env:
             - name: OPENID_CLIENT_ID
               value: "{{ .Values.airm.keycloak.clientId }}"
+            - name: STARTUP_RETRY_MAX_SECONDS
+              value: "{{ .Values.airm.backend.startupRetryMaxSeconds }}"
             - name: DISABLE_JWT_VALIDATION
               value: "false"
             - name: POST_REGISTRATION_REDIRECT_URL
@@ -101,12 +103,81 @@ spec:
               value: "{{ .Values.airm.prometheus.url }}"
           image: "{{ .Values.airm.backend.image.repository }}:{{ .Values.airm.backend.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.airm.backend.image.pullPolicy }}
+          # Uvicorn binds its socket only after the lifespan startup completes, so every
+          # pre-serving second is a probe failure. Without a startupProbe the liveness
+          # budget (initialDelay + period * failureThreshold) is also the startup budget,
+          # and a container that is still waiting on Keycloak or RabbitMQ is killed
+          # mid-retry, before it ever serves. The startupProbe holds the liveness and
+          # readiness probes off until the app serves once, then hands over to them.
+          #
+          # failureThreshold is derived from the retry budget rather than written down
+          # beside it: the two are only correct relative to each other, and a literal here
+          # can be lowered past the retry budget without anything objecting.
+          #
+          # float64 on every operand, not sprig's integer `add`: a non-integer value
+          # arrives from `--set` as a string, and integer coercion silently reads that as
+          # zero -- which collapses the probe window onto the margin while the container
+          # still receives the real budget, producing exactly the mid-retry kill this
+          # derivation exists to prevent.
+          #
+          # Invalid inputs fail the render rather than being clamped into range. A clamp
+          # yields a probe that looks valid and is wrong: a negative margin would render a
+          # window shorter than the retry budget it is supposed to outlast, and the
+          # operator who set it would see a healthy-looking manifest with the invariant
+          # already broken.
+          #
+          # The +1 pays for the first probe. With no initialDelaySeconds the first attempt
+          # runs at t=0, so the Nth consecutive failure lands at (N-1)*periodSeconds, not
+          # N*periodSeconds -- one period earlier than the nominal product suggests. Without
+          # it, a 90s budget with a 1s margin and the default 5s period renders 19 failures
+          # and restarts at exactly 90s, killing the container on the very deadline it was
+          # sized to outlast.
+          {{- $retry := float64 .Values.airm.backend.startupRetryMaxSeconds }}
+          {{- $margin := float64 .Values.airm.backend.startupProbeMarginSeconds }}
+          {{- $period := float64 .Values.airm.backend.startupProbePeriodSeconds }}
+          {{- /* Non-finite input reaches `addf` as a NaN/Inf Decimal and dies there with a
+                 sprig internal error naming neither the value nor the knob. Rejected here
+                 instead, in the same words the application uses when it refuses the same
+                 input, so an operator reads one message rather than two dialects. */}}
+          {{- if or (le $retry 0.0) (ne $retry $retry) (gt $retry 1e308) }}
+          {{- fail (printf "airm.backend.startupRetryMaxSeconds must be a positive, finite number of seconds, got %v" .Values.airm.backend.startupRetryMaxSeconds) }}
+          {{- end }}
+          {{- if or (le $margin 0.0) (ne $margin $margin) (gt $margin 1e308) }}
+          {{- fail (printf "airm.backend.startupProbeMarginSeconds must be a positive, finite number of seconds so the startup probe outlasts the retry budget, got %v" .Values.airm.backend.startupProbeMarginSeconds) }}
+          {{- end }}
+          {{- if or (lt $period 1.0) (ne $period (floor $period)) (gt $period 2147483647.0) }}
+          {{- fail (printf "airm.backend.startupProbePeriodSeconds must be a whole number between 1 and 2147483647, got %v" .Values.airm.backend.startupProbePeriodSeconds) }}
+          {{- end }}
+          {{- /* Bounded before the conversion, not after: `int` is 64-bit here while the
+                 Kubernetes field is int32, so an oversized budget does not merely render a
+                 value the API server refuses -- it wraps. A 1e300 budget rendered
+                 `failureThreshold: -9223372036854775807`, which is a negative probe budget
+                 that looks like a chart bug rather than the input that caused it. */}}
+          {{- /* The sum is checked before it is divided. Each input is individually finite
+                 and under its own ceiling, yet two of them can still add to +Inf, and the
+                 division then dies inside sprig naming neither knob -- the same unhelpful
+                 failure the guards above exist to replace. */}}
+          {{- $budget := addf $retry $margin }}
+          {{- if or (ne $budget $budget) (gt $budget 1e308) }}
+          {{- fail (printf "airm.backend.startupRetryMaxSeconds=%v and startupProbeMarginSeconds=%v together exceed what a float64 can hold, so no probe window can be derived from them" .Values.airm.backend.startupRetryMaxSeconds .Values.airm.backend.startupProbeMarginSeconds) }}
+          {{- end }}
+          {{- $threshold := addf 1.0 (ceil (divf $budget $period)) }}
+          {{- if gt $threshold 2147483647.0 }}
+          {{- fail (printf "airm.backend.startupRetryMaxSeconds=%v with startupProbeMarginSeconds=%v and startupProbePeriodSeconds=%v derives failureThreshold %.0f, above the Kubernetes int32 maximum of 2147483647; lower the budget or raise the period" .Values.airm.backend.startupRetryMaxSeconds .Values.airm.backend.startupProbeMarginSeconds .Values.airm.backend.startupProbePeriodSeconds $threshold) }}
+          {{- end }}
+          startupProbe:
+            failureThreshold: {{ int $threshold }}
+            httpGet:
+              path: /v1/health
+              port: 8080
+            periodSeconds: {{ int $period }}
+            successThreshold: 1
+            timeoutSeconds: 2
           livenessProbe:
             failureThreshold: 3
             httpGet:
               path: /v1/health
               port: 8080
-            initialDelaySeconds: 10
             periodSeconds: 5
             successThreshold: 1
             timeoutSeconds: 2
@@ -119,7 +190,6 @@ spec:
             httpGet:
               path: /v1/health
               port: 8080
-            initialDelaySeconds: 10
             periodSeconds: 5
             successThreshold: 1
             timeoutSeconds: 2

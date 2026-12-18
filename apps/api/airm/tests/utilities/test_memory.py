@@ -2,6 +2,7 @@
 #
 # SPDX-License-Identifier: MIT
 
+from app.utilities import memory
 from app.utilities.memory import parse_cpu_value, parse_gpu_vram_memory, parse_k8s_memory
 
 
@@ -60,3 +61,11 @@ def test_parse_gpu_vram_memory():
     assert parse_gpu_vram_memory("1K") == 1024
     assert parse_gpu_vram_memory("1M") == 1048576  # 1024^2
     assert parse_gpu_vram_memory("1G") == 1073741824  # 1024^3
+
+
+def test_private_parse_memory_handles_raw_digits() -> None:
+    assert memory.__parse_memory("42", {"Gi": 1024**3}) == 42
+
+
+def test_private_parse_memory_handles_invalid_suffixed_value() -> None:
+    assert memory.__parse_memory("abcGi", {"Gi": 1024**3}) == 0

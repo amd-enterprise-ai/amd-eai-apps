@@ -20,7 +20,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import tenacity
 import yaml
-from kubernetes_asyncio.client import ApiException
+from kubernetes_asyncio.client import ApiException, CustomObjectsApi
 from minio.error import S3Error
 from pydantic import ValidationError
 
@@ -28,14 +28,16 @@ from api_common.exceptions import (
     ConflictException,
     ExternalServiceError,
     ForbiddenException,
+    InconsistentStateException,
     NotFoundException,
     ValidationException,
 )
+from app.aims.constants import AIM_MODEL_PLURAL, AIM_PROFILE_SET_PLURAL, AIM_SERVICE_PLURAL
 from app.aims.crds import AIMModelResource, AIMProfileResource, AIMProfileSpec
 from app.custom_models.constants import (
     AIM_BASE_MODEL_NAME,
-    AUDIO_CAPABLE_BASE_REPOSITORIES,
     CANONICAL_REPO_ID_ANNOTATION,
+    CAPABILITY_ANNOTATION,
     COMPONENT_ID_ANNOTATION,
     DEFAULT_AIM_DEPLOYMENT_IMAGE_REF,
     MODEL_DISPLAY_NAME_ANNOTATION,
@@ -67,7 +69,11 @@ from app.workloads.constants import (
     CANONICAL_NAME_LABEL,
     DISPLAY_NAME_ANNOTATION,
     MODEL_NAME_LABEL,
+    MODEL_SOURCE_TYPE_LABEL,
+    WORKLOAD_ID_LABEL,
+    WORKLOAD_TYPE_LABEL,
 )
+from app.workloads.enums import ModelSourceType, WorkloadType
 
 
 @pytest.fixture(autouse=True)
@@ -636,18 +642,733 @@ async def test_ensure_namespace_aim_base_model_honors_custom_image_ref(mock_kube
     assert body["spec"]["image"] == custom_image
 
 
+_STALE_RADEON_BASE_IMAGE = "docker.io/amdenterpriseai/aim-radeon-base:0.11"
+
+
+def _serve_stale_radeon_base(
+    mock_kube_client: AsyncMock,
+    *,
+    custom_models: list[dict] | None = None,
+    profile_sets: list[dict] | None = None,
+    services: list[dict] | None = None,
+) -> None:
+    """Back the client with a plain aim-radeon-base already pinned to an older tag."""
+    base = _build_aim_base_model_manifest(
+        namespace="test-namespace", image_ref=_STALE_RADEON_BASE_IMAGE, model_name="aim-radeon-base"
+    )
+    mock_kube_client.custom_objects.get_namespaced_custom_object.side_effect = None
+    mock_kube_client.custom_objects.get_namespaced_custom_object.return_value = base
+    items_by_plural = {
+        AIM_MODEL_PLURAL: custom_models,
+        AIM_PROFILE_SET_PLURAL: profile_sets,
+        AIM_SERVICE_PLURAL: services,
+    }
+
+    async def list_objects(**kwargs: Any) -> dict:
+        return {"items": items_by_plural[kwargs["plural"]] or []}
+
+    mock_kube_client.custom_objects.list_namespaced_custom_object = AsyncMock(
+        spec=CustomObjectsApi.list_namespaced_custom_object, side_effect=list_objects
+    )
+
+
+def _custom_model_deriving_from(base_model_name: str) -> dict:
+    model = _make_existing_aim_model().model_dump(by_alias=True, exclude_none=True)
+    model["spec"]["profiles"]["derivedFrom"]["selector"]["modelRef"]["name"] = base_model_name
+    return model
+
+
+def _profile_set_deriving_from(base_model_name: str, *, scope: str = "Namespace", owner: dict | None = None) -> dict:
+    owner_references = (
+        [{"kind": "AIMModel", "name": owner["metadata"]["name"], "uid": owner["metadata"]["uid"]}] if owner else []
+    )
+    return {
+        "metadata": {"name": "llama-fp8", "namespace": "test-namespace", "ownerReferences": owner_references},
+        "spec": {"selector": {"role": "base", "modelRef": {"name": base_model_name, "scope": scope}}},
+    }
+
+
 @pytest.mark.asyncio
 async def test_ensure_namespace_aim_base_model_rejects_selected_tag_collision(
     mock_kube_client: AsyncMock,
 ) -> None:
+    _serve_stale_radeon_base(mock_kube_client, custom_models=[_custom_model_deriving_from("aim-radeon-base")])
+
+    with pytest.raises(ConflictException, match="conflicts with requested image.*Models .* are built on it"):
+        await ensure_namespace_aim_base_model(
+            mock_kube_client,
+            "test-namespace",
+            image_ref=RADEON_AIM_DEPLOYMENT_IMAGE_REF,
+        )
+
+    mock_kube_client.custom_objects.patch_namespaced_custom_object.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_ensure_namespace_aim_base_model_rejects_selected_tag_while_deployment_serves_base(
+    mock_kube_client: AsyncMock,
+) -> None:
+    _serve_stale_radeon_base(
+        mock_kube_client,
+        services=[{"metadata": {"name": "svc-base"}, "spec": {"model": {"name": "aim-radeon-base"}}}],
+    )
+
+    with pytest.raises(ConflictException, match="conflicts with requested image.*A deployment serves it directly"):
+        await ensure_namespace_aim_base_model(
+            mock_kube_client,
+            "test-namespace",
+            image_ref=RADEON_AIM_DEPLOYMENT_IMAGE_REF,
+        )
+
+    mock_kube_client.custom_objects.patch_namespaced_custom_object.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_ensure_namespace_aim_base_model_repoints_past_deployments_of_other_models(
+    mock_kube_client: AsyncMock,
+) -> None:
+    # Only a deployment of the base itself pins its tag; one serving a custom model does not.
+    _serve_stale_radeon_base(
+        mock_kube_client,
+        services=[{"metadata": {"name": "svc-other"}, "spec": {"model": {"name": "some-custom-import"}}}],
+    )
+
+    await ensure_namespace_aim_base_model(
+        mock_kube_client,
+        "test-namespace",
+        image_ref=RADEON_AIM_DEPLOYMENT_IMAGE_REF,
+    )
+
+    patch_kwargs = mock_kube_client.custom_objects.patch_namespaced_custom_object.call_args.kwargs
+    assert patch_kwargs["body"] == {"spec": {"image": RADEON_AIM_DEPLOYMENT_IMAGE_REF}}
+
+
+@pytest.mark.asyncio
+async def test_ensure_namespace_aim_base_model_repoints_past_a_deployment_of_a_same_named_cluster_model(
+    mock_kube_client: AsyncMock,
+) -> None:
+    _serve_stale_radeon_base(
+        mock_kube_client,
+        services=[
+            {
+                "metadata": {"name": "svc-cluster"},
+                "spec": {"model": {"name": "aim-radeon-base"}},
+                "status": {"resolvedModel": {"name": "aim-radeon-base", "scope": "Cluster"}},
+            }
+        ],
+    )
+
+    await ensure_namespace_aim_base_model(
+        mock_kube_client,
+        "test-namespace",
+        image_ref=RADEON_AIM_DEPLOYMENT_IMAGE_REF,
+    )
+
+    mock_kube_client.custom_objects.patch_namespaced_custom_object.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_ensure_namespace_aim_base_model_rejects_selected_tag_while_a_deployment_resolved_to_it_serves_it(
+    mock_kube_client: AsyncMock,
+) -> None:
+    _serve_stale_radeon_base(
+        mock_kube_client,
+        services=[
+            {
+                "metadata": {"name": "svc-base"},
+                "spec": {"model": {"name": "aim-radeon-base"}},
+                "status": {"resolvedModel": {"name": "aim-radeon-base", "scope": "Namespace"}},
+            }
+        ],
+    )
+
+    with pytest.raises(ConflictException, match="A deployment serves it directly"):
+        await ensure_namespace_aim_base_model(
+            mock_kube_client,
+            "test-namespace",
+            image_ref=RADEON_AIM_DEPLOYMENT_IMAGE_REF,
+        )
+
+
+@pytest.mark.asyncio
+async def test_ensure_namespace_aim_base_model_repoints_selected_tag_when_base_unused(
+    mock_kube_client: AsyncMock,
+) -> None:
+    # A base left behind by deleted custom models must not pin its family to the
+    # old tag: nothing derives from it, so the selected tag can take over.
+    _serve_stale_radeon_base(mock_kube_client, custom_models=[_custom_model_deriving_from("aim-base")])
+
+    model_name = await ensure_namespace_aim_base_model(
+        mock_kube_client,
+        "test-namespace",
+        image_ref=RADEON_AIM_DEPLOYMENT_IMAGE_REF,
+    )
+
+    assert model_name == "aim-radeon-base"
+    mock_kube_client.custom_objects.create_namespaced_custom_object.assert_not_called()
+    patch_kwargs = mock_kube_client.custom_objects.patch_namespaced_custom_object.call_args.kwargs
+    assert patch_kwargs["name"] == "aim-radeon-base"
+    assert patch_kwargs["body"] == {"spec": {"image": RADEON_AIM_DEPLOYMENT_IMAGE_REF}}
+
+
+@pytest.mark.asyncio
+async def test_ensure_namespace_aim_base_model_blocks_repoint_when_a_custom_model_is_unreadable(
+    mock_kube_client: AsyncMock,
+) -> None:
+    # An unparseable custom model could be the one deriving from the base, so
+    # usage cannot be ruled out and the base must not move to another tag.
+    _serve_stale_radeon_base(
+        mock_kube_client,
+        custom_models=[{"metadata": {"name": "broken-import"}, "spec": {"profiles": "not-a-profiles-block"}}],
+    )
+
+    with pytest.raises(InconsistentStateException, match="broken-import.*cluster administrator"):
+        await ensure_namespace_aim_base_model(
+            mock_kube_client,
+            "test-namespace",
+            image_ref=RADEON_AIM_DEPLOYMENT_IMAGE_REF,
+        )
+
+    mock_kube_client.custom_objects.patch_namespaced_custom_object.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_ensure_namespace_aim_base_model_repoints_only_the_base_version_it_checked(
+    mock_kube_client: AsyncMock,
+) -> None:
+    _serve_stale_radeon_base(mock_kube_client)
+    mock_kube_client.custom_objects.get_namespaced_custom_object.return_value["metadata"]["resourceVersion"] = "42"
+
+    await ensure_namespace_aim_base_model(
+        mock_kube_client,
+        "test-namespace",
+        image_ref=RADEON_AIM_DEPLOYMENT_IMAGE_REF,
+    )
+
+    patch_kwargs = mock_kube_client.custom_objects.patch_namespaced_custom_object.call_args.kwargs
+    assert patch_kwargs["body"] == {
+        "spec": {"image": RADEON_AIM_DEPLOYMENT_IMAGE_REF},
+        "metadata": {"resourceVersion": "42"},
+    }
+
+
+@pytest.mark.asyncio
+async def test_ensure_namespace_aim_base_model_refuses_when_another_onboard_repointed_it_first(
+    mock_kube_client: AsyncMock,
+) -> None:
+    _serve_stale_radeon_base(mock_kube_client)
+    mock_kube_client.custom_objects.get_namespaced_custom_object.return_value["metadata"]["resourceVersion"] = "42"
+    mock_kube_client.custom_objects.patch_namespaced_custom_object.side_effect = ApiException(status=409)
+
+    with pytest.raises(ConflictException, match="changed while this request was updating it"):
+        await ensure_namespace_aim_base_model(
+            mock_kube_client,
+            "test-namespace",
+            image_ref=RADEON_AIM_DEPLOYMENT_IMAGE_REF,
+        )
+
+
+@pytest.mark.asyncio
+async def test_ensure_namespace_aim_base_model_reports_a_failed_base_read_as_upstream_error(
+    mock_kube_client: AsyncMock,
+) -> None:
+    mock_kube_client.custom_objects.get_namespaced_custom_object.side_effect = ApiException(
+        status=503, reason="Service Unavailable"
+    )
+
+    with pytest.raises(ExternalServiceError, match="Failed to read base model 'aim-radeon-base'.*Service Unavailable"):
+        await ensure_namespace_aim_base_model(
+            mock_kube_client,
+            "test-namespace",
+            image_ref=RADEON_AIM_DEPLOYMENT_IMAGE_REF,
+        )
+
+
+def _serve_radeon_base_repointed_during_create(mock_kube_client: AsyncMock, *, moved_to: str) -> None:
+    """A base on the requested tag that a concurrent onboard moves while the custom model is created."""
+    base = _build_aim_base_model_manifest(
+        namespace="test-namespace", image_ref=RADEON_AIM_DEPLOYMENT_IMAGE_REF, model_name="aim-radeon-base"
+    )
+
+    def get_object(**kwargs: Any) -> dict:
+        if kwargs["name"] == "aim-radeon-base":
+            return base
+        raise ApiException(status=404)
+
+    def create_while_base_moves(*_args: Any, body: dict, **_kwargs: Any) -> dict:
+        base["spec"]["image"] = moved_to
+        return body
+
+    mock_kube_client.custom_objects.get_namespaced_custom_object.side_effect = get_object
+    mock_kube_client.custom_objects.create_namespaced_custom_object.side_effect = create_while_base_moves
+    mock_kube_client.custom_objects.list_namespaced_custom_object.return_value = {"items": []}
+
+
+@pytest.mark.asyncio
+async def test_onboard_rolls_back_a_model_whose_base_moved_to_another_tag_during_create(
+    mock_kube_client: AsyncMock, mock_minio_client: MagicMock
+) -> None:
+    """The base counts as in use only once the custom model exists, so a concurrent onboard
+    can repoint it in between; keeping the model would run it on a tag it was not imported with."""
+    _serve_radeon_base_repointed_during_create(mock_kube_client, moved_to=_STALE_RADEON_BASE_IMAGE)
+
+    with pytest.raises(ConflictException, match="moved to image .* by a concurrent onboard"):
+        await onboard_custom_model_source(
+            mock_kube_client,
+            mock_minio_client,
+            "test-namespace",
+            TEST_SUBMITTER,
+            _make_request(repo_id="meta-llama/Llama-3-8B", image=RADEON_AIM_DEPLOYMENT_IMAGE_REF),
+        )
+
+    created = mock_kube_client.custom_objects.create_namespaced_custom_object.call_args.kwargs["body"]
+    deleted = mock_kube_client.custom_objects.delete_namespaced_custom_object.call_args.kwargs
+    assert deleted["name"] == created["metadata"]["name"]
+    mock_minio_client.upload_object.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_onboard_names_the_model_left_behind_when_rolling_back_on_a_moved_base_fails(
+    mock_kube_client: AsyncMock, mock_minio_client: MagicMock
+) -> None:
+    """The caller must learn the model survived, or a retry would leave a second one beside it."""
+    _serve_radeon_base_repointed_during_create(mock_kube_client, moved_to=_STALE_RADEON_BASE_IMAGE)
+    mock_kube_client.custom_objects.delete_namespaced_custom_object.side_effect = ApiException(status=500)
+
+    with pytest.raises(ConflictException, match="concurrent onboard") as exc_info:
+        await onboard_custom_model_source(
+            mock_kube_client,
+            mock_minio_client,
+            "test-namespace",
+            TEST_SUBMITTER,
+            _make_request(repo_id="meta-llama/Llama-3-8B", image=RADEON_AIM_DEPLOYMENT_IMAGE_REF),
+        )
+
+    created = mock_kube_client.custom_objects.create_namespaced_custom_object.call_args.kwargs["body"]
+    assert f"'{created['metadata']['name']}', also failed; delete it" in exc_info.value.message
+    mock_minio_client.upload_object.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_onboard_names_the_model_left_behind_when_rolling_back_after_a_failed_base_read_fails(
+    mock_kube_client: AsyncMock, mock_minio_client: MagicMock
+) -> None:
+    base = _build_aim_base_model_manifest(
+        namespace="test-namespace", image_ref=RADEON_AIM_DEPLOYMENT_IMAGE_REF, model_name="aim-radeon-base"
+    )
+    created_models: list[dict] = []
+
+    def get_object(**kwargs: Any) -> dict:
+        if kwargs["name"] != "aim-radeon-base":
+            raise ApiException(status=404)
+        if created_models:
+            raise ApiException(status=503, reason="Service Unavailable")
+        return base
+
+    def record_create(*_args: Any, body: dict, **_kwargs: Any) -> dict:
+        created_models.append(body)
+        return body
+
+    mock_kube_client.custom_objects.get_namespaced_custom_object.side_effect = get_object
+    mock_kube_client.custom_objects.create_namespaced_custom_object.side_effect = record_create
+    mock_kube_client.custom_objects.delete_namespaced_custom_object.side_effect = ApiException(status=500)
+    mock_kube_client.custom_objects.list_namespaced_custom_object.return_value = {"items": []}
+
+    with pytest.raises(ExternalServiceError, match="Service Unavailable") as exc_info:
+        await onboard_custom_model_source(
+            mock_kube_client,
+            mock_minio_client,
+            "test-namespace",
+            TEST_SUBMITTER,
+            _make_request(repo_id="meta-llama/Llama-3-8B", image=RADEON_AIM_DEPLOYMENT_IMAGE_REF),
+        )
+
+    assert f"'{created_models[0]['metadata']['name']}', also failed; delete it" in exc_info.value.message
+
+
+@pytest.mark.asyncio
+async def test_onboard_rolls_back_a_model_whose_base_cannot_be_reread(
+    mock_kube_client: AsyncMock, mock_minio_client: MagicMock
+) -> None:
+    """Without the re-read the model has no manifest, so it is rolled back like a failed S3 sync,
+    and the cluster's failure reaches the caller as an upstream error rather than an internal one."""
+    base = _build_aim_base_model_manifest(
+        namespace="test-namespace", image_ref=RADEON_AIM_DEPLOYMENT_IMAGE_REF, model_name="aim-radeon-base"
+    )
+    created_models: list[dict] = []
+
+    def get_object(**kwargs: Any) -> dict:
+        if kwargs["name"] != "aim-radeon-base":
+            raise ApiException(status=404)
+        if created_models:
+            raise ApiException(status=503, reason="Service Unavailable")
+        return base
+
+    def record_create(*_args: Any, body: dict, **_kwargs: Any) -> dict:
+        created_models.append(body)
+        return body
+
+    mock_kube_client.custom_objects.get_namespaced_custom_object.side_effect = get_object
+    mock_kube_client.custom_objects.create_namespaced_custom_object.side_effect = record_create
+    mock_kube_client.custom_objects.list_namespaced_custom_object.return_value = {"items": []}
+
+    with pytest.raises(ExternalServiceError, match="Failed to confirm that base model .*: Service Unavailable"):
+        await onboard_custom_model_source(
+            mock_kube_client,
+            mock_minio_client,
+            "test-namespace",
+            TEST_SUBMITTER,
+            _make_request(repo_id="meta-llama/Llama-3-8B", image=RADEON_AIM_DEPLOYMENT_IMAGE_REF),
+        )
+
+    deleted = mock_kube_client.custom_objects.delete_namespaced_custom_object.call_args.kwargs
+    assert deleted["name"] == created_models[0]["metadata"]["name"]
+    mock_minio_client.upload_object.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_ensure_namespace_aim_base_model_reports_failed_deployment_check_as_upstream_error(
+    mock_kube_client: AsyncMock,
+) -> None:
+    # Unable to tell whether a deployment serves the base, the import must not
+    # repoint it, and the failure is the cluster's rather than an internal error.
+    _serve_stale_radeon_base(mock_kube_client)
+
+    async def list_objects(**kwargs: Any) -> dict:
+        if kwargs["plural"] == AIM_SERVICE_PLURAL:
+            raise ApiException(status=403, reason="Forbidden")
+        return {"items": []}
+
+    mock_kube_client.custom_objects.list_namespaced_custom_object = AsyncMock(
+        spec=CustomObjectsApi.list_namespaced_custom_object, side_effect=list_objects
+    )
+
+    with pytest.raises(ExternalServiceError, match="aim-radeon-base.*is in use: Forbidden"):
+        await ensure_namespace_aim_base_model(
+            mock_kube_client,
+            "test-namespace",
+            image_ref=RADEON_AIM_DEPLOYMENT_IMAGE_REF,
+        )
+
+    mock_kube_client.custom_objects.patch_namespaced_custom_object.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_ensure_namespace_aim_base_model_rejects_selected_tag_for_legacy_fine_tuned_model_of_same_name(
+    mock_kube_client: AsyncMock,
+) -> None:
+    # A legacy fine-tuned AIMModel has neither a profiles derivation nor the
+    # custom-model label, but its weights mark it as more than a bare base.
+    legacy_fine_tuned = {
+        "metadata": {"name": "aim-radeon-base", "namespace": "test-namespace"},
+        "spec": {
+            "image": _STALE_RADEON_BASE_IMAGE,
+            "modelSources": [{"modelId": "org/tuned", "sourceUri": "s3://bucket/tuned/"}],
+        },
+    }
+    mock_kube_client.custom_objects.get_namespaced_custom_object.side_effect = None
+    mock_kube_client.custom_objects.get_namespaced_custom_object.return_value = legacy_fine_tuned
+
+    with pytest.raises(ConflictException, match="conflicts with requested image.*is not a base-image model"):
+        await ensure_namespace_aim_base_model(
+            mock_kube_client,
+            "test-namespace",
+            image_ref=RADEON_AIM_DEPLOYMENT_IMAGE_REF,
+        )
+
+    mock_kube_client.custom_objects.patch_namespaced_custom_object.assert_not_called()
+
+
+def _with_custom_section(base: dict) -> None:
+    base["spec"]["custom"] = {"type": "custom"}
+
+
+def _with_custom_model_label(base: dict) -> None:
+    base["metadata"].setdefault("labels", {})[MODEL_SOURCE_TYPE_LABEL] = ModelSourceType.CUSTOM
+
+
+def _with_fine_tuning_workload_label(base: dict) -> None:
+    base["metadata"].setdefault("labels", {})[WORKLOAD_TYPE_LABEL] = WorkloadType.FINE_TUNING
+
+
+def _with_workload_id_label(base: dict) -> None:
+    base["metadata"].setdefault("labels", {})[WORKLOAD_ID_LABEL] = "a-workload-id"
+
+
+def _with_own_aim_id(base: dict) -> None:
+    base["spec"]["aimId"] = "meta-llama/Llama-3-8B"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mark_as_not_a_base",
+    [
+        _with_custom_section,
+        _with_custom_model_label,
+        _with_fine_tuning_workload_label,
+        _with_workload_id_label,
+        _with_own_aim_id,
+    ],
+)
+async def test_ensure_namespace_aim_base_model_rejects_selected_tag_for_marked_model_without_profiles(
+    mock_kube_client: AsyncMock, mark_as_not_a_base: Any
+) -> None:
+    # Each marker alone must keep a profiles-less same-named model from being treated as a bare base.
+    base = _build_aim_base_model_manifest(
+        namespace="test-namespace", image_ref=_STALE_RADEON_BASE_IMAGE, model_name="aim-radeon-base"
+    )
+    mark_as_not_a_base(base)
+    _serve_stale_radeon_base(mock_kube_client)
+    mock_kube_client.custom_objects.get_namespaced_custom_object.return_value = base
+
+    with pytest.raises(ConflictException, match="is not a base-image model"):
+        await ensure_namespace_aim_base_model(
+            mock_kube_client,
+            "test-namespace",
+            image_ref=RADEON_AIM_DEPLOYMENT_IMAGE_REF,
+        )
+
+    mock_kube_client.custom_objects.patch_namespaced_custom_object.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_ensure_namespace_aim_base_model_repoints_past_custom_models_not_deriving_from_it(
+    mock_kube_client: AsyncMock,
+) -> None:
+    # A same-named cluster-scoped base is a different object, and a legacy flat
+    # custom import derives from nothing, so neither keeps the namespace base in use.
+    cluster_scoped = _custom_model_deriving_from("aim-radeon-base")
+    cluster_scoped["spec"]["profiles"]["derivedFrom"]["selector"]["modelRef"]["scope"] = "Cluster"
+    flat_import = _make_existing_aim_model(name="flat-import").model_dump(by_alias=True, exclude_none=True)
+    del flat_import["spec"]["profiles"]
+    _serve_stale_radeon_base(mock_kube_client, custom_models=[cluster_scoped, flat_import])
+
+    await ensure_namespace_aim_base_model(
+        mock_kube_client,
+        "test-namespace",
+        image_ref=RADEON_AIM_DEPLOYMENT_IMAGE_REF,
+    )
+
+    mock_kube_client.custom_objects.patch_namespaced_custom_object.assert_called_once()
+    selectors_by_plural = {
+        call.kwargs["plural"]: call.kwargs.get("label_selector")
+        for call in mock_kube_client.custom_objects.list_namespaced_custom_object.call_args_list
+    }
+    assert selectors_by_plural[AIM_MODEL_PLURAL] is None
+    assert selectors_by_plural[AIM_PROFILE_SET_PLURAL] is None
+
+
+@pytest.mark.asyncio
+async def test_ensure_namespace_aim_base_model_rejects_selected_tag_while_a_profile_set_derives_from_it(
+    mock_kube_client: AsyncMock,
+) -> None:
+    # A named profile set keeps the base it was created against after its model
+    # is re-onboarded onto another family, so the old base is still in use.
+    _serve_stale_radeon_base(mock_kube_client, profile_sets=[_profile_set_deriving_from("aim-radeon-base")])
+
+    with pytest.raises(ConflictException, match="Profile sets llama-fp8 derive from it"):
+        await ensure_namespace_aim_base_model(
+            mock_kube_client,
+            "test-namespace",
+            image_ref=RADEON_AIM_DEPLOYMENT_IMAGE_REF,
+        )
+
+    mock_kube_client.custom_objects.patch_namespaced_custom_object.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_ensure_namespace_aim_base_model_counts_a_profile_set_whose_model_moved_to_another_family(
+    mock_kube_client: AsyncMock,
+) -> None:
+    moved_model = _custom_model_deriving_from("aim-base")
+    moved_model["metadata"]["uid"] = "moved-model-uid"
+    _serve_stale_radeon_base(
+        mock_kube_client,
+        custom_models=[moved_model],
+        profile_sets=[_profile_set_deriving_from("aim-radeon-base", owner=moved_model)],
+    )
+
+    with pytest.raises(ConflictException, match="Profile sets llama-fp8 derive from it"):
+        await ensure_namespace_aim_base_model(
+            mock_kube_client,
+            "test-namespace",
+            image_ref=RADEON_AIM_DEPLOYMENT_IMAGE_REF,
+        )
+
+
+@pytest.mark.asyncio
+async def test_ensure_namespace_aim_base_model_repoints_past_profile_sets_of_a_deleted_model(
+    mock_kube_client: AsyncMock,
+) -> None:
+    # A deleted model's sets are removed by background garbage collection, so an
+    # import right after deleting the last model must not be refused by them.
+    deleted_model = _custom_model_deriving_from("aim-radeon-base")
+    deleted_model["metadata"]["uid"] = "deleted-model-uid"
+    _serve_stale_radeon_base(
+        mock_kube_client,
+        profile_sets=[_profile_set_deriving_from("aim-radeon-base", owner=deleted_model)],
+    )
+
+    await ensure_namespace_aim_base_model(
+        mock_kube_client,
+        "test-namespace",
+        image_ref=RADEON_AIM_DEPLOYMENT_IMAGE_REF,
+    )
+
+    mock_kube_client.custom_objects.patch_namespaced_custom_object.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_ensure_namespace_aim_base_model_counts_a_set_of_a_deleted_model_that_has_another_owner(
+    mock_kube_client: AsyncMock,
+) -> None:
+    # Garbage collection keeps a set while any owner remains, and an owner of
+    # another kind cannot be confirmed gone from the model listing.
+    deleted_model = _custom_model_deriving_from("aim-radeon-base")
+    deleted_model["metadata"]["uid"] = "deleted-model-uid"
+    shared_set = _profile_set_deriving_from("aim-radeon-base", owner=deleted_model)
+    shared_set["metadata"]["ownerReferences"].append({"kind": "ConfigMap", "name": "keeper", "uid": "keeper-uid"})
+    _serve_stale_radeon_base(mock_kube_client, profile_sets=[shared_set])
+
+    with pytest.raises(ConflictException, match="Profile sets llama-fp8 derive from it"):
+        await ensure_namespace_aim_base_model(
+            mock_kube_client,
+            "test-namespace",
+            image_ref=RADEON_AIM_DEPLOYMENT_IMAGE_REF,
+        )
+
+
+def _without_source_model(resource: dict, *, selector_path: tuple[str, ...]) -> dict:
+    selector = resource["spec"]
+    for key in selector_path:
+        selector = selector[key]
+    del selector["modelRef"]
+    return resource
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["model", "profile set"])
+async def test_ensure_namespace_aim_base_model_rejects_selected_tag_while_a_selector_names_no_source_model(
+    mock_kube_client: AsyncMock, kind: str
+) -> None:
+    # A filter that names no source model can match this base's profiles, so it
+    # cannot be ruled out as a user of the base.
+    if kind == "model":
+        broad = _without_source_model(
+            _custom_model_deriving_from("aim-radeon-base"), selector_path=("profiles", "derivedFrom", "selector")
+        )
+        _serve_stale_radeon_base(mock_kube_client, custom_models=[broad])
+        blocker = "Models .* are built on it"
+    else:
+        broad = _without_source_model(_profile_set_deriving_from("aim-radeon-base"), selector_path=("selector",))
+        _serve_stale_radeon_base(mock_kube_client, profile_sets=[broad])
+        blocker = "Profile sets llama-fp8 derive from it"
+
+    with pytest.raises(ConflictException, match=blocker):
+        await ensure_namespace_aim_base_model(
+            mock_kube_client,
+            "test-namespace",
+            image_ref=RADEON_AIM_DEPLOYMENT_IMAGE_REF,
+        )
+
+
+@pytest.mark.asyncio
+async def test_ensure_namespace_aim_base_model_repoints_past_a_model_with_no_selector_filter(
+    mock_kube_client: AsyncMock,
+) -> None:
+    # A profiles block with an empty selector filters nothing, so it derives from no base.
+    unfiltered = _custom_model_deriving_from("aim-radeon-base")
+    unfiltered["spec"]["profiles"]["derivedFrom"]["selector"] = {}
+    _serve_stale_radeon_base(mock_kube_client, custom_models=[unfiltered])
+
+    await ensure_namespace_aim_base_model(
+        mock_kube_client,
+        "test-namespace",
+        image_ref=RADEON_AIM_DEPLOYMENT_IMAGE_REF,
+    )
+
+    mock_kube_client.custom_objects.patch_namespaced_custom_object.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_ensure_namespace_aim_base_model_repoints_past_profile_sets_not_deriving_from_it(
+    mock_kube_client: AsyncMock,
+) -> None:
+    _serve_stale_radeon_base(
+        mock_kube_client,
+        profile_sets=[
+            _profile_set_deriving_from("aim-radeon-base", scope="Cluster"),
+            _profile_set_deriving_from("aim-base"),
+        ],
+    )
+
+    await ensure_namespace_aim_base_model(
+        mock_kube_client,
+        "test-namespace",
+        image_ref=RADEON_AIM_DEPLOYMENT_IMAGE_REF,
+    )
+
+    mock_kube_client.custom_objects.patch_namespaced_custom_object.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_ensure_namespace_aim_base_model_blocks_repoint_when_a_profile_set_is_unreadable(
+    mock_kube_client: AsyncMock,
+) -> None:
+    _serve_stale_radeon_base(
+        mock_kube_client,
+        profile_sets=[{"metadata": {"name": "broken-set"}, "spec": {"selector": "not-a-selector"}}],
+    )
+
+    with pytest.raises(ExternalServiceError, match="Failed to parse AIMProfileSet"):
+        await ensure_namespace_aim_base_model(
+            mock_kube_client,
+            "test-namespace",
+            image_ref=RADEON_AIM_DEPLOYMENT_IMAGE_REF,
+        )
+
+    mock_kube_client.custom_objects.patch_namespaced_custom_object.assert_not_called()
+
+
+@pytest.mark.parametrize("scope", ["Namespace", "Auto", None])
+@pytest.mark.asyncio
+async def test_ensure_namespace_aim_base_model_rejects_selected_tag_while_an_unlabeled_model_derives_from_it(
+    mock_kube_client: AsyncMock, scope: str | None
+) -> None:
+    # A fine-tuned model carries no custom-model label, and an Auto reference
+    # resolves namespace-first, so it derives from the same-named namespace base.
+    fine_tuned = _custom_model_deriving_from("aim-radeon-base")
+    fine_tuned["metadata"]["name"] = "fine-tuned"
+    assert MODEL_SOURCE_TYPE_LABEL not in fine_tuned["metadata"]["labels"]
+    model_ref = fine_tuned["spec"]["profiles"]["derivedFrom"]["selector"]["modelRef"]
+    if scope is None:
+        del model_ref["scope"]
+    else:
+        model_ref["scope"] = scope
+    _serve_stale_radeon_base(mock_kube_client, custom_models=[fine_tuned])
+
+    with pytest.raises(ConflictException, match="Models fine-tuned are built on it"):
+        await ensure_namespace_aim_base_model(
+            mock_kube_client,
+            "test-namespace",
+            image_ref=RADEON_AIM_DEPLOYMENT_IMAGE_REF,
+        )
+
+    mock_kube_client.custom_objects.patch_namespaced_custom_object.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_ensure_namespace_aim_base_model_rejects_selected_tag_for_non_base_model_of_same_name(
+    mock_kube_client: AsyncMock,
+) -> None:
     existing = _make_existing_aim_model(name="aim-radeon-base", source_uri=None)
-    existing.spec.image = "docker.io/amdenterpriseai/aim-radeon-base:0.11"
+    existing.spec.image = _STALE_RADEON_BASE_IMAGE
     mock_kube_client.custom_objects.get_namespaced_custom_object.side_effect = None
     mock_kube_client.custom_objects.get_namespaced_custom_object.return_value = existing.model_dump(
         by_alias=True, exclude_none=True
     )
 
-    with pytest.raises(ConflictException, match="conflicts with requested image"):
+    with pytest.raises(ConflictException, match="conflicts with requested image.*is not a base-image model"):
         await ensure_namespace_aim_base_model(
             mock_kube_client,
             "test-namespace",
@@ -855,7 +1576,7 @@ async def test_ensure_namespace_aim_base_model_rejects_create_race_tag_mismatch(
     ]
     mock_kube_client.custom_objects.create_namespaced_custom_object.side_effect = ApiException(status=409)
 
-    with pytest.raises(ConflictException, match="conflicts with requested image"):
+    with pytest.raises(ConflictException, match="conflicts with requested image.*concurrent onboard"):
         await ensure_namespace_aim_base_model(
             mock_kube_client,
             "test-namespace",
@@ -1005,6 +1726,42 @@ async def test_onboard_cluster_scope_derives_from_selected_family(
     selector = body["spec"]["profiles"]["derivedFrom"]["selector"]
     assert selector["modelRef"]["name"] == "tinyllama-cluster"
     assert selector["modelRef"]["scope"] == "Cluster"
+
+
+@pytest.mark.asyncio
+async def test_onboard_cluster_scope_ignores_a_same_named_namespace_model_on_another_tag(
+    mock_kube_client: AsyncMock, mock_minio_client: MagicMock
+) -> None:
+    # A cluster-scoped base is not the namespaced model sharing its name, so that
+    # model's tag must neither refuse the create nor roll it back.
+    namespaced_namesake = _build_aim_base_model_manifest(
+        namespace="test-namespace", image_ref=_STALE_RADEON_BASE_IMAGE, model_name="aim-radeon-base"
+    )
+
+    def get_object(**kwargs: Any) -> dict:
+        if kwargs["name"] == "aim-radeon-base":
+            return namespaced_namesake
+        raise ApiException(status=404)
+
+    mock_kube_client.custom_objects.get_namespaced_custom_object.side_effect = get_object
+    mock_kube_client.custom_objects.list_namespaced_custom_object.return_value = {"items": []}
+    cluster_models = [_cluster_model_item("aim-radeon-base", RADEON_AIM_DEPLOYMENT_IMAGE_REF)]
+
+    with (
+        patch("app.custom_models.service.AIM_BASE_MODEL_SCOPE", "Cluster"),
+        patch("app.custom_models.service.aims_gateway.list_aim_cluster_models", return_value=cluster_models),
+    ):
+        await onboard_custom_model_source(
+            mock_kube_client,
+            mock_minio_client,
+            "test-namespace",
+            TEST_SUBMITTER,
+            _make_request(repo_id="meta-llama/Llama-3-8B", image=RADEON_AIM_DEPLOYMENT_IMAGE_REF),
+        )
+
+    mock_kube_client.custom_objects.create_namespaced_custom_object.assert_called_once()
+    mock_kube_client.custom_objects.delete_namespaced_custom_object.assert_not_called()
+    mock_kube_client.custom_objects.patch_namespaced_custom_object.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -1210,13 +1967,15 @@ def test_manifest_writes_custom_profile_to_aim_model_overrides() -> None:
     )
 
     overrides = manifest["spec"]["profiles"]["overrides"]
-    assert overrides["precision"] == "fp16"
-    assert overrides["engine"] == "vllm"
     assert overrides["engineArgs"] == {"max-model-len": 4096}
+    # The overrides schema has neither field; precision is kept on the annotation.
+    assert "engine" not in overrides
+    assert "precision" not in overrides
+    assert manifest["metadata"]["annotations"][MODEL_PRECISION_ANNOTATION] == "fp16"
 
 
 def test_manifest_persists_runtime_profile_fields_from_onboard_wizard() -> None:
-    """The onboard wizard's customProfile (canonical acceleratorModel, precision, engineArgs/engineEnv) must persist verbatim onto overrides."""
+    """The onboard wizard's customProfile (canonical acceleratorModel, engineArgs/engineEnv) must persist onto overrides."""
     manifest = _build_manifest(
         _make_request(
             description="",
@@ -1235,9 +1994,10 @@ def test_manifest_persists_runtime_profile_fields_from_onboard_wizard() -> None:
     )
 
     overrides = manifest["spec"]["profiles"]["overrides"]
-    # Precision and the canonical model name (not a device id) reach the spec.
+    # The canonical model name (not a device id) reaches the spec; precision is
+    # selector-only and stays off the overrides.
     assert overrides["acceleratorModel"] == "MI300X"
-    assert overrides["precision"] == "fp16"
+    assert "precision" not in overrides
     # Engine args / env vars persist as structured maps, not empty.
     assert overrides["engineArgs"] == {"max-model-len": 4096, "attention-backend": "TRITON_ATTN"}
     assert overrides["engineEnv"] == {"VLLM_ROCM_USE_AITER": "1"}
@@ -1263,7 +2023,6 @@ def test_manifest_stamped_fields_win_over_conflicting_custom_profile_keys() -> N
     assert overrides["image"] == TEST_IMAGE
     assert overrides["modelSources"][0]["modelId"] == "meta-llama/Llama-3-8B"
     assert overrides["modelSources"][0]["sourceUri"] == _SOURCE_URI
-    assert overrides["precision"] == "fp16"
 
 
 def test_manifest_without_custom_profile_omits_runtime_override_keys() -> None:
@@ -1283,20 +2042,6 @@ def test_manifest_treats_empty_custom_profile_as_no_extra_overrides() -> None:
     overrides = manifest["spec"]["profiles"]["overrides"]
     assert overrides["aimId"] == "meta-llama/Llama-3-8B"
     assert "precision" not in overrides
-
-
-def test_manifest_preserves_non_identifier_override_keys() -> None:
-    """customProfile is an opaque pass-through: keys that aren't valid Python identifiers must round-trip."""
-    manifest = _build_manifest(
-        _make_request(
-            description="",
-            custom_profile={"engine-args": {"max-model-len": 4096}, "foo.bar": "baz"},
-        )
-    )
-
-    overrides = manifest["spec"]["profiles"]["overrides"]
-    assert overrides["engine-args"] == {"max-model-len": 4096}
-    assert overrides["foo.bar"] == "baz"
 
 
 def test_onboard_request_rejects_conflicting_image_in_custom_profile() -> None:
@@ -1406,7 +2151,7 @@ async def test_repatch_merges_custom_profile_into_profiles_overrides(
         TEST_SUBMITTER,
         _make_request(
             repo_id="meta-llama/Meta-Llama-3-8B-Instruct",
-            custom_profile={"precision": "bf16"},
+            custom_profile={"precision": "bf16", "engineArgs": {"max-model-len": 4096}},
         ),
     )
 
@@ -1414,7 +2159,10 @@ async def test_repatch_merges_custom_profile_into_profiles_overrides(
     assert patch_call is not None
     patch_body = patch_call.kwargs.get("body") or patch_call.args[-1]
     overrides = patch_body["spec"]["profiles"]["overrides"]
-    assert overrides["precision"] == "bf16"
+    assert overrides["engineArgs"] == {"max-model-len": 4096}
+    # Precision is selector-only; it is kept on the annotation instead.
+    assert "precision" not in overrides
+    assert patch_body["metadata"]["annotations"][MODEL_PRECISION_ANNOTATION] == "bf16"
     assert overrides["aimId"] == "meta-llama/Meta-Llama-3-8B-Instruct"
 
 
@@ -1654,17 +2402,15 @@ async def test_onboard_conflict_on_same_display_name_different_repo(
 async def test_onboard_re_submission_with_bumped_family_tag_conflicts(
     mock_kube_client: AsyncMock, mock_minio_client: MagicMock
 ) -> None:
-    """Same model, new tag of an already-provisioned family, must 409.
+    """Same model, new tag of its family, must 409 because the model itself is built on the base.
 
-    Idempotency covers the same form including image. Changing the runtime tag
-    would otherwise repoint the shared base-model CR; update the model instead.
+    Idempotency covers the same form including image. Repointing the base would
+    change the runtime of the model being re-submitted; update the model instead.
     """
-    existing = _make_existing_aim_model()
-    mock_kube_client.custom_objects.list_namespaced_custom_object.return_value = {
-        "items": [existing.model_dump(by_alias=True)]
-    }
+    existing = _custom_model_deriving_from(_base_model_name_from_image_ref(TEST_IMAGE))
+    mock_kube_client.custom_objects.list_namespaced_custom_object.return_value = {"items": [existing]}
 
-    with pytest.raises(ConflictException, match="already uses image"):
+    with pytest.raises(ConflictException, match="already uses image.*Models .* are built on it"):
         await onboard_custom_model_source(
             mock_kube_client,
             mock_minio_client,
@@ -2191,13 +2937,13 @@ async def test_preview_does_not_onboard(mock_kube_client: AsyncMock, mock_minio_
 # --- speech-to-text onboarding ---
 
 
-_AUDIO_BASE_MODEL = min(AUDIO_CAPABLE_BASE_REPOSITORIES)
-_AUDIO_IMAGE = f"amdenterpriseai/{_AUDIO_BASE_MODEL}:1.0"
+_AUDIO_BASE_MODEL = "aim-instinct-vllm-audio-base"
+_AUDIO_IMAGE = f"amdenterpriseai/{_AUDIO_BASE_MODEL}:2026.12.0-rc1"
 _ASR_TAGS = ["transformers", "whisper", "automatic-speech-recognition", "audio"]
 
 
 def _make_base_profile(
-    precision: str = "bf16", metric: str = "latency", profile_type: str = "unoptimized"
+    precision: str | None = "bf16", metric: str = "latency", profile_type: str = "unoptimized"
 ) -> AIMProfileResource:
     """Base-role AIMProfile carrying the identity axes the ASR preset reads."""
     return AIMProfileResource(
@@ -2267,44 +3013,173 @@ async def test_onboard_speech_model_stamps_asr_engine_args(
     assert overrides["engineArgs"]["max-model-len"] == 448
 
 
+# The fields the AIMModel v1alpha2 CRD allows under spec.profiles.overrides
+# (aim-engine config/crd/bases/aim.eai.amd.com_aimmodels.yaml). precision, metric and
+# type exist only on derivedFrom.selector; the cluster never stores anything else.
+_AIM_MODEL_OVERRIDE_FIELDS = frozenset(
+    {
+        "acceleratorCount",
+        "acceleratorModel",
+        "acceleratorPartitioningMode",
+        "acceleratorVendor",
+        "aimId",
+        "containerEnv",
+        "engineArgs",
+        "engineEnv",
+        "features",
+        "image",
+        "modelId",
+        "modelSources",
+        "profileId",
+    }
+)
+
+# The customProfile the onboard wizard sends (runtimeProfileMappers.ts), including
+# imageFamilyId, acceleratorType and precision, which the overrides schema lacks.
+_WIZARD_CUSTOM_PROFILE = {
+    "imageFamilyId": "aim-base",
+    "acceleratorType": "gpu",
+    "acceleratorModel": "MI300X",
+    "acceleratorCount": 1,
+    "precision": "bf16",
+    "engineArgs": {"max-model-len": 4096},
+    "engineEnv": [{"name": "VLLM_ROCM_USE_AITER", "value": "1"}],
+}
+
+
 @pytest.mark.asyncio
-async def test_onboard_speech_model_populates_identity_axes_from_base_profiles(
+@pytest.mark.parametrize(
+    "custom_profile",
+    [None, _WIZARD_CUSTOM_PROFILE],
+    ids=["preset only", "with the wizard's customProfile"],
+)
+async def test_onboard_speech_model_writes_only_overrides_the_schema_allows(
+    mock_kube_client: AsyncMock, mock_minio_client: MagicMock, custom_profile: dict[str, Any] | None
+) -> None:
+    """The cluster never stores a field the AIMModel overrides schema lacks, so none may be written."""
+    overrides = await _onboard_asr(mock_kube_client, mock_minio_client, custom_profile=custom_profile)
+
+    assert set(overrides) <= _AIM_MODEL_OVERRIDE_FIELDS, set(overrides) - _AIM_MODEL_OVERRIDE_FIELDS
+
+
+@pytest.mark.parametrize(
+    "custom_profile",
+    [
+        _WIZARD_CUSTOM_PROFILE,
+        {
+            "precision": "bf16",
+            "metric": "latency",
+            "type": "optimized",
+            "engine": "vllm",
+            "engine-args": {"max-model-len": 4096},
+            "foo.bar": "baz",
+        },
+    ],
+    ids=["the wizard's customProfile", "identity axes, engine and unknown keys"],
+)
+def test_chat_model_manifest_writes_only_overrides_the_schema_allows(custom_profile: dict[str, Any]) -> None:
+    manifest = _build_manifest(_make_request(custom_profile=custom_profile))
+
+    overrides = manifest["spec"]["profiles"]["overrides"]
+    assert set(overrides) <= _AIM_MODEL_OVERRIDE_FIELDS, set(overrides) - _AIM_MODEL_OVERRIDE_FIELDS
+
+
+@pytest.mark.asyncio
+async def test_onboard_speech_model_takes_identity_axes_from_the_base(
     mock_kube_client: AsyncMock, mock_minio_client: MagicMock
 ) -> None:
-    """Stamped axes must come from the base profiles being derived from, never invented:
-    a value outside that matrix narrows the derivation instead of describing it."""
+    """The derived profiles carry the base profiles' precision, metric and type; the
+    onboard only uses the base precision to choose the vLLM dtype."""
     overrides = await _onboard_asr(mock_kube_client, mock_minio_client)
 
-    assert overrides["precision"] == "bf16"
-    assert overrides["metric"] == "latency"
-    assert overrides["type"] == "unoptimized"
-    # dtype tracks the resolved precision rather than a fixed value.
+    assert not {"precision", "metric", "type"} & set(overrides)
     assert overrides["engineArgs"]["dtype"] == "bfloat16"
 
 
 @pytest.mark.asyncio
-async def test_onboard_speech_model_records_backfilled_precision_on_the_annotation(
+async def test_onboard_speech_model_records_only_the_precision_the_user_chose(
     mock_kube_client: AsyncMock, mock_minio_client: MagicMock
 ) -> None:
-    """The CRD prunes precision from overrides, so the annotation is where it survives for the UI."""
+    """The precision annotation records the onboard choice; the base precision is not
+    backfilled into it."""
     body = await _onboard_asr_body(mock_kube_client, mock_minio_client)
+    assert MODEL_PRECISION_ANNOTATION not in body["metadata"]["annotations"]
 
-    assert body["metadata"]["annotations"][MODEL_PRECISION_ANNOTATION] == "bf16"
+    chosen = await _onboard_asr_body(
+        mock_kube_client,
+        mock_minio_client,
+        base_profiles=[_make_base_profile(precision="fp16"), _make_base_profile(precision="bf16")],
+        custom_profile={"precision": "fp16"},
+    )
+    assert chosen["metadata"]["annotations"][MODEL_PRECISION_ANNOTATION] == "fp16"
+    # The base precisions disagree, so the dtype is left to vLLM rather than the choice.
+    assert "dtype" not in chosen["spec"]["profiles"]["overrides"]["engineArgs"]
 
 
 @pytest.mark.asyncio
-async def test_onboard_speech_model_leaves_ambiguous_axis_to_the_derived_profile(
+async def test_onboard_speech_model_rejects_a_precision_the_audio_base_does_not_offer(
     mock_kube_client: AsyncMock, mock_minio_client: MagicMock
 ) -> None:
-    """Two base metrics give no single right answer; stamping either would narrow the derivation wrongly."""
+    """Deploy prefers a profile at the recorded precision and falls back to another
+    when none exists, so a precision no base profile offers would deploy a different
+    one than the user picked. It is refused before the custom model is created."""
+    with pytest.raises(ValidationException, match="offers only bf16"):
+        await _onboard_asr_body(mock_kube_client, mock_minio_client, custom_profile={"precision": "fp16"})
+
+    created_names = [
+        call.kwargs["body"]["metadata"]["name"]
+        for call in mock_kube_client.custom_objects.create_namespaced_custom_object.call_args_list
+    ]
+    assert all(name == _AUDIO_BASE_MODEL for name in created_names)
+    mock_minio_client.upload_object.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("chosen", "accepted"), [("BF16", True), (" bf16 ", False)])
+async def test_onboard_speech_model_checks_the_precision_as_deploy_matches_it(
+    mock_kube_client: AsyncMock, mock_minio_client: MagicMock, chosen: str, accepted: bool
+) -> None:
+    """Deploy matches the recorded precision case-insensitively but untrimmed, so the
+    check does the same: anything it accepts is a precision deploy can find."""
+    if accepted:
+        body = await _onboard_asr_body(mock_kube_client, mock_minio_client, custom_profile={"precision": chosen})
+        assert body["metadata"]["annotations"][MODEL_PRECISION_ANNOTATION] == chosen
+    else:
+        with pytest.raises(ValidationException, match="offers only bf16"):
+            await _onboard_asr_body(mock_kube_client, mock_minio_client, custom_profile={"precision": chosen})
+
+
+@pytest.mark.asyncio
+async def test_onboard_speech_model_keeps_a_chosen_precision_before_base_profiles_exist(
+    mock_kube_client: AsyncMock, mock_minio_client: MagicMock
+) -> None:
+    """With no base profiles emitted yet there is nothing to check the choice against."""
+    body = await _onboard_asr_body(
+        mock_kube_client, mock_minio_client, base_profiles=[], custom_profile={"precision": "fp16"}
+    )
+
+    assert body["metadata"]["annotations"][MODEL_PRECISION_ANNOTATION] == "fp16"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "precisions",
+    [("fp16", "bf16"), ("bf16", None), (None,)],
+    ids=["two precisions", "one base declares none", "no base declares one"],
+)
+async def test_onboard_speech_model_leaves_the_dtype_to_vllm_when_base_precisions_disagree(
+    mock_kube_client: AsyncMock, mock_minio_client: MagicMock, precisions: tuple[str | None, ...]
+) -> None:
+    """No single base precision means no single right dtype, so vLLM auto-detects it.
+    A base with no precision counts: the dtype would land on its derived profile too."""
     overrides = await _onboard_asr(
         mock_kube_client,
         mock_minio_client,
-        base_profiles=[_make_base_profile(metric="latency"), _make_base_profile(metric="throughput")],
+        base_profiles=[_make_base_profile(precision=precision) for precision in precisions],
     )
 
-    assert "metric" not in overrides
-    assert overrides["precision"] == "bf16"
+    assert "dtype" not in overrides["engineArgs"]
+    assert overrides["engineArgs"]["limit-mm-per-prompt"] == {"audio": 1}
 
 
 @pytest.mark.asyncio
@@ -2373,12 +3248,12 @@ async def test_onboard_speech_model_blames_the_malformed_image_not_the_audio_run
 
 
 @pytest.mark.asyncio
-async def test_onboard_speech_model_surfaces_a_kubernetes_failure_resolving_axes(
+async def test_onboard_speech_model_surfaces_a_kubernetes_failure_resolving_the_base_precision(
     mock_kube_client: AsyncMock, mock_minio_client: MagicMock
 ) -> None:
     """A transient K8s failure must not masquerade as "this namespace has no base
     profiles". Both yield an empty list under strict=False, but only one of them
-    means the resolved axes are trustworthy."""
+    means the resolved base precision is trustworthy."""
     mock_kube_client.custom_objects.list_namespaced_custom_object.return_value = {"items": []}
     mock_kube_client.custom_objects.get_namespaced_custom_object.side_effect = ApiException(status=404)
 
@@ -2400,7 +3275,7 @@ async def test_onboard_speech_model_surfaces_a_kubernetes_failure_resolving_axes
 
 
 @pytest.mark.asyncio
-async def test_onboard_speech_model_resolves_axes_from_the_audio_base_only(
+async def test_onboard_speech_model_reads_the_base_precision_from_the_audio_base_only(
     mock_kube_client: AsyncMock, mock_minio_client: MagicMock
 ) -> None:
     """A namespace that already onboarded a chat model also holds aim-base, and its
@@ -2426,18 +3301,109 @@ async def test_onboard_speech_model_resolves_axes_from_the_audio_base_only(
 
 
 @pytest.mark.asyncio
-async def test_onboard_speech_model_leaves_axes_unset_when_no_base_profiles_exist_yet(
+async def test_onboard_speech_model_leaves_the_dtype_unset_when_no_base_profiles_exist_yet(
     mock_kube_client: AsyncMock, mock_minio_client: MagicMock
 ) -> None:
     """The audio base is a different image from the chat base, so the first speech
     onboard into a namespace creates it and reads back nothing — aim-engine has not
-    reconciled yet. Onboard still succeeds; the axes and the dtype stay unset."""
+    reconciled yet. Onboard still succeeds; the dtype stays unset."""
     overrides = await _onboard_asr(mock_kube_client, mock_minio_client, base_profiles=[])
 
     for axis in ("precision", "metric", "type"):
         assert axis not in overrides
     assert "dtype" not in overrides["engineArgs"]
     assert overrides["engineArgs"]["max-model-len"] == 448
+
+
+@pytest.mark.asyncio
+async def test_onboard_speech_model_checks_profiles_of_an_existing_base_on_the_same_tag(
+    mock_kube_client: AsyncMock, mock_minio_client: MagicMock
+) -> None:
+    """A base already on the selected tag was not repointed, so its profiles describe that
+    tag and the precision check still applies, as it does for every later speech import."""
+    current_base = _build_aim_base_model_manifest(
+        namespace="test-namespace", image_ref=_AUDIO_IMAGE, model_name=_AUDIO_BASE_MODEL
+    )
+
+    def get_object(**kwargs: Any) -> dict:
+        if kwargs["name"] == _AUDIO_BASE_MODEL:
+            return current_base
+        raise ApiException(status=404)
+
+    mock_kube_client.custom_objects.get_namespaced_custom_object.side_effect = get_object
+    mock_kube_client.custom_objects.list_namespaced_custom_object.return_value = {"items": []}
+
+    with (
+        patch(
+            "app.custom_models.service.list_base_role_profiles",
+            return_value=[_make_base_profile(precision="fp16")],
+        ) as list_profiles,
+        pytest.raises(ValidationException, match="offers only fp16"),
+    ):
+        await onboard_custom_model_source(
+            mock_kube_client,
+            mock_minio_client,
+            "test-namespace",
+            TEST_SUBMITTER,
+            _make_request(
+                repo_id="openai/whisper-large-v3",
+                tags=_ASR_TAGS,
+                image=_AUDIO_IMAGE,
+                custom_profile={"precision": "bf16"},
+            ),
+        )
+
+    list_profiles.assert_awaited_once()
+    mock_kube_client.custom_objects.patch_namespaced_custom_object.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_onboard_speech_model_ignores_profiles_of_the_tag_its_base_was_repointed_from(
+    mock_kube_client: AsyncMock, mock_minio_client: MagicMock
+) -> None:
+    """Until aim-engine reconciles a repointed base, its profiles describe the previous
+    tag. Validating against them could refuse a precision the new tag offers, or pin
+    the old tag's dtype, so a repointed base is treated like one with no profiles yet."""
+    stale_base = _build_aim_base_model_manifest(
+        namespace="test-namespace",
+        image_ref=f"amdenterpriseai/{_AUDIO_BASE_MODEL}:0.11",
+        model_name=_AUDIO_BASE_MODEL,
+    )
+
+    def get_object(**kwargs: Any) -> dict:
+        if kwargs["name"] == _AUDIO_BASE_MODEL:
+            return stale_base
+        raise ApiException(status=404)
+
+    def apply_patch(**kwargs: Any) -> dict:
+        stale_base["spec"].update(kwargs["body"]["spec"])
+        return stale_base
+
+    mock_kube_client.custom_objects.get_namespaced_custom_object.side_effect = get_object
+    mock_kube_client.custom_objects.patch_namespaced_custom_object.side_effect = apply_patch
+    mock_kube_client.custom_objects.list_namespaced_custom_object.return_value = {"items": []}
+    stale_profiles = [_make_base_profile(precision="fp16")]
+
+    with patch("app.custom_models.service.list_base_role_profiles", return_value=stale_profiles) as list_profiles:
+        await onboard_custom_model_source(
+            mock_kube_client,
+            mock_minio_client,
+            "test-namespace",
+            TEST_SUBMITTER,
+            _make_request(
+                repo_id="openai/whisper-large-v3",
+                tags=_ASR_TAGS,
+                image=_AUDIO_IMAGE,
+                custom_profile={"precision": "bf16"},
+            ),
+        )
+
+    list_profiles.assert_not_called()
+    patch_kwargs = mock_kube_client.custom_objects.patch_namespaced_custom_object.call_args.kwargs
+    assert patch_kwargs["body"] == {"spec": {"image": _AUDIO_IMAGE}}
+    created = mock_kube_client.custom_objects.create_namespaced_custom_object.call_args.kwargs["body"]
+    assert created["metadata"]["annotations"][MODEL_PRECISION_ANNOTATION] == "bf16"
+    assert "dtype" not in created["spec"]["profiles"]["overrides"]["engineArgs"]
 
 
 @pytest.mark.asyncio
@@ -2468,3 +3434,102 @@ async def test_onboard_non_speech_model_is_untouched_by_the_asr_path(
     assert "engineArgs" not in overrides
     assert "precision" not in overrides
     assert "metric" not in overrides
+
+
+@pytest.mark.asyncio
+async def test_onboard_speech_model_records_transcription_capability(
+    mock_kube_client: AsyncMock, mock_minio_client: MagicMock
+) -> None:
+    """The capability is decided with the runtime, so later tag edits cannot change it."""
+    body = await _onboard_asr_body(mock_kube_client, mock_minio_client)
+
+    assert body["metadata"]["annotations"][CAPABILITY_ANNOTATION] == "transcription"
+
+
+@pytest.mark.asyncio
+async def test_onboard_chat_model_records_chat_capability(
+    mock_kube_client: AsyncMock, mock_minio_client: MagicMock
+) -> None:
+    mock_kube_client.custom_objects.list_namespaced_custom_object.return_value = {"items": []}
+    mock_kube_client.custom_objects.get_namespaced_custom_object.side_effect = ApiException(status=404)
+    created_bodies: list[dict] = []
+
+    def record_create(*_args: Any, body: dict, **_kwargs: Any) -> dict:
+        created_bodies.append(body)
+        return body
+
+    mock_kube_client.custom_objects.create_namespaced_custom_object.side_effect = record_create
+
+    await onboard_custom_model_source(
+        mock_kube_client,
+        mock_minio_client,
+        "test-namespace",
+        TEST_SUBMITTER,
+        _make_request(tags=["text-generation"]),
+    )
+
+    # The base-image AIMModel is created first, the custom model second.
+    assert created_bodies[-1]["metadata"]["annotations"][CAPABILITY_ANNOTATION] == "chat"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("custom_profile", "expected"),
+    [(None, None), ({"precision": "bf16"}, "bf16")],
+    ids=["no precision chosen clears the old one", "a chosen precision replaces it"],
+)
+async def test_reonboard_replaces_the_recorded_precision(
+    mock_kube_client: AsyncMock,
+    mock_minio_client: MagicMock,
+    custom_profile: dict[str, Any] | None,
+    expected: str | None,
+) -> None:
+    """Re-onboarding replaces the onboard choices. The model is patched with a
+    merge-patch, which keeps any annotation it omits, so an earlier precision must be
+    cleared explicitly or deploy would keep preferring it."""
+    existing = _make_existing_aim_model()
+    existing.metadata.annotations[MODEL_PRECISION_ANNOTATION] = "fp8"
+    mock_kube_client.custom_objects.list_namespaced_custom_object.return_value = {
+        "items": [existing.model_dump(by_alias=True)]
+    }
+    mock_kube_client.custom_objects.get_namespaced_custom_object.side_effect = ApiException(status=404)
+    mock_kube_client.custom_objects.patch_namespaced_custom_object.return_value = existing.model_dump(by_alias=True)
+
+    await onboard_custom_model_source(
+        mock_kube_client,
+        mock_minio_client,
+        "test-namespace",
+        TEST_SUBMITTER,
+        _make_request(repo_id="meta-llama/Meta-Llama-3-8B-Instruct", custom_profile=custom_profile),
+    )
+
+    patch_body = mock_kube_client.custom_objects.patch_namespaced_custom_object.call_args.kwargs["body"]
+    annotations = patch_body["metadata"]["annotations"]
+    assert MODEL_PRECISION_ANNOTATION in annotations
+    assert annotations[MODEL_PRECISION_ANNOTATION] == expected
+
+
+@pytest.mark.asyncio
+async def test_reonboard_recomputes_the_recorded_capability(
+    mock_kube_client: AsyncMock, mock_minio_client: MagicMock
+) -> None:
+    """Re-onboarding re-runs the runtime decision, so it rewrites the capability with it:
+    a model recorded as transcription and re-onboarded from a chat source becomes chat."""
+    existing = _make_existing_aim_model()
+    existing.metadata.annotations[CAPABILITY_ANNOTATION] = "transcription"
+    mock_kube_client.custom_objects.list_namespaced_custom_object.return_value = {
+        "items": [existing.model_dump(by_alias=True)]
+    }
+    mock_kube_client.custom_objects.get_namespaced_custom_object.side_effect = ApiException(status=404)
+    mock_kube_client.custom_objects.patch_namespaced_custom_object.return_value = existing.model_dump(by_alias=True)
+
+    await onboard_custom_model_source(
+        mock_kube_client,
+        mock_minio_client,
+        "test-namespace",
+        TEST_SUBMITTER,
+        _make_request(repo_id="meta-llama/Meta-Llama-3-8B-Instruct", tags=["text-generation"]),
+    )
+
+    patch_body = mock_kube_client.custom_objects.patch_namespaced_custom_object.call_args.kwargs["body"]
+    assert patch_body["metadata"]["annotations"][CAPABILITY_ANNOTATION] == "chat"

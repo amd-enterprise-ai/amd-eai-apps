@@ -63,9 +63,7 @@ export const UserRoles: React.FC<Props> = ({ user }) => {
       z.object({
         role: z
           .string()
-          .nonempty(
-            t('detail.projectsAndRoles.roles.form.role.selected') || '',
-          ),
+          .nonempty(t('detail.projectsAndRoles.roles.form.role.selected')),
       }),
     [t],
   );
@@ -111,9 +109,7 @@ export const UserRoles: React.FC<Props> = ({ user }) => {
         {isRoleManagementEnabled && (
           <ActionButton
             tertiary
-            aria-label={
-              t('detail.projectsAndRoles.roles.actions.edit.title') || ''
-            }
+            aria-label={t('detail.projectsAndRoles.roles.actions.edit.title')}
             color="primary"
             size="sm"
             onPress={onOpen}

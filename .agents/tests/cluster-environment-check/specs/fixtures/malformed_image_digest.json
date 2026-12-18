@@ -1,0 +1,7 @@
+{
+  "get pods -A --field-selector=status.phase=Running -o json": [
+    0,
+    "{\"items\": [{\"metadata\": {\"namespace\": \"project-example\", \"name\": \"gpu-workload\"}, \"spec\": {\"containers\": [{\"resources\": {\"requests\": {\"amd.com/gpu\": \"1\"}}}]}, \"status\": {\"phase\": \"Running\"}}, {\"metadata\": {\"namespace\": \"airm\", \"name\": \"airm-api-example\", \"labels\": {\"app\": \"airm-api\"}}, \"spec\": {\"containers\": [{\"name\": \"airm\"}]}, \"status\": {\"phase\": \"Running\", \"conditions\": [{\"type\": \"Ready\", \"status\": \"True\"}], \"containerStatuses\": [{\"name\": \"airm\", \"image\": \"registry.example.com/airm-api:2.0.4-rc.1\", \"imageID\": \"registry.example.com/airm-api@sha256:not-a-digest\"}]}}, {\"metadata\": {\"namespace\": \"aiwb\", \"name\": \"aiwb-api-example\", \"labels\": {\"app\": \"aiwb-api\"}}, \"spec\": {\"containers\": [{\"name\": \"aiwb\"}]}, \"status\": {\"phase\": \"Running\", \"conditions\": [{\"type\": \"Ready\", \"status\": \"True\"}], \"containerStatuses\": [{\"name\": \"aiwb\", \"image\": \"registry.example.com/aiwb-api:2.0.4-rc.1\", \"imageID\": \"registry.example.com/aiwb-api@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}]}}]}",
+    ""
+  ]
+}

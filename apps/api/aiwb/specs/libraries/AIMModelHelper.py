@@ -10,6 +10,7 @@ Python libraries.
 """
 
 import base64
+import hashlib
 import io
 import json
 import os
@@ -18,16 +19,19 @@ import struct
 import subprocess
 import tempfile
 import uuid
+import zipfile
 from pathlib import Path
 from typing import Any
 from urllib.parse import SplitResult, urlsplit, urlunsplit
 
 import requests
+import yaml
 from minio import Minio
 from minio.error import S3Error
 from robot.api import logger
 from robot.api.deco import keyword
 from robot.api.exceptions import SkipExecution
+from robot.errors import ExecutionFailed
 from robot.libraries.BuiltIn import BuiltIn
 
 
@@ -45,6 +49,8 @@ def _split_store_url(value: str) -> SplitResult:
 
 _KUBECTL_TIMEOUT = 60
 _UPLOAD_TIMEOUT = 60
+# A part at storage's minimum non-final size is tens of megabytes, which a slow link needs longer for.
+_LARGE_UPLOAD_TIMEOUT = 300
 # Annotation the onboarding flow stamps with the upstream repo id; the models
 # grid/detail responses carry it so a listed model can be located by source.
 _CANONICAL_REPO_ID_ANNOTATION = "aiwb.apps.eai.amd.com/canonical-repo-id"
@@ -54,10 +60,7 @@ _FINE_TUNING_WORKLOAD_TYPE_LABEL = "airm.silogen.ai/workload-type"
 _FINE_TUNING_WORKLOAD_TYPE = "FINE_TUNING"
 _ONBOARD_REVISION_ANNOTATION = "airm.silogen.ai/revision"
 _ONBOARD_SOURCE_SHA_ANNOTATION = "aiwb.apps.eai.amd.com/source-sha"
-_S3_BUCKET_URL_RAW = os.getenv(
-    "AIWB_SPECS_S3_BUCKET_URL",
-    "http://filer-s3.seaweedfs-instance.svc.cluster.local:80",
-)
+_S3_BUCKET_URL_RAW = os.getenv("AIWB_SPECS_S3_BUCKET_URL") or "http://filer-s3.seaweedfs-instance.svc.cluster.local:80"
 
 
 def _canonical_bucket_url(raw: str) -> SplitResult:
@@ -291,6 +294,64 @@ def cluster_gpu_accelerator_model(accelerators: list[dict[str, Any]], onboard_im
 # Bookkeeping label the suite puts on custom models it creates, so a later run can tell its own
 # models from a finished run's. It is test bookkeeping, not behavior under test.
 _RUN_ID_LABEL = "e2e.silogen.ai/run-id"
+
+
+@keyword("Fail Without Retry")
+def fail_without_retry(message: str) -> None:
+    """Fail the test now, even inside Wait Until Keyword Succeeds.
+
+    A plain Fail inside a polled keyword is retried until the wait's timeout, so a state that can
+    never recover (a Failed job) would still cost the whole wait. A syntax-flagged failure is the
+    one Robot refuses to retry; it fails only the running test, not the suite.
+    """
+    raise ExecutionFailed(message, syntax=True)
+
+
+@keyword("AIMModel Has No Supported Profiles")
+def aimmodel_has_no_supported_profiles(name: str, namespace: str) -> bool:
+    """True when the controller reports ManagedProfilesReady=False with reason NoSupportedProfiles.
+
+    That reason lives on the AIMModel condition, not in the API's phase.status, so it is read from
+    the cluster. An unreadable model is reported as False: the caller keeps polling instead of
+    ending a wait on a guess.
+    """
+    try:
+        result = subprocess.run(
+            ["kubectl", "get", "aimmodels", name, "-n", namespace, "-o", "json"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=_KUBECTL_TIMEOUT,
+        )
+        if result.returncode != 0:
+            return False
+        conditions = (json.loads(result.stdout).get("status") or {}).get("conditions") or []
+    except (FileNotFoundError, subprocess.TimeoutExpired, ValueError, AttributeError):
+        return False
+    return any(
+        isinstance(c, dict)
+        and c.get("type") == "ManagedProfilesReady"
+        and c.get("status") == "False"
+        and c.get("reason") == "NoSupportedProfiles"
+        for c in conditions
+    )
+
+
+@keyword("Fail Without Retry If Custom Model Onboarding Is Terminal")
+def fail_without_retry_if_custom_model_terminal(state: str, target_status: str, name: str, namespace: str) -> None:
+    """End a polled wait at once when a custom model can no longer reach the target state.
+
+    Terminal means the API reports Failed, or the controller reports NoSupportedProfiles; the
+    cluster is only read when the API state alone does not already decide it.
+    """
+    if state == target_status:
+        return
+    unsupported = state != "Failed" and aimmodel_has_no_supported_profiles(name, namespace)
+    if state == "Failed" or unsupported:
+        fail_without_retry(
+            f"Custom model onboarding reached a terminal state (state={state}, "
+            f"no supported profiles={unsupported}) while waiting for {target_status}"
+        )
 
 
 @keyword("New E2E Run Id")
@@ -820,6 +881,128 @@ def classify_finetuned_model_status(status: str, target_status: str) -> str:
     return _STATUS_WAITING
 
 
+@keyword("Describe Finetuned Model Status")
+def describe_finetuned_model_status(model_status: dict[str, Any]) -> str:
+    """Summarise one polled AIMModel status block the way the engine explains it.
+
+    A bare status word such as ``Degraded`` does not say what holds the model back, so a poll that
+    times out on it can only be diagnosed with cluster access. The engine records the reason on
+    every condition that is not yet true, and the managed-profile counts show whether any serving
+    option is usable, so both are carried into the poll's failure message.
+    """
+    parts = [str(model_status.get("status") or "unknown")]
+    blocking = [
+        f"{condition.get('type')}={condition.get('reason') or '?'}"
+        + (f" ({condition['message']})" if condition.get("message") else "")
+        for condition in model_status.get("conditions") or []
+        if condition.get("status") != "True"
+    ]
+    if blocking:
+        parts.append("not ready: " + "; ".join(blocking))
+    counts = model_status.get("managedProfiles") or {}
+    if counts:
+        parts.append("managed profiles: " + ", ".join(f"{key}={value}" for key, value in counts.items()))
+    return " | ".join(parts)
+
+
+# What "AIM is deployed and running" does with a service it found already deployed for the model.
+_EXISTING_SERVICE_REUSE = "reuse"
+_EXISTING_SERVICE_WAIT = "wait"
+_EXISTING_SERVICE_REPLACE = "replace"
+
+
+@keyword("Existing AIM Service Action")
+def existing_aim_service_action(service: dict[str, Any], pinned_profile: str | None) -> str:
+    """Decide whether a service already deployed for the selected model can be used as it is.
+
+    Returns "reuse" for a Running service, "wait" for one still coming up, and "replace" for
+    anything else. With a profile pinned, only a service pinned to that exact profile qualifies: a
+    service found by model name alone may serve a different profile of the same model (a CPU/EPYC
+    one, or a larger GPU one), while the test's quota and hardware expectations are sized against
+    the pinned one. A service is replaced when it was deployed without that pin, even if it resolved
+    to the same profile (it was deployed by selector), and when it carries runtime overrides on top
+    of the pin (a different accelerator count or engine settings). In neither case does it serve the
+    profile exactly as the test pinned it.
+    """
+    if pinned_profile:
+        spec = service.get("spec") or {}
+        if (spec.get("profile") or {}).get("name") != pinned_profile or spec.get("profileOverrides"):
+            return _EXISTING_SERVICE_REPLACE
+    status = (service.get("status") or {}).get("status")
+    if status == "Running":
+        return _EXISTING_SERVICE_REUSE
+    if status in ("Pending", "Starting"):
+        return _EXISTING_SERVICE_WAIT
+    return _EXISTING_SERVICE_REPLACE
+
+
+_DEPLOYMENT_DISPLAY_NAME_ANNOTATION = "aiwb.apps.eai.amd.com/display-name"
+
+
+def _deployed_as_plain_default(service: dict[str, Any]) -> bool:
+    """Whether the service looks exactly like a deploy with no options: one replica, no custom
+    name, no runtime overrides, no adapters and no scaling policy. Anything another test set or
+    changed on it (a name, a scaling policy, adapters) would be what a later test observes."""
+    spec = service.get("spec") or {}
+    annotations = (service.get("metadata") or {}).get("annotations") or {}
+    if annotations.get(_DEPLOYMENT_DISPLAY_NAME_ANNOTATION):
+        return False
+    if spec.get("profileOverrides") or spec.get("adapters") or spec.get("autoScaling"):
+        return False
+    # The engine records the default mode, "static", on a deployment made without one.
+    if spec.get("adapterMode") not in (None, "static"):
+        return False
+    return all(spec.get(field) in (None, 1) for field in ("replicas", "minReplicas", "maxReplicas"))
+
+
+@keyword("Existing Unnamed AIM Service Action")
+def existing_unnamed_aim_service_action(service: dict[str, Any], pinned_profile: str | None) -> str:
+    """Like ``Existing AIM Service Action``, for a test that needs a deployment with no custom name.
+
+    Such a test only reads the deployment, so a Running one deployed with no options is reused
+    instead of redeployed, which would cost a cold start. A service that carries a custom name, or
+    that another test scaled, renamed or gave adapters, is replaced: the test would see that
+    change instead of the default deployment it describes.
+    """
+    if not _deployed_as_plain_default(service):
+        return _EXISTING_SERVICE_REPLACE
+    return existing_aim_service_action(service, pinned_profile)
+
+
+@keyword("The unnamed AIM deployment is reused or deployed fresh")
+def reuse_or_deploy_unnamed_aim_service() -> None:
+    """Leaves ``TEST_AIM_ID`` pointing at a Running deployment of ``TEST_AIM_NAME`` made with no
+    options, deploying one only when the project has none it can reuse or wait for (see
+    ``Existing Unnamed AIM Service Action``). The cluster calls stay in the Robot keywords this runs.
+    """
+    builtin = BuiltIn()
+    namespace = builtin.run_keyword("Get Project Namespace")
+    existing = builtin.run_keyword(
+        "Find Existing AIM Service", namespace, builtin.get_variable_value("${TEST_AIM_NAME}")
+    )
+    if existing is not None:
+        service_id = existing["id"]
+        builtin.set_test_variable("${TEST_AIM_ID}", service_id)
+        pinned = builtin.get_variable_value("${TEST_AIM_PROFILE_NAME}")
+        action = existing_unnamed_aim_service_action(existing, pinned)
+        if action == _EXISTING_SERVICE_REUSE:
+            logger.info(f"AIM service {service_id} already running without a custom name, reusing")
+            return
+        if action == _EXISTING_SERVICE_WAIT:
+            builtin.run_keyword("Wait for the AIM once per suite", service_id)
+            return
+        builtin.run_keyword("Undeploy AIM", service_id, namespace, "expected_status=any")
+        builtin.run_keyword("Wait for AIM workload to reach state", "Deleted", "timeout=120")
+    deploy_data = builtin.run_keyword("Valid AIM deploy data is prepared")
+    response = builtin.run_keyword(
+        "Deploy AIM", builtin.get_variable_value("${TEST_AIM_NAME}"), deploy_data, namespace, "expected_status=202"
+    )
+    service_id = response.json()["id"]
+    builtin.set_test_variable("${TEST_AIM_ID}", service_id)
+    builtin.run_keyword("AIM deployment is recorded as created by this suite", service_id, namespace)
+    builtin.run_keyword("Wait for the AIM once per suite", service_id)
+
+
 @keyword("Apply Multiple Dummy AIMModel CRs")
 def apply_multiple_dummy_aim_model_crs(
     namespace: str,
@@ -845,7 +1028,16 @@ def aim_model_cr_should_be_absent(name: str, namespace: str) -> None:
     """Assert the AIMModel CR is no longer present in the namespace."""
     try:
         result = subprocess.run(
-            ["kubectl", "get", "aimmodels", name, "-n", namespace],
+            [
+                "kubectl",
+                "get",
+                "aimmodels",
+                name,
+                "-n",
+                namespace,
+                "-o",
+                "jsonpath=deletionTimestamp={.metadata.deletionTimestamp} finalizers={.metadata.finalizers}",
+            ],
             capture_output=True,
             text=True,
             check=False,
@@ -856,7 +1048,7 @@ def aim_model_cr_should_be_absent(name: str, namespace: str) -> None:
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"kubectl get timed out after {_KUBECTL_TIMEOUT}s for AIMModel {name}")
     if result.returncode == 0:
-        raise AssertionError(f"AIMModel CR {name} still exists in namespace {namespace}")
+        raise AssertionError(f"AIMModel CR {name} still exists in namespace {namespace} ({result.stdout.strip()})")
     stderr_lower = result.stderr.lower()
     if "not found" not in stderr_lower and "notfound" not in stderr_lower:
         raise RuntimeError(f"kubectl get failed unexpectedly (not a 'not found' error): {result.stderr}")
@@ -1800,6 +1992,11 @@ def _safetensors_bytes(tensors: dict[str, tuple[tuple[int, int], bytes]]) -> byt
 
 
 def _lora_adapter_weights() -> bytes:
+    """The safetensors file of the fixture adapter's factor pairs."""
+    return _safetensors_bytes(_lora_adapter_tensors())
+
+
+def _lora_adapter_tensors() -> dict[str, tuple[tuple[int, int], bytes]]:
     """Build one rank-r LoRA factor pair per targeted module, under the tensor names PEFT gives them.
 
     The names carry the base model's own module path, which is how a loader matches a factor pair to
@@ -1818,7 +2015,7 @@ def _lora_adapter_weights() -> bytes:
             (_ADAPTER_HIDDEN_SIZE, _ADAPTER_RANK),
             bytes(element_count * _LORA_DTYPE_BYTES),
         )
-    return _safetensors_bytes(tensors)
+    return tensors
 
 
 _ADAPTER_WEIGHT_PAYLOADS = {
@@ -1856,6 +2053,66 @@ def write_adapter_weights_to_project_storage(namespace: str, name: str) -> str:
     return f"s3://{_MINIO_BUCKET}/{prefix}"
 
 
+@keyword("Write Large Adapter Weights To Project Storage")
+def write_large_adapter_weights_to_project_storage(namespace: str, name: str, size_mb: int) -> dict[str, str]:
+    """As the weights writer, but with an adapter of about ``size_mb`` MiB.
+
+    The bulk is one more LoRA factor pair, on the output head, filled with random bytes: the export
+    compresses what it streams, and anything less random would shrink to a fraction of the size the
+    scenario asked for. Returns the storage URI of the prefix as ``uri`` and the SHA-256 of the
+    weights file as ``weights_sha256``, so an export can be checked to carry these exact weights.
+    """
+    size_bytes = int(size_mb) * 1024 * 1024
+    head_size = size_bytes // (2 * _ADAPTER_RANK * _LORA_DTYPE_BYTES)
+    element_count = _ADAPTER_RANK * head_size
+    tensors = _lora_adapter_tensors()
+    tensors["base_model.model.lm_head.lora_A.weight"] = (
+        (_ADAPTER_RANK, head_size),
+        os.urandom(element_count * _LORA_DTYPE_BYTES),
+    )
+    tensors["base_model.model.lm_head.lora_B.weight"] = (
+        (head_size, _ADAPTER_RANK),
+        os.urandom(element_count * _LORA_DTYPE_BYTES),
+    )
+    payloads = dict(_ADAPTER_WEIGHT_PAYLOADS, **{"adapter_model.safetensors": _safetensors_bytes(tensors)})
+    client = _minio_client(namespace)
+    prefix = _adapter_prefix(namespace, name)
+    for filename, payload in payloads.items():
+        client.put_object(_MINIO_BUCKET, f"{prefix}{filename}", io.BytesIO(payload), length=len(payload))
+    return {
+        "uri": f"s3://{_MINIO_BUCKET}/{prefix}",
+        "weights_sha256": hashlib.sha256(payloads["adapter_model.safetensors"]).hexdigest(),
+    }
+
+
+@keyword("Exported Adapter Weights Should Have Digest")
+def exported_adapter_weights_should_have_digest(files: dict, sha256: str) -> None:
+    """Fail unless the unpacked archive's weights file hashes to ``sha256``."""
+    weights = files.get("adapter_model.safetensors")
+    if weights is None:
+        raise AssertionError(f"The archive carries no adapter_model.safetensors; it holds {sorted(files)}")
+    actual = hashlib.sha256(weights).hexdigest()
+    if actual != sha256:
+        raise AssertionError(
+            f"The exported weights ({len(weights)} bytes, sha256 {actual}) are not the adapter's (sha256 {sha256})"
+        )
+
+
+@keyword("Write Adapter Files To Project Storage")
+def write_adapter_files_to_project_storage(namespace: str, name: str, files: dict) -> str:
+    """Put the given files, as they are, under a fresh adapter prefix in the project's storage.
+
+    Unlike the weights writer, nothing is generated: every path in ``files`` is written with the
+    bytes it maps to, so a manifest among them lands beside the weights exactly as an export
+    carried it. No CR is created. Returns the storage URI of the prefix.
+    """
+    client = _minio_client(namespace)
+    prefix = _adapter_prefix(namespace, name)
+    for path, payload in files.items():
+        client.put_object(_MINIO_BUCKET, f"{prefix}{path}", io.BytesIO(payload), length=len(payload))
+    return f"s3://{_MINIO_BUCKET}/{prefix}"
+
+
 _FINE_TUNED_ADAPTER_DIR = "checkpoint-final-adapter"
 # A run-level file standing in for what a run writes beside its checkpoints -- nothing registers
 # it, so only reclaiming the whole run folder removes it.
@@ -1889,12 +2146,20 @@ def fine_tuned_adapter_location_in_run(run_uri: str) -> str:
     return f"{run_uri.rstrip('/')}/{_FINE_TUNED_ADAPTER_DIR}"
 
 
+def _payload_for_adapter_path(path: str) -> bytes:
+    """Bytes to write at one path under an adapter's storage.
+
+    A path whose filename is one of the PEFT files gets that file's real content; any other gets
+    content of its own, distinct from every sibling, so no two files of one adapter ever hold the
+    same content -- a comparison that swapped them would otherwise pass while the adapter came
+    back rearranged.
+    """
+    return _ADAPTER_WEIGHT_PAYLOADS.get(path.rsplit("/", 1)[-1], f"e2e adapter file at {path}\n".encode())
+
+
 @keyword("Upload Adapter Weights To Provided Locations")
 def upload_adapter_weights_to_provided_locations(uploads: list) -> None:
     """Write a file to each upload location the platform handed back on registration.
-
-    A location whose name is one of the PEFT files gets that file's real content; any other gets
-    content of its own, distinct from every sibling.
 
     Each location is a pre-signed URL, and the signature covers the host it was issued for, so it
     has to be used exactly as given -- an install that advertises an address the test runner cannot
@@ -1905,10 +2170,7 @@ def upload_adapter_weights_to_provided_locations(uploads: list) -> None:
 
     for upload in uploads:
         path = upload["path"]
-        # Anything the PEFT set does not cover carries its own path in its bytes, so no two files
-        # of one adapter ever hold the same content -- a comparison that swapped them would
-        # otherwise pass while the adapter came back rearranged.
-        payload = _ADAPTER_WEIGHT_PAYLOADS.get(path.rsplit("/", 1)[-1], f"e2e adapter file at {path}\n".encode())
+        payload = _payload_for_adapter_path(path)
         try:
             response = requests.put(upload["url"], data=payload, timeout=_UPLOAD_TIMEOUT, verify=False)
         except requests.RequestException as exc:
@@ -1918,6 +2180,59 @@ def upload_adapter_weights_to_provided_locations(uploads: list) -> None:
             ) from exc
         if response.status_code >= 400:
             raise AssertionError(f"Uploading {path} failed with HTTP {response.status_code}: {response.text}")
+
+
+def _as_verify_flag(verify_ssl: object) -> bool:
+    """Read a ${VERIFY_SSL} value, which arrives as a bool or as text from the command line."""
+    return str(verify_ssl).strip().upper() not in ("FALSE", "0", "NO", "")
+
+
+@keyword("Upload Multipart Part And Get Etag")
+def upload_multipart_part_and_get_etag(url: str, path: str, verify_ssl: object = True) -> str:
+    """PUT one multipart part's bytes to its presigned URL and return the ETag storage assigned it.
+
+    ``verify_ssl`` carries the run's ${VERIFY_SSL}; omitted, certificates are verified.
+
+    Uses the same per-path content convention as a direct upload, so a single-part multipart
+    upload of a PEFT file produces the same content a direct PUT would have.
+    """
+    return _put_multipart_part(url, _payload_for_adapter_path(path), path, verify_ssl, _UPLOAD_TIMEOUT)
+
+
+@keyword("Upload Zero Filled Multipart Part And Get Etag")
+def upload_zero_filled_multipart_part_and_get_etag(
+    url: str, path: str, size_bytes: int, verify_ssl: object = True
+) -> str:
+    """PUT a part of ``size_bytes`` zero bytes and return the ETag storage assigned it.
+
+    Lets a scenario move a part as large as storage's minimum non-final part size without holding it
+    in memory or on disk: the part is a sparse temporary file, so only the transfer itself costs.
+    """
+    with tempfile.TemporaryFile() as sparse:
+        sparse.truncate(int(size_bytes))
+        return _put_multipart_part(url, sparse, path, verify_ssl, _LARGE_UPLOAD_TIMEOUT)
+
+
+def _put_multipart_part(url: str, data: Any, path: str, verify_ssl: object, timeout: int) -> str:
+    """PUT one part and return its bare ETag.
+
+    The ETag is quote-stripped before it is returned: storage quotes it per RFC 7232, but the
+    multipart-complete endpoint expects the bare value and quotes it again itself before telling
+    storage which parts to assemble.
+    """
+    try:
+        response = requests.put(url, data=data, timeout=timeout, verify=_as_verify_flag(verify_ssl))
+    except requests.RequestException as exc:
+        raise RuntimeError(
+            f"Could not reach the multipart part URL issued for {path}: {exc}. The install is advertising an "
+            "object-storage address callers cannot reach -- check 'minio.externalUrl'."
+        ) from exc
+    if response.status_code >= 400:
+        raise AssertionError(f"Uploading part for {path} failed with HTTP {response.status_code}: {response.text}")
+    etag = response.headers.get("ETag")
+    if not etag:
+        raise AssertionError(f"Storage did not return an ETag for the part uploaded at {path}")
+    return etag.strip('"')
 
 
 @keyword("Fetch Downloaded Adapter Files")
@@ -1944,6 +2259,109 @@ def fetch_downloaded_adapter_files(files: list) -> dict:
             raise AssertionError(f"Fetching {path} failed with HTTP {response.status_code}: {response.text}")
         fetched[path] = response.content
     return fetched
+
+
+@keyword("Unpack Exported Adapter Archive")
+def unpack_exported_adapter_archive(content: bytes, root: str) -> dict:
+    """Open an exported adapter archive and return its files keyed by path inside the adapter.
+
+    The archive has to open cleanly and pass its integrity check, and everything in it has to sit
+    below a single top-level folder named ``root`` -- the adapter's own name, which is what the
+    receiver ends up with once it is extracted. An archive spilling files straight into the
+    receiver's working directory is the failure a zip extracted by hand would otherwise reveal too
+    late, and a folder under another name would extract to a directory the receiver did not ask for. Every
+    member name has to be a plain relative path, listed once: an absolute path, a backslash, an
+    empty segment or a ``.``/``..`` segment would land a file somewhere other than where the archive
+    claims once it is extracted, and a repeated name leaves it unclear which copy a receiver keeps.
+    The top-level folder is stripped, so the paths line up with the ones a download or the adapter's
+    storage reports. Returns the bytes per path.
+    """
+    try:
+        archive = zipfile.ZipFile(io.BytesIO(content))
+    except zipfile.BadZipFile as exc:
+        raise AssertionError(f"The export did not arrive as a readable zip archive: {exc}") from exc
+    with archive:
+        broken = archive.testzip()
+        if broken is not None:
+            raise AssertionError(f"{broken} is damaged inside the exported archive")
+        names = [info.filename for info in archive.infolist() if not info.is_dir()]
+        if not names:
+            raise AssertionError("The exported archive holds no files")
+        repeated = sorted({name for name in names if names.count(name) > 1})
+        if repeated:
+            raise AssertionError(f"The archive lists these members more than once: {repeated}")
+        for name in names:
+            _assert_archive_member_name_is_safe(name)
+        roots = {name.split("/", 1)[0] for name in names}
+        if len(roots) != 1 or any("/" not in name for name in names):
+            raise AssertionError(f"The archive does not keep everything under one folder; top level is {sorted(roots)}")
+        if roots != {root}:
+            raise AssertionError(f"The archive's folder is named {next(iter(roots))!r}, not {root!r}")
+        return {name.removeprefix(f"{root}/"): archive.read(name) for name in names}
+
+
+def _assert_archive_member_name_is_safe(name: str) -> None:
+    """Fail unless ``name`` is a plain relative path that extracts to the place it names."""
+    if name.startswith("/"):
+        raise AssertionError(f"The archive holds {name!r}, an absolute path that escapes wherever it is extracted")
+    if "\\" in name:
+        raise AssertionError(f"The archive holds {name!r}, whose backslash some extractors read as a separator")
+    segments = name.split("/")
+    if "" in segments:
+        raise AssertionError(f"The archive holds {name!r}, which has an empty path segment")
+    if "." in segments or ".." in segments:
+        raise AssertionError(f"The archive holds {name!r}, which steps through a '.' or '..' path segment")
+
+
+def _exported_adapter_manifest(files: dict) -> dict:
+    """Parse the manifest an exported archive carries at the root of the adapter."""
+    if _ADAPTER_MANIFEST_FILENAME not in files:
+        raise AssertionError(f"The archive carries no {_ADAPTER_MANIFEST_FILENAME}; it holds {sorted(files)}")
+    manifest = yaml.safe_load(files[_ADAPTER_MANIFEST_FILENAME])
+    if not isinstance(manifest, dict):
+        raise AssertionError(f"{_ADAPTER_MANIFEST_FILENAME} in the archive is not a mapping: {manifest!r}")
+    return manifest
+
+
+def _assert_equal(what: str, actual: Any, expected: Any) -> None:
+    if actual != expected:
+        raise AssertionError(f"{what} is {actual!r}, expected {expected!r}")
+
+
+@keyword("Exported Manifest Should Describe The Adapter")
+def exported_manifest_should_describe_the_adapter(
+    files: dict, model_id: str, compatible_with: list, rank: int, display_name: str, description: str
+) -> None:
+    """Assert the manifest in an unpacked export names the adapter as the project records it."""
+    manifest = _exported_adapter_manifest(files)
+    _assert_equal("The manifest's modelId", manifest.get("modelId"), model_id)
+    _assert_equal("The manifest's compatibleWith", manifest.get("compatibleWith"), compatible_with)
+    _assert_equal("The manifest's rank", manifest.get("rank"), int(rank))
+    _assert_equal("The manifest's displayName", manifest.get("displayName"), display_name)
+    _assert_equal("The manifest's description", manifest.get("description"), description)
+
+
+@keyword("Exported Manifest Should Record How The Adapter Was Trained")
+def exported_manifest_should_record_how_the_adapter_was_trained(
+    files: dict, hyperparameters_json: str, datasets_json: str
+) -> None:
+    """Assert the manifest in an unpacked export repeats the training provenance given as JSON text.
+
+    The provenance is held as the JSON the project stores it as, so it is parsed here rather than
+    compared as text, which would depend on key order and spacing.
+    """
+    manifest = _exported_adapter_manifest(files)
+    _assert_equal("The manifest's hyperparameters", manifest.get("hyperparameters"), json.loads(hyperparameters_json))
+    _assert_equal("The manifest's trainingDatasets", manifest.get("trainingDatasets"), json.loads(datasets_json))
+
+
+@keyword("Artifact Should Record Training Hyperparameters")
+def artifact_should_record_training_hyperparameters(annotations: dict, expected_json: str) -> None:
+    """Assert an artifact's annotations record the training hyperparameters given as JSON text."""
+    key = "aiwb.apps.eai.amd.com/training-hyperparameters"
+    if key not in annotations:
+        raise AssertionError("The adapter records nothing about how it was trained")
+    _assert_equal("The recorded training hyperparameters", json.loads(annotations[key]), json.loads(expected_json))
 
 
 @keyword("Fetched Adapter Files Should Be Whole")
@@ -1976,8 +2394,13 @@ def fetched_adapter_files_should_be_whole(files: list, fetched: dict) -> None:
 
 
 @keyword("Downloaded Files Should Match What Storage Holds")
-def downloaded_files_should_match_what_storage_holds(offered: list[str], stored: list[str], uri: str) -> None:
+def downloaded_files_should_match_what_storage_holds(
+    offered: list[str], stored: list[str], uri: str, source: str = "Download"
+) -> None:
     """Assert the offered paths are exactly what storage holds, each relative to the adapter's prefix.
+
+    ``source`` names what offered them, for the failure message: a download and an export's archive
+    are held to the same comparison, and a mismatch has to name the one that failed.
 
     Whole paths, not filenames: a download that dropped a file nested under the prefix, or offered
     it flattened onto the root, hands the receiver something they cannot rebuild the adapter from --
@@ -1989,7 +2412,7 @@ def downloaded_files_should_match_what_storage_holds(offered: list[str], stored:
     if offered_set != expected:
         missing = expected - offered_set
         extra = offered_set - expected
-        raise AssertionError(f"Download is missing {sorted(missing)} and offers unexpected {sorted(extra)}")
+        raise AssertionError(f"{source} is missing {sorted(missing)} and offers unexpected {sorted(extra)}")
 
 
 @keyword("Every Downloaded File Should Have A Link And A Size")
@@ -2089,6 +2512,49 @@ def adapter_location_should_hold_exactly(namespace: str, uri: str, expected: dic
             )
 
 
+@keyword("Adapter Location Should Have No Unfinished Uploads")
+def adapter_location_should_have_no_unfinished_uploads(namespace: str, uri: str) -> None:
+    """Assert no multipart upload is still open under an adapter's storage location.
+
+    Parts of an unfinished upload are not listed as objects, so an object listing cannot show
+    whether discarding the adapter also discarded the transfer it was in the middle of.
+    """
+    client = _minio_client(namespace)
+    prefix = _prefix_from_storage_location(uri)
+    names = sorted(name for name in _open_multipart_upload_names(client, _MINIO_BUCKET) if name.startswith(prefix))
+    if names:
+        raise AssertionError(f"Unfinished uploads remain under {uri} after the adapter was deleted: {names}")
+
+
+def _open_multipart_upload_names(client: Minio, bucket: str) -> list[str]:
+    """Object names of every open multipart upload in the bucket, across all listing pages.
+
+    The listing is bucket-wide, not scoped to one adapter: MinIO only matches a requested prefix
+    against the exact key of an upload, so the caller filters. That makes the first page
+    unreliable on its own -- other adapters' uploads can fill it and push the one being looked
+    for onto a later page, which would let a leaked upload pass unnoticed. Both continuation
+    markers are followed until storage reports the listing complete.
+    """
+    names: list[str] = []
+    key_marker: str | None = None
+    upload_id_marker: str | None = None
+    while True:
+        page = client._list_multipart_uploads(bucket, key_marker=key_marker, upload_id_marker=upload_id_marker)
+        names.extend(upload.object_name for upload in page.uploads)
+        if not page.is_truncated:
+            return names
+        next_markers = (page.next_key_marker, page.next_upload_id_marker)
+        # A truncated page that does not move the markers would be re-requested forever, and
+        # stopping quietly would verify only part of the bucket.
+        if next_markers == (key_marker, upload_id_marker) or not any(next_markers):
+            raise AssertionError(
+                f"Storage reported a truncated listing of unfinished uploads but gave no new position "
+                f"to continue from (key marker {page.next_key_marker!r}, upload ID marker "
+                f"{page.next_upload_id_marker!r}), so the absence of leaked uploads cannot be verified"
+            )
+        key_marker, upload_id_marker = next_markers
+
+
 @keyword("Objects Stored At Adapter Location")
 def objects_stored_at_adapter_location(namespace: str, uri: str) -> list[str]:
     """Every object key currently held under an adapter's storage location, sorted.
@@ -2169,6 +2635,8 @@ def apply_aim_artifact_cr(
     display_name: str = "",
     rank: int | None = None,
     submitter: str = "",
+    training_hyperparameters: str = "",
+    training_datasets: str = "",
 ) -> str:
     """Apply a minimal AIMArtifact CR standing in for a produced adapter artifact.
 
@@ -2195,8 +2663,8 @@ def apply_aim_artifact_cr(
     fine-tuning run's own output carries — the label the adapter-attribution check matches
     on. Leave empty for an artifact that should not be attributable to any run.
 
-    ``description``, ``display_name``, and ``submitter``, when non-empty, mirror the annotations
-    produced by a fine-tuning job.
+    ``description``, ``display_name``, ``submitter``, ``training_hyperparameters``, and
+    ``training_datasets``, when non-empty, mirror annotations produced by a fine-tuning job.
 
     ``rank`` stamps optional ``spec.rank`` when the producing run declares it.
     """
@@ -2212,6 +2680,10 @@ def apply_aim_artifact_cr(
         annotation_values["aiwb.apps.eai.amd.com/display-name"] = display_name
     if submitter:
         annotation_values["airm.silogen.ai/submitter"] = submitter
+    if training_hyperparameters:
+        annotation_values["aiwb.apps.eai.amd.com/training-hyperparameters"] = training_hyperparameters
+    if training_datasets:
+        annotation_values["aiwb.apps.eai.amd.com/training-datasets"] = training_datasets
     annotations = ""
     if annotation_values:
         values = "".join(f"    {key}: {json.dumps(value)}\n" for key, value in annotation_values.items())
@@ -2249,6 +2721,54 @@ def apply_aim_artifact_cr(
     )
     _apply_yaml(yaml_body, namespace, f"AIMArtifact CR {name}")
     return name
+
+
+@keyword("Apply AIMArtifact CR Created After")
+def apply_aim_artifact_cr_created_after(
+    earlier: str, name: str, namespace: str, attempts: int = 10, **fields: Any
+) -> str:
+    """Apply an AIMArtifact CR whose creation timestamp is strictly later than ``earlier``'s.
+
+    Kubernetes stamps creation times to the second, so CRs applied back to back can tie, and a
+    scenario about creation order then passes by accident. A tied CR is deleted and applied again
+    under ``name`` plus the attempt number, which sorts directly after ``name``, until the clock
+    moves on. ``fields`` are passed to ``Apply AIMArtifact CR``. Returns the name of the kept CR.
+    """
+    earlier_created = _creation_timestamp("aimartifacts", earlier, namespace)
+    for attempt in range(int(attempts)):
+        candidate = name if attempt == 0 else f"{name}{attempt}"
+        apply_aim_artifact_cr(candidate, namespace, **fields)
+        # RFC 3339 UTC timestamps of one precision order as strings.
+        if _creation_timestamp("aimartifacts", candidate, namespace) > earlier_created:
+            return candidate
+        _kubectl(
+            ["delete", "aimartifacts", candidate, "-n", namespace, "--wait", f"--timeout={_KUBECTL_TIMEOUT}s"],
+            f"aimartifacts/{candidate}",
+        )
+    raise AssertionError(
+        f"AIMArtifact CR {name} was created in the same second as {earlier} on all {attempts} attempts"
+    )
+
+
+def _creation_timestamp(plural: str, name: str, namespace: str) -> str:
+    return _kubectl(
+        ["get", plural, name, "-n", namespace, "-o", "jsonpath={.metadata.creationTimestamp}"],
+        f"{plural}/{name}",
+    )
+
+
+def _kubectl(args: list[str], error_label: str) -> str:
+    try:
+        result = subprocess.run(
+            ["kubectl", *args], capture_output=True, text=True, check=False, timeout=_KUBECTL_TIMEOUT * 2
+        )
+    except FileNotFoundError:
+        raise RuntimeError(f"kubectl not found on PATH — cannot {args[0]} {error_label}")
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"kubectl {args[0]} timed out for {error_label}")
+    if result.returncode != 0:
+        raise RuntimeError(f"kubectl {args[0]} {error_label} failed: {result.stderr}")
+    return result.stdout.strip()
 
 
 @keyword("Apply AIMArtifact CR Recording Storage Outside The Project")

@@ -31,6 +31,7 @@ Create project and verify status
     ...    Tests: POST /projects → returns 200 with project details and status
     ...    Note: Project creation is asynchronous, status is pending, provisioning, or Ready
     [Tags]    projects    create    status    smoke
+    [Timeout]    5 minutes
 
     Given a cluster exists in system
     And valid project data is prepared
@@ -142,6 +143,22 @@ Delete project and verify namespace removal
     Then response status should be 204
     And the project should not exist in database
     And project namespace should not exist in cluster
+
+Delete a project that still holds its namespace and queue
+    [Documentation]    Regression scenario for ordinary project deletion: a test project left behind by a cancelled run
+    ...    is removed through the API without a trace, so its namespace and queue are gone and the queue configuration
+    ...    stays usable for the next run. It does not exercise the nightly's own cleanup step, which runs on the CI host
+    ...    and is proven by a live run and by unit tests.
+    [Tags]    projects    delete    namespace    kubectl    leftovers
+
+    Given a ready project from a cancelled run was left behind
+
+    When the leftover project is removed
+
+    Then the project should not exist in database
+    And project namespace should not exist in cluster
+    And project queue should not exist in cluster
+    And queue configuration should be ready
 
 Add users to project
     [Documentation]    Verify that users can be added to a project via POST /projects/{id}/users

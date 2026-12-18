@@ -69,7 +69,7 @@ def test_workload_creation(tmp_path: Path) -> None:
     assert workload.metadata is not None
     assert workload.metadata.id == "test-workload"
     assert workload.metadata.type == "application"
-    assert workload.chart_name == "test-workload"
+    assert workload.chart_name == "test-chart"
     assert workload.type == "application"
     assert workload.is_registerable
     assert str(workload) == "test-workload"
@@ -85,6 +85,35 @@ def test_workload_creation(tmp_path: Path) -> None:
     assert "signature" in upload_data
     assert "files" in upload_data
     assert len(upload_data["files"]) == 2
+
+
+@pytest.mark.parametrize("chart_yaml", [None, "version: 1.0.0", "name: '  '", "name: [unterminated"])
+def test_workload_without_chart_name_is_not_registerable(tmp_path: Path, chart_yaml: str | None) -> None:
+    """A chart is registered under its Chart.yaml name, so one without a usable name is skipped."""
+    metadata_dir = tmp_path / "test-workload" / "helm" / "overrides" / "dev-center"
+    metadata_dir.mkdir(parents=True)
+    yaml.dump({"id": "test-workload", "type": "application"}, (metadata_dir / "_metadata.yaml").open("w"))
+    if chart_yaml is not None:
+        (tmp_path / "test-workload" / "helm" / "Chart.yaml").write_text(chart_yaml)
+
+    workload = Workload(path=tmp_path / "test-workload")
+
+    assert workload.chart_name is None
+    assert not workload.is_registerable
+
+
+def test_workload_with_an_undecodable_chart_file_is_not_registerable(tmp_path: Path) -> None:
+    """One corrupt Chart.yaml skips that workload instead of aborting registration of the others."""
+    chart_dir = tmp_path / "test-workload" / "helm"
+    metadata_dir = chart_dir / "overrides" / "dev-center"
+    metadata_dir.mkdir(parents=True)
+    yaml.dump({"id": "test-workload", "type": "application"}, (metadata_dir / "_metadata.yaml").open("w"))
+    (chart_dir / "Chart.yaml").write_bytes(b"name: \xff\xfe-chart\n")
+
+    workload = Workload(path=tmp_path / "test-workload")
+
+    assert workload.chart_name is None
+    assert not workload.is_registerable
 
 
 @patch.object(config, "ALLOWED_CHART_PATHS", ["templates/", "Chart.yaml", "values.yaml", "overrides/models/"])

@@ -10,7 +10,7 @@ from contextlib import contextmanager
 import urllib3
 from loguru import logger
 from minio import Minio
-from minio.datatypes import Object
+from minio.datatypes import Object, Part
 from minio.deleteobjects import DeleteObject
 from minio.error import S3Error
 from tenacity import retry, stop_after_attempt, wait_exponential
@@ -232,6 +232,122 @@ class MinioClient:
         """
         return self.client.presigned_get_object(bucket, object_name, expires=expires, request_date=request_date)
 
+    def create_multipart_upload(self, bucket: str, object_name: str) -> str:
+        """Start a multipart upload and return its upload ID.
+
+        Calls the SDK's underscore-prefixed S3 verb method directly: minio-py has no public entry
+        point for starting a multipart upload without also supplying the bytes (``fput_object``
+        does both internally). This wrapper is the only place that reaches into that internal, so a
+        future SDK release that changes it is a one-file fix.
+        """
+        return self.client._create_multipart_upload(bucket, object_name, headers={})  # noqa: SLF001
+
+    def generate_presigned_multipart_part_url(
+        self,
+        bucket: str,
+        object_name: str,
+        upload_id: str,
+        part_number: int,
+        expires: datetime.timedelta,
+        request_date: datetime.datetime | None = None,
+    ) -> str:
+        """Return a presigned PUT URL for one part of an in-progress multipart upload.
+
+        ``partNumber`` and ``uploadId`` as query parameters are what turn a plain object PUT into an
+        UploadPart call against S3-compatible storage; ``get_presigned_url`` accepts them through its
+        public ``extra_query_params`` argument, so this needs no private SDK access.
+        """
+        return self.client.get_presigned_url(
+            "PUT",
+            bucket,
+            object_name,
+            expires,
+            request_date=request_date,
+            extra_query_params={"partNumber": str(part_number), "uploadId": upload_id},
+        )
+
+    def complete_multipart_upload(
+        self,
+        bucket: str,
+        object_name: str,
+        upload_id: str,
+        parts: list[tuple[int, str]],
+    ) -> None:
+        """Assemble the parts a multipart upload already received into one object.
+
+        ``parts`` is ``(part_number, etag)`` pairs — the minimum a caller that only ever requested
+        presigned PUT URLs can know about a part, since it never sees the SDK's own ``Part`` type.
+        """
+        self.client._complete_multipart_upload(  # noqa: SLF001
+            bucket,
+            object_name,
+            upload_id,
+            [Part(part_number=number, etag=etag) for number, etag in parts],
+        )
+
+    def abort_multipart_upload(self, bucket: str, object_name: str, upload_id: str) -> None:
+        """Abort an in-progress multipart upload, discarding any parts already received.
+
+        Storage raises ``S3Error`` with code ``NoSuchUpload`` for an upload ID it no longer
+        recognizes (already completed, already aborted, or never existed). This method does not
+        catch it; the caller decides whether that is a failure.
+        """
+        self.client._abort_multipart_upload(bucket, object_name, upload_id)  # noqa: SLF001
+
+    def list_multipart_uploads(self, bucket: str, prefix: str) -> list[tuple[str, str]]:
+        """Return ``(object_name, upload_id)`` for every multipart upload in progress under a prefix.
+
+        Used when an artifact is deleted: the object name and ID are enough to abort each unfinished
+        upload, without the caller having kept state of its own.
+
+        The listing is requested without a prefix and filtered here because MinIO's
+        ListMultipartUploads only returns uploads whose key equals the requested prefix, so a
+        directory-style prefix would silently match nothing and leave the uploads open.
+        """
+        uploads: list[tuple[str, str]] = []
+        key_marker: str | None = None
+        upload_id_marker: str | None = None
+        while True:
+            result = self.client._list_multipart_uploads(  # noqa: SLF001
+                bucket,
+                key_marker=key_marker,
+                upload_id_marker=upload_id_marker,
+            )
+            uploads.extend(
+                (upload.object_name, upload.upload_id)
+                for upload in result.uploads
+                if upload.upload_id and upload.object_name.startswith(prefix)
+            )
+            if not result.is_truncated:
+                return uploads
+
+            next_key_marker = result.next_key_marker
+            # minio-py parses NextUploadIdMarker into an attribute nothing can read, so this is
+            # always None there. Storage defines the next markers as the last upload returned, so
+            # taking the ID from it keeps a key with several open uploads from being skipped past
+            # when a page ends in the middle of them.
+            next_upload_id_marker = result.next_upload_id_marker
+            if next_upload_id_marker is None and next_key_marker and result.uploads:
+                last_upload = result.uploads[-1]
+                if last_upload.object_name == next_key_marker:
+                    next_upload_id_marker = last_upload.upload_id
+
+            # A truncated page that gives no position to resume from, or the one already resumed
+            # from, would re-request the same page forever. A partial list is not returned: the
+            # caller aborts exactly what it is given and then deletes the record that would let a
+            # retry find the rest, so failing here is what keeps the unread uploads recoverable.
+            if not next_key_marker or (next_key_marker, next_upload_id_marker) == (key_marker, upload_id_marker):
+                logger.warning(
+                    f"Multipart upload listing in bucket {bucket} was truncated without a usable "
+                    f"continuation marker after {len(uploads)} uploads under {prefix}"
+                )
+                raise ExternalServiceError(
+                    message="Could not list every in-progress multipart upload",
+                    detail=f"Listing in bucket {bucket} was truncated without a usable continuation marker",
+                )
+            key_marker = next_key_marker
+            upload_id_marker = next_upload_id_marker
+
     def is_externally_addressable(self) -> bool:
         """Whether URLs signed by this client can be resolved by a caller outside the cluster.
 
@@ -263,17 +379,32 @@ class MinioClient:
         )
 
 
+# Errors storage raises because of what the caller sent, which retrying cannot fix. The multipart
+# codes surface when parts are assembled.
+_CLIENT_CAUSED_ERROR_CODES = frozenset(
+    {
+        "InvalidRequest",
+        "MalformedXML",
+        "InvalidArgument",
+        "InvalidPart",
+        "InvalidPartOrder",
+        "EntityTooSmall",
+        "EntityTooLarge",
+    }
+)
+
+
 def map_s3_error_to_domain_exception(s3_error: S3Error, context: str) -> BaseApiException:
     """
     Map S3Error to appropriate domain exception based on error code.
     """
     error_code = s3_error.code
 
-    if error_code in ["NoSuchKey", "NoSuchBucket"]:
+    if error_code in ["NoSuchKey", "NoSuchBucket", "NoSuchUpload"]:
         return NotFoundException(message=f"File not found in storage: {context}", detail=str(s3_error))
     elif error_code in ["AccessDenied", "InvalidAccessKeyId", "SignatureDoesNotMatch"]:
         return ForbiddenException(message=f"Access denied to storage: {context}", detail=str(s3_error))
-    elif error_code in ["InvalidRequest", "MalformedXML", "InvalidArgument"]:
+    elif error_code in _CLIENT_CAUSED_ERROR_CODES:
         return ValidationException(message=f"Invalid storage request: {context}", detail=str(s3_error))
     else:
         # For InternalError, SlowDown, ServiceUnavailable, etc.

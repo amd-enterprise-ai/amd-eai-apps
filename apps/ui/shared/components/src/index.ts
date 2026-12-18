@@ -31,6 +31,7 @@ export * from './ModalForm';
 export * from './NumberField';
 export * from './Navigation';
 export * from './Popover';
+export * from './ProgressCircle';
 export * from './Radio';
 export * from './RelevantDocs';
 export * from './Separator';

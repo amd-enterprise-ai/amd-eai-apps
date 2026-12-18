@@ -106,15 +106,19 @@ export const CatalogItemCard = ({
     >
       {secondaryAction!.label}
     </ActionButton>
-  ) : !isPending && isDeployed && readyAction ? (
-    <ActionButton
-      primary
-      size="sm"
-      color="secondary"
-      onPress={() => readyAction.onPress(item)}
-    >
-      {readyAction.label}
-    </ActionButton>
+  ) : !isPending && isDeployed ? (
+    // A deployed item without a ready action has nothing to open; it must not fall back
+    // to the primary action, which would offer to deploy it again.
+    readyAction && (
+      <ActionButton
+        primary
+        size="sm"
+        color="secondary"
+        onPress={() => readyAction.onPress(item)}
+      >
+        {readyAction.label}
+      </ActionButton>
+    )
   ) : primaryAction ? (
     <ActionButton
       primary
@@ -189,22 +193,41 @@ export const CatalogItemCard = ({
               formatMoreCount={(count) => t('card.tagsMoreCount', { count })}
             />
           </div>
-          <ButtonGroup>
-            {mainButton}
+          {mainButton ? (
+            <ButtonGroup>
+              {mainButton}
+              <ActionsDropdown
+                actions={overflowActions}
+                isDisabled={overflowActions.length === 0}
+              >
+                <ActionButton
+                  primary
+                  size="sm"
+                  color={isFailedMain ? failedActionColor : undefined}
+                  aria-label={t('card.actionsMenu')}
+                  isDisabled={overflowActions.length === 0}
+                  icon={<IconChevronDown size={16} />}
+                />
+              </ActionsDropdown>
+            </ButtonGroup>
+          ) : (
+            // Without a main action, a lone chevron reads as a broken button, so the menu gets
+            // a label of its own.
             <ActionsDropdown
               actions={overflowActions}
               isDisabled={overflowActions.length === 0}
             >
               <ActionButton
-                primary
+                tertiary
                 size="sm"
-                color={isFailedMain ? failedActionColor : undefined}
                 aria-label={t('card.actionsMenu')}
                 isDisabled={overflowActions.length === 0}
-                icon={<IconChevronDown size={16} />}
-              />
+                endContent={<IconChevronDown size={16} />}
+              >
+                {t('card.actions')}
+              </ActionButton>
             </ActionsDropdown>
-          </ButtonGroup>
+          )}
         </div>
       </CardFooter>
     </Card>

@@ -44,9 +44,10 @@ router = APIRouter(tags=["Fine-tuning"])
         canonical model name, the recipe's GPU count, and the AMD device IDs
         and display names of the compatible accelerators.
     """),
+    responses={**EXTERNAL_SERVICE_RESPONSES},
 )
 async def list_finetunable_models_endpoint(
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_session, scope="function"),
     kube_client: KubernetesClient = Depends(get_kube_client),
 ) -> ListResponse[FinetunableModelResponse]:
     models = await get_finetunable_models(session, kube_client)
@@ -69,11 +70,14 @@ async def list_finetunable_models_endpoint(
         `GET /fine-tuning/models` would emit for that model, including
         the compatible GPU set.
     """),
-    responses={404: {"description": "Finetunable model not found, or not compatible with the cluster's GPUs."}},
+    responses={
+        **EXTERNAL_SERVICE_RESPONSES,
+        404: {"description": "Finetunable model not found, or not compatible with the cluster's GPUs."},
+    },
 )
 async def get_finetunable_model_endpoint(
     name: str = Path(..., description="Canonical name of the finetunable base model"),
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_session, scope="function"),
     kube_client: KubernetesClient = Depends(get_kube_client),
 ) -> FinetunableModelResponse:
     models = await get_finetunable_models(session, kube_client)
@@ -101,7 +105,7 @@ async def get_finetunable_model_endpoint(
         filter is applied before pagination so `total` reflects only
         fine-tuned models, not the raw AIMModel count.
     """),
-    responses={**PROJECT_ACCESS_RESPONSES},
+    responses={**PROJECT_ACCESS_RESPONSES, **EXTERNAL_SERVICE_RESPONSES},
 )
 async def list_project_fine_tuned_models(
     query: QueryParam[ListFineTuningModelsQuery],
@@ -178,7 +182,7 @@ async def delete_project_fine_tuned_model(
     project: str = Depends(ensure_access_to_project),
     kube_client: KubernetesClient = Depends(get_kube_client),
     minio_client: MinioClient = Depends(get_minio_client),
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_session, scope="function"),
     force: bool = Query(False, description="Delete even if active deployments exist"),
 ) -> None:
     # Type-scoped: 404 when the resource exists but isn't a fine-tuning model.
@@ -209,6 +213,7 @@ async def delete_project_fine_tuned_model(
     response_description="Job submitted; poll workloadId for progress.",
     responses={
         **PROJECT_ACCESS_RESPONSES,
+        **EXTERNAL_SERVICE_RESPONSES,
         400: {"description": "Base model has no weights URI (not fully onboarded)."},
         404: {
             "description": "Project or namespace not found, or base model not found, or dataset not found in the project."
@@ -220,7 +225,7 @@ async def create_fine_tuning_job(
     request: FineTuningJobRequest = Body(...),
     project: str = Depends(ensure_access_to_project),
     submitter: str = Depends(get_user_email),
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_session, scope="function"),
     kube_client: KubernetesClient = Depends(get_kube_client),
 ) -> FinetuneJobResponse:
     return await run_finetune_model_workload(
@@ -256,6 +261,6 @@ async def create_fine_tuning_job(
 async def cancel_fine_tuning_job(
     job_id: UUID = Path(..., description="Workload UUID of the fine-tuning job"),
     project: str = Depends(ensure_access_to_project),
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_session, scope="function"),
 ) -> None:
     await delete_fine_tuning_job(session=session, namespace=project, workload_id=job_id)

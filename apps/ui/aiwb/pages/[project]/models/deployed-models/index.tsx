@@ -10,15 +10,11 @@ import {
   aiwbDocumentationMapping,
   RelevantDocs,
 } from '@amdenterpriseai/components';
-import {
-  DOCS_WORKBENCH_BASE,
-  type WithDocumentationLink,
-} from '@amdenterpriseai/utils/app';
 
 import DeployedModels from '@/components/features/models/DeployedModels';
 import { buildPageBreadcrumb } from '@/lib/app/breadcrumbs';
 
-const DeployedModelsPage: React.FC & WithDocumentationLink = () => (
+const DeployedModelsPage: React.FC = () => (
   <div className="min-h-full flex flex-col w-full">
     <div className="flex-1 flex flex-col min-h-0">
       <div className="mt-8">
@@ -50,7 +46,5 @@ export async function getServerSideProps(context: GetServerSidePropsContext) {
     },
   };
 }
-
-DeployedModelsPage.documentationLink = `${DOCS_WORKBENCH_BASE}/models.html`;
 
 export default DeployedModelsPage;

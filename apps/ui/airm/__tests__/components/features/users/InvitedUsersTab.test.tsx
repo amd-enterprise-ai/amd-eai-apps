@@ -3,14 +3,19 @@
 // SPDX-License-Identifier: MIT
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 
+import { useAccessControl } from '@/hooks/useAccessControl';
 import { mockInvitedUsersResponse } from '@/__mocks__/services/app/users.data';
-
-import { InvitedUsersTab } from '@/components/features/users/InvitedUsersTab';
-
+import { InvitedUsersTab } from '@/components/features/users';
 import wrapper from '@/__tests__/ProviderWrapper';
 import '@testing-library/jest-dom';
 
-// Mock the dependencies
+const mockCancelInvitation = vi.fn();
+const mockResendInvitation = vi.fn();
+const mockInvalidateQueries = vi.fn();
+const mockToastSuccess = vi.fn();
+const mockToastError = vi.fn();
+const mutationConfigs: Array<any> = [];
+
 vi.mock('@tanstack/react-query', async (importOriginal) => {
   const actual = (await importOriginal()) as any;
   return {
@@ -22,12 +27,16 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
       refetch: vi.fn(),
       dataUpdatedAt: new Date(),
     })),
-    useMutation: vi.fn(() => ({
-      mutate: vi.fn(),
-      isPending: false,
-    })),
+    useMutation: vi.fn((config: any) => {
+      mutationConfigs.push(config);
+      const mutate =
+        mutationConfigs.length === 1
+          ? mockCancelInvitation
+          : mockResendInvitation;
+      return { mutate, isPending: false };
+    }),
     useQueryClient: vi.fn(() => ({
-      invalidateQueries: vi.fn(),
+      invalidateQueries: mockInvalidateQueries,
     })),
   };
 });
@@ -37,8 +46,8 @@ vi.mock('@amdenterpriseai/hooks', async (importOriginal) => ({
   ...(await importOriginal()),
   useSystemToast: () => ({
     toast: {
-      success: vi.fn(),
-      error: vi.fn(),
+      success: mockToastSuccess,
+      error: mockToastError,
     },
   }),
 }));
@@ -57,10 +66,18 @@ describe('InvitedUsersTab', () => {
   const mockOnInviteUserClick = vi.fn();
 
   beforeEach(() => {
+    mutationConfigs.length = 0;
     vi.clearAllMocks();
+    vi.mocked(useAccessControl).mockReturnValue({
+      isRoleManagementEnabled: true,
+      isInviteEnabled: true,
+      isAdministrator: true,
+      smtpEnabled: true,
+      isTempPasswordRequired: false,
+    });
   });
 
-  it('should render invited users list', () => {
+  it('renders invited users list', () => {
     render(
       <InvitedUsersTab
         initialData={mockInvitedUsersResponse}
@@ -74,7 +91,7 @@ describe('InvitedUsersTab', () => {
     });
   });
 
-  it('should call onInviteUserClick when invite button is clicked', async () => {
+  it('calls onInviteUserClick when invite button is clicked', async () => {
     render(
       <InvitedUsersTab
         initialData={mockInvitedUsersResponse}
@@ -83,13 +100,11 @@ describe('InvitedUsersTab', () => {
       { wrapper },
     );
 
-    const addUserButton = screen.getByText('actions.addUser');
-    await fireEvent.click(addUserButton);
-
+    await fireEvent.click(screen.getByText('actions.addUser'));
     expect(mockOnInviteUserClick).toHaveBeenCalled();
   });
 
-  it('should handle filter changes internally', async () => {
+  it('handles filter changes', async () => {
     render(
       <InvitedUsersTab
         initialData={mockInvitedUsersResponse}
@@ -99,17 +114,11 @@ describe('InvitedUsersTab', () => {
     );
 
     const filterInput = screen.getByPlaceholderText('list.filter.placeholder');
-
-    // The component should handle its own filter logic now
     await fireEvent.change(filterInput, { target: { value: 'test' } });
-
-    // Verify the input value is updated (internal state management)
-    await waitFor(() => {
-      expect(filterInput).toHaveValue('test');
-    });
+    await waitFor(() => expect(filterInput).toHaveValue('test'));
   });
 
-  it('should show action dropdown and handle cancel invitation', async () => {
+  it('opens cancel confirmation modal', async () => {
     render(
       <InvitedUsersTab
         initialData={mockInvitedUsersResponse}
@@ -118,25 +127,14 @@ describe('InvitedUsersTab', () => {
       { wrapper },
     );
 
-    const dropDowns = screen.getAllByLabelText('list.actions.label');
-    expect(dropDowns.length).toBeGreaterThan(0);
-
-    // Click the dropdown on the first user
-    await fireEvent.click(dropDowns[0]);
-
-    // Find and click the cancel button
-    const cancelButton = screen.getByText('list.actions.cancel.label');
-    await fireEvent.click(cancelButton);
-
-    // Check that cancel confirmation modal appears
-    await waitFor(() => {
-      expect(
-        screen.getByText('list.actions.cancel.confirmation.title'),
-      ).toBeInTheDocument();
-    });
+    await fireEvent.click(screen.getAllByLabelText('list.actions.label')[0]);
+    await fireEvent.click(screen.getByText('list.actions.cancel.label'));
+    expect(
+      screen.getByText('list.actions.cancel.confirmation.title'),
+    ).toBeInTheDocument();
   });
 
-  it('should show action dropdown and handle resend invitation', async () => {
+  it('opens resend confirmation and submits resend action', async () => {
     render(
       <InvitedUsersTab
         initialData={mockInvitedUsersResponse}
@@ -145,21 +143,60 @@ describe('InvitedUsersTab', () => {
       { wrapper },
     );
 
-    const dropDowns = screen.getAllByLabelText('list.actions.label');
-    expect(dropDowns.length).toBeGreaterThan(0);
+    await fireEvent.click(screen.getAllByLabelText('list.actions.label')[0]);
+    await fireEvent.click(screen.getByText('list.actions.resend.label'));
+    expect(
+      screen.getByText('list.actions.resend.confirmation.title'),
+    ).toBeInTheDocument();
+    await fireEvent.click(
+      screen.getByText('list.actions.resend.confirmation.confirm'),
+    );
+    expect(mockResendInvitation).toHaveBeenCalledWith('1');
+  });
 
-    // Click the dropdown on the first user
-    await fireEvent.click(dropDowns[0]);
-
-    // Find and click the resend button
-    const resendButton = screen.getByText('list.actions.resend.label');
-    await fireEvent.click(resendButton);
-
-    // Check that resend confirmation modal appears
-    await waitFor(() => {
-      expect(
-        screen.getByText('list.actions.resend.confirmation.title'),
-      ).toBeInTheDocument();
+  it('hides add button and resend action when disabled by access control', async () => {
+    vi.mocked(useAccessControl).mockReturnValue({
+      isRoleManagementEnabled: true,
+      isInviteEnabled: false,
+      isAdministrator: true,
+      smtpEnabled: false,
+      isTempPasswordRequired: false,
     });
+
+    render(
+      <InvitedUsersTab
+        initialData={mockInvitedUsersResponse}
+        onInviteUserClick={mockOnInviteUserClick}
+      />,
+      { wrapper },
+    );
+
+    expect(screen.queryByText('actions.addUser')).not.toBeInTheDocument();
+    await fireEvent.click(screen.getAllByLabelText('list.actions.label')[0]);
+    expect(
+      screen.queryByText('list.actions.resend.label'),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText('list.actions.cancel.label')).toBeInTheDocument();
+  });
+
+  it('runs mutation success and error callbacks', () => {
+    render(
+      <InvitedUsersTab
+        initialData={mockInvitedUsersResponse}
+        onInviteUserClick={mockOnInviteUserClick}
+      />,
+      { wrapper },
+    );
+
+    mutationConfigs[0].onSuccess();
+    mutationConfigs[0].onError(new Error('cancel failed'));
+    mutationConfigs[1].onSuccess();
+    mutationConfigs[1].onError(new Error('resend failed'));
+
+    expect(mockInvalidateQueries).toHaveBeenCalledWith({
+      queryKey: ['invited-users'],
+    });
+    expect(mockToastSuccess).toHaveBeenCalled();
+    expect(mockToastError).toHaveBeenCalled();
   });
 });

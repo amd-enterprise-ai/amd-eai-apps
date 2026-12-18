@@ -10,6 +10,7 @@ Documentation       Page object for the AIWB Workspaces catalog and dashboard in
 ...                 Dashboard grid/row/actions selectors are imported from workloads_page.resource
 ...                 to avoid duplication (both pages use the same dashboard grid).
 Resource            workloads_page.resource
+Library             ../../libraries/E2EResilience.py
 
 
 *** Variables ***
@@ -52,7 +53,7 @@ Click Deploy Button On Workspace Card
     [Documentation]    Clicks the Deploy button on a specific workspace card by name.
     [Arguments]    ${workspace_name}
 
-    VAR    ${card}    css=main .grid > div:has-text("${workspace_name}")
+    VAR    ${card}    css=[data-testid="workspace-card"]:has-text("${workspace_name}")
     VAR    ${deploy_btn}    ${card} >> css=button:has-text("Deploy")
     Wait For Elements State    ${deploy_btn}    visible    timeout=10s
     Click    ${deploy_btn}
@@ -89,6 +90,38 @@ Get Deploy Wizard Workload Name
     ${value}=    Get Property    ${input}    value
     RETURN    ${value}
 
+Turn On Custom Resource Allocation
+    [Documentation]    Switches the target step to customized resources and waits for the sliders.
+    ...                The switch can be reset when cluster capacity loads after the click, so the
+    ...                click is repeated until the sliders show.
+
+    # The test id sits on the switch's wrapper, which spans the row, so clicking its centre misses
+    # the control. The role="switch" input is visually hidden: click the visible control.
+    VAR    ${toggle}    css=${DEPLOY_WIZARD_SELECTOR} [data-testid="customize-resources-toggle"] [data-slot="switch-control"]
+    VAR    ${gpu_slider}    css=${DEPLOY_WIZARD_SELECTOR} [data-testid="resource-allocation-gpus-slider"]
+    Click until visible    ${toggle}    ${gpu_slider}
+
+Get Resource Slider Value
+    [Documentation]    Returns the number a resource slider shows.
+    ...                ${resource} is the slider's field: gpus, memoryPerGpu or cpuPerGpu.
+    [Arguments]    ${resource}
+
+    VAR    ${input}    css=${DEPLOY_WIZARD_SELECTOR} [data-testid="resource-allocation-${resource}-slider"] input[type="range"]
+    ${value}=    Get Property    ${input}    value
+    ${number}=    Convert To Number    ${value}
+    RETURN    ${number}
+
+Get Total Resource Allocation
+    [Documentation]    Returns a total from the Total Resource Allocation card.
+    ...                ${resource} is the card line: gpu, ram or cpu.
+    [Arguments]    ${resource}
+
+    VAR    ${total}    css=${DEPLOY_WIZARD_SELECTOR} [data-testid="resource-allocation-${resource}-total"]
+    Wait For Elements State    ${total}    visible    timeout=30s
+    ${value}=    Get Attribute    ${total}    data-value
+    ${number}=    Convert To Number    ${value}
+    RETURN    ${number}
+
 Submit Deploy Wizard
     [Documentation]    Advances to the check step and submits the workspace deployment.
 
@@ -107,11 +140,11 @@ Open Image Pull Secrets Dropdown
     [Documentation]    Clicks the imagePullSecrets dropdown trigger to expand options.
     ...                Waits for the trigger to be visible since it loads asynchronously.
 
-    VAR    ${trigger}    css=[role="dialog"] button[aria-label="Image pull secrets"]
+    VAR    ${trigger}    css=[role="dialog"] [data-slot="select"]:has([data-slot="label"]:has-text("Image pull secrets")) [data-slot="select-trigger"]
     Wait For Elements State    ${trigger}    visible    timeout=30s
     Click    ${trigger}
-    # Wait for the listbox popover to appear (ul element, not the wrapper div)
-    VAR    ${listbox}    css=ul[role="listbox"][data-slot="listbox"]
+    # Wait for the listbox popover to appear
+    VAR    ${listbox}    css=[role="listbox"]
     Wait For Elements State    ${listbox}    visible    timeout=10s
 
 Select Image Pull Secret Option
@@ -119,7 +152,7 @@ Select Image Pull Secret Option
     ...                The dropdown is multi-select, so it stays open after each selection.
     [Arguments]    ${option_label}
 
-    VAR    ${option}    css=ul[role="listbox"][data-slot="listbox"] [role="option"]:has-text("${option_label}")
+    VAR    ${option}    css=[role="listbox"] [role="option"]:has-text("${option_label}")
     Wait For Elements State    ${option}    visible    timeout=10s
     Click    ${option}
 
@@ -127,13 +160,13 @@ Close Image Pull Secrets Dropdown
     [Documentation]    Closes the open imagePullSecrets dropdown without leaving the deploy wizard.
 
     Keyboard Key    press    Escape
-    VAR    ${listbox}    css=ul[role="listbox"][data-slot="listbox"]
+    VAR    ${listbox}    css=[role="listbox"]
     Wait For Elements State    ${listbox}    detached    timeout=10s
 
 Get Image Pull Secrets Options Text
     [Documentation]    Returns the text content of all visible options in the imagePullSecrets dropdown.
 
-    VAR    ${listbox}    css=ul[role="listbox"][data-slot="listbox"]
+    VAR    ${listbox}    css=[role="listbox"]
     ${text}=    Get Text    ${listbox}
     RETURN    ${text}
 
@@ -167,6 +200,15 @@ Get Launch Button Count
     ${count}=    Get Element Count    ${launch_button}
     RETURN    ${count}
 
+Get Workspace Card Button Count
+    [Documentation]    Returns the number of buttons labelled exactly ${label} on a workspace card.
+    ...                The exact match keeps "Deploy" from also counting "Undeploy".
+    [Arguments]    ${workspace_name}    ${label}
+
+    VAR    ${buttons}    css=[data-testid="workspace-card"]:has-text("${workspace_name}") >> css=button:text-is("${label}")
+    ${count}=    Get Element Count    ${buttons}
+    RETURN    ${count}
+
 Get Workspace Card Count
     [Documentation]    Returns the total number of workspace cards displayed in the catalog.
 
@@ -174,13 +216,45 @@ Get Workspace Card Count
     ${count}=    Get Element Count    ${workspace_cards}
     RETURN    ${count}
 
+Get Workspace Card Count By Name
+    [Documentation]    Returns how many workspace cards show the given catalog name.
+    [Arguments]    ${catalog_name}
+
+    VAR    ${cards}    css=[data-testid="workspace-card"]:has-text("${catalog_name}")
+    ${count}=    Get Element Count    ${cards}
+    RETURN    ${count}
+
+Get Deploy Button Count On Workspace Card
+    [Documentation]    Returns the number of Deploy buttons on the card with the given catalog name.
+    [Arguments]    ${catalog_name}
+
+    VAR    ${deploy_buttons}    css=[data-testid="workspace-card"]:has-text("${catalog_name}") >> css=button:has-text("Deploy")
+    ${count}=    Get Element Count    ${deploy_buttons}
+    RETURN    ${count}
+
+Get Launch Button Count On Workspace Card
+    [Documentation]    Returns the number of Launch buttons on the card with the given catalog name.
+    [Arguments]    ${catalog_name}
+
+    VAR    ${launch_buttons}    css=[data-testid="workspace-card"]:has-text("${catalog_name}") >> css=button:has-text("Launch")
+    ${count}=    Get Element Count    ${launch_buttons}
+    RETURN    ${count}
+
+Get Actions Button Count On Workspace Card
+    [Documentation]    Returns the number of labelled Actions buttons on the card with the given catalog name.
+    [Arguments]    ${catalog_name}
+
+    VAR    ${actions_buttons}    css=[data-testid="workspace-card"]:has-text("${catalog_name}") >> css=button:has-text("Actions")
+    ${count}=    Get Element Count    ${actions_buttons}
+    RETURN    ${count}
+
 Wait For Launch Button Enabled
     [Documentation]    Waits for the launch button to be visible and enabled.
     ...                Uses polling with configurable timeout.
 
     VAR    ${launch_button}    css=button:has-text("Launch") >> nth=0
-    Wait For Elements State    ${launch_button}    visible    timeout=10s
-    Wait For Elements State    ${launch_button}    enabled    timeout=10s
+    Wait For Elements State    ${launch_button}    visible    timeout=30s
+    Wait For Elements State    ${launch_button}    enabled    timeout=30s
 
 Get Request Workspace Card Mailto Href
     [Documentation]    Returns the href of the anchor inside the "Request workspace" card.

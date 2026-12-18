@@ -12,7 +12,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from api_common.exceptions import ValidationException
 from app.messaging.sender import MessageSender
-from app.quotas.constants import PENDING_QUOTA_PROVISIONING_GRACE, QUOTA_FAILURE_REASON_UNSPECIFIED
+from app.namespaces.enums import NamespaceStatus
+from app.projects.enums import ProjectStatus
+from app.quotas.constants import (
+    DEFAULT_CATCH_ALL_QUOTA_NAME,
+    PENDING_QUOTA_PROVISIONING_GRACE,
+    QUOTA_FAILURE_REASON_UNSPECIFIED,
+)
 from app.quotas.enums import QuotaStatus
 from app.quotas.messaging import (
     ClusterQuotaAllocation,
@@ -23,6 +29,7 @@ from app.quotas.schemas import QuotaBase, QuotaUpdate
 from app.quotas.service import (
     create_project_quota,
     delete_project_quota,
+    send_quotas_allocation_to_cluster_queue,
     update_cluster_quotas_from_allocations,
     update_pending_quotas_to_failed,
     update_project_quota,
@@ -370,6 +377,78 @@ async def test_update_project_quota_no_resource_changes(db_session: AsyncSession
 
 
 @pytest.mark.asyncio
+async def test_update_project_quota_resource_changes_validation_error(db_session: AsyncSession) -> None:
+    env = await factory.create_basic_test_environment(db_session)
+    await factory.create_cluster_node(
+        db_session,
+        env.cluster,
+        name="tiny-node",
+        gpu_count=1,
+        memory_bytes=1024,
+        cpu_milli_cores=100,
+        ephemeral_storage_bytes=1024,
+    )
+    project, _quota = await factory.create_project_with_quota(
+        db_session,
+        env.cluster,
+        project_name="quota-validation",
+        quota_cpu=50,
+        quota_memory=512,
+        quota_storage=512,
+        quota_gpu=0,
+        quota_status=QuotaStatus.READY,
+    )
+    edits = QuotaUpdate(
+        cpu_milli_cores=1000,
+        memory_bytes=10_000,
+        ephemeral_storage_bytes=10_000,
+        gpu_count=2,
+    )
+
+    with pytest.raises(ValidationException, match="Quota exceeds available cluster resources"):
+        await update_project_quota(db_session, project, env.cluster, edits, "updater", AsyncMock())
+
+
+@pytest.mark.asyncio
+async def test_allocation_leaves_out_a_quota_whose_namespace_is_deleted(db_session: AsyncSession) -> None:
+    env = await factory.create_basic_test_environment(db_session)
+    node_cpu = 8000
+    await factory.create_cluster_node(db_session, env.cluster, name="node", cpu_milli_cores=node_cpu)
+    live_project, live_quota = await factory.create_project_with_quota(
+        db_session, env.cluster, project_name="live", quota_cpu=1000
+    )
+    gone_project, _ = await factory.create_project_with_quota(
+        db_session, env.cluster, project_name="gone", quota_cpu=3000
+    )
+    await factory.create_namespace(db_session, env.cluster, live_project, name="live", status=NamespaceStatus.ACTIVE)
+    await factory.create_namespace(db_session, env.cluster, gone_project, name="gone", status=NamespaceStatus.DELETED)
+
+    sender = AsyncMock(spec=MessageSender)
+    await send_quotas_allocation_to_cluster_queue(db_session, env.cluster, GPUVendor.AMD, sender)
+
+    message = sender.enqueue.call_args.args[1]
+    names = {allocation.quota_name for allocation in message.quota_allocations}
+    assert "live" in names
+    assert "gone" not in names
+    # The capacity the orphan held is available to borrow again rather than lost from the allocation.
+    catch_all = next(a for a in message.quota_allocations if a.quota_name == DEFAULT_CATCH_ALL_QUOTA_NAME)
+    assert catch_all.cpu_milli_cores == node_cpu - live_quota.cpu_milli_cores
+
+
+@pytest.mark.asyncio
+async def test_allocation_keeps_a_quota_whose_namespace_is_still_being_created(db_session: AsyncSession) -> None:
+    env = await factory.create_basic_test_environment(db_session)
+    project, _ = await factory.create_project_with_quota(db_session, env.cluster, project_name="new")
+    await factory.create_namespace(db_session, env.cluster, project, name="new", status=NamespaceStatus.PENDING)
+
+    sender = AsyncMock(spec=MessageSender)
+    await send_quotas_allocation_to_cluster_queue(db_session, env.cluster, GPUVendor.AMD, sender)
+
+    names = {allocation.quota_name for allocation in sender.enqueue.call_args.args[1].quota_allocations}
+    assert "new" in names
+
+
+@pytest.mark.asyncio
 async def test_delete_project_quota_success(db_session: AsyncSession) -> None:
     """Test successful quota deletion with real database operations."""
     env = await factory.create_basic_test_environment(db_session)
@@ -492,6 +571,38 @@ async def test_update_pending_quotas_to_failed_without_a_reason(db_session: Asyn
     await db_session.refresh(quota)
     assert quota.status == QuotaStatus.FAILED
     assert quota.status_reason == QUOTA_FAILURE_REASON_UNSPECIFIED
+
+
+@pytest.mark.asyncio
+async def test_queue_config_failure_explains_a_stalled_project_deletion(db_session: AsyncSession) -> None:
+    """While the cluster's queue config is failed, a deleting project says why its deletion cannot finish.
+
+    The quota stays DELETING so the delete still completes once the queue config recovers.
+    """
+    env = await factory.create_basic_test_environment(db_session)
+    project, quota = await factory.create_project_with_quota(
+        db_session,
+        env.cluster,
+        project_name="deleting-project",
+        quota_status=QuotaStatus.DELETING,
+        quota_updated_at=datetime.datetime.now(datetime.UTC) - datetime.timedelta(minutes=1),
+    )
+    project.status = ProjectStatus.DELETING
+    await factory.create_namespace(db_session, env.cluster, project, status=NamespaceStatus.DELETED)
+
+    message = ClusterQuotasFailureMessage(
+        message_type="cluster_quotas_failure",
+        updated_at=datetime.datetime.now(datetime.UTC),
+        reason="KaiwoQueueConfig status is failed",
+    )
+    await update_pending_quotas_to_failed(object(), db_session, env.cluster, message)
+
+    await db_session.refresh(quota)
+    await db_session.refresh(project)
+    assert quota.status == QuotaStatus.DELETING
+    assert quota.status_reason == "KaiwoQueueConfig status is failed"
+    assert project.status == ProjectStatus.DELETING
+    assert "KaiwoQueueConfig status is failed" in project.status_reason
 
 
 @pytest.mark.asyncio
@@ -837,3 +948,49 @@ async def test_update_cluster_quotas_from_allocations_missing_reports_removal_ov
     assert quota.status == QuotaStatus.FAILED
     assert "Quota was removed from the cluster." in quota.status_reason
     assert "does not match configured value" not in quota.status_reason
+
+
+@pytest.mark.asyncio
+@patch("app.quotas.service.logger.warning")
+async def test_update_cluster_quotas_from_allocations_ignores_the_platform_catch_all_quota(
+    mock_warning: MagicMock, db_session: AsyncSession
+) -> None:
+    """The cluster's own catch-all quota belongs to no project, so it is expected rather than unknown."""
+    env = await factory.create_basic_test_environment(db_session)
+
+    message = ClusterQuotasStatusMessage(
+        message_type="cluster_quotas_status",
+        quota_allocations=[_allocation_for(DEFAULT_CATCH_ALL_QUOTA_NAME, gpu_count=8)],
+        updated_at=datetime.datetime.now(datetime.UTC),
+    )
+    await update_cluster_quotas_from_allocations(object(), db_session, env.cluster, message)
+
+    mock_warning.assert_not_called()
+
+
+@pytest.mark.asyncio
+@patch("app.quotas.service.does_quota_match_allocation", return_value=True)
+async def test_update_cluster_quotas_from_allocations_keeps_reconciling_past_an_unknown_quota(
+    mock_does_quota_match_allocation: MagicMock, db_session: AsyncSession
+) -> None:
+    """A name this cluster has no project for is skipped without abandoning the rest of the snapshot."""
+    env = await factory.create_basic_test_environment(db_session)
+    _, quota = await factory.create_project_with_quota(
+        db_session,
+        env.cluster,
+        project_name="known-project",
+        quota_status=QuotaStatus.PENDING,
+    )
+
+    message = ClusterQuotasStatusMessage(
+        message_type="cluster_quotas_status",
+        quota_allocations=[
+            _allocation_for("project-that-no-longer-exists", gpu_count=1),
+            _allocation_for("known-project", gpu_count=1),
+        ],
+        updated_at=datetime.datetime.now(datetime.UTC),
+    )
+    await update_cluster_quotas_from_allocations(object(), db_session, env.cluster, message)
+
+    await db_session.refresh(quota)
+    assert quota.status == QuotaStatus.READY, "an unknown name must not stop the quotas listed after it"

@@ -66,7 +66,7 @@ Use a short summary of what changed and why.
 - Tests cover the new behavior (E2E + unit where applicable)
 - No implementation details leaked into BDD/E2E scenario steps
 - No secrets, credentials, or internal hostnames in committed files
-- Third-party dependencies declared in the appropriate lock file; `THIRD-PARTY-NOTICES.md` and `sbom.json` updated if new dependencies are added (run `python3 scripts/generate-notices.py` and `python3 scripts/generate-sbom.py`)
+- Third-party dependencies declared in the appropriate lock file; any change that adds, removes, or upgrades a dependency regenerates `THIRD-PARTY-NOTICES.md` and `sbom.json` in the same PR, on Linux (run `python3 scripts/generate-sbom.py` and `python3 scripts/generate-notices.py`; never edit either file by hand)
 
 ## Reporting Security Issues
 

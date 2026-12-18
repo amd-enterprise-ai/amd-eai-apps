@@ -1,0 +1,8 @@
+{
+  "get namespaces -o json": [
+    0,
+    "{\"items\": [{\"metadata\": {\"name\": \"airm\"}}, {\"metadata\": {\"name\": \"e2e-apiserver-proj-bbb\"}}, {\"metadata\": {\"name\": \"e2e-runner\"}}]}",
+    ""
+  ],
+  "get localqueues.kueue.x-k8s.io -A -o json": [0, "{\"items\": []}", ""]
+}

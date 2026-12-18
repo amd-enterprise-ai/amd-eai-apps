@@ -25,7 +25,7 @@ Identity the e2e runner authenticates to the API server as.
 Non-administrator identity the RBAC suites authenticate as.
 
 Produces the account the RBAC suites look for: the local part of the e2e identity
-replaced with "teammember", as in the shared E2E credentials library.
+replaced with "teammember", as in testing/libraries/TeamMemberCredentials.py.
 
 The two agree on every well-formed identity. This is deliberately the stricter of the
 two on malformed ones: the library takes the segment after the FIRST "@" and accepts
@@ -71,6 +71,8 @@ metadata:
     {{- include "eai-e2e.labels" . | nindent 4 }}
 spec:
   restartPolicy: Never
+  # The provisioner talks only to Keycloak, so it carries no Kubernetes token.
+  automountServiceAccountToken: false
   {{- with .Values.teamMember.imagePullSecrets }}
   # The image is public, so this only buys registry rate-limit headroom. The secret is
   # created by whoever provisions the namespace, not by this chart, so it is a value:
@@ -137,4 +139,70 @@ Standard labels.
 app.kubernetes.io/name: {{ .Chart.Name }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" }}
+{{- end -}}
+
+{{/*
+RoleBinding for one of the CI runner's Roles. Each Role carries its own suffix so that two
+supported namespace values naming the same namespace yield two Roles rather than one
+overwriting the other. Call as (list $ "<suffix>" "<namespace>").
+*/}}
+{{- define "eai-e2e.ciRunnerRoleBinding" -}}
+{{- $root := index . 0 -}}
+{{- $suffix := index . 1 -}}
+{{- $namespace := index . 2 -}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ printf "%s-%s" $root.Values.ciRunner.name $suffix }}
+  namespace: {{ $namespace | quote }}
+  labels:
+    {{- include "eai-e2e.labels" $root | nindent 4 }}
+    e2e.silogen.ai/ci-runner: "true"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ printf "%s-%s" $root.Values.ciRunner.name $suffix }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $root.Values.ciRunner.name }}
+    namespace: e2e-test-runner
+{{- end -}}
+
+
+{{/*
+CEL: the workload is exactly the team-member provisioner this chart renders. The provisioner holds the
+realm admin client's secret and resets the password of the account it is given, so another image,
+command, script, Keycloak address, account name or profile value, a hook or probe that runs other code in its
+container, or an open stdin would hand that secret or another user to whoever wrote the workload. Every literal value equals the chart's and none may reference another variable: Kubernetes expands
+`$(NAME)`, so a profile field set to `$(KEYCLOAK_ADMIN_CLIENT_SECRET)` would write the secret into the
+user's readable profile. Evaluated against `variables.spec`, the workload's pod spec.
+*/}}
+{{- define "eai-e2e.ciRunnerProvisionerCheck" -}}
+{{- /* With provisioning off the chart renders no provisioner, so nothing may use its Secrets, and the
+       pod template, whose account derivation needs a local@domain identity, is not rendered. */ -}}
+{{- if not .Values.teamMember.enabled -}}
+false
+{{- else -}}
+{{- $pod := include "eai-e2e.teamMemberPodTemplate" . | fromYaml -}}
+{{- $container := index $pod.spec.containers 0 -}}
+{{- $names := list -}}
+{{- range $container.env }}{{ $names = append $names .name }}{{ end -}}
+size(variables.spec.containers) == 1 && !has(variables.spec.initContainers) &&
+!has(variables.spec.hostAliases) && !has(variables.spec.dnsConfig) &&
+variables.volumes.all(v, has(v.configMap) && v.configMap.name == "e2e-team-member-provisioner") &&
+variables.spec.containers.all(c, c.image == {{ $container.image | toJson }} &&
+c.?command.orValue([]) == {{ $container.command | toJson }} && !has(c.args) && !has(c.envFrom) && !has(c.workingDir) &&
+!has(c.lifecycle) && !has(c.livenessProbe) && !has(c.readinessProbe) && !has(c.startupProbe) &&
+!c.?stdin.orValue(false) && !c.?tty.orValue(false) &&
+c.?volumeMounts.orValue([]).all(m, m.name == "provisioner" && m.mountPath == "/scripts" && !has(m.subPath) && !has(m.subPathExpr)) &&
+c.?env.orValue([]).map(e, e.name) == {{ $names | toJson }} &&
+c.env.all(e,
+{{- range $container.env }}
+{{- if .valueFrom }}
+ (e.name != {{ .name | toJson }} || (has(e.valueFrom) && has(e.valueFrom.secretKeyRef) && e.valueFrom.secretKeyRef.?name.orValue("") == {{ .valueFrom.secretKeyRef.name | toJson }} && e.valueFrom.secretKeyRef.key == {{ .valueFrom.secretKeyRef.key | toJson }})) &&
+{{- else }}
+ (e.name != {{ .name | toJson }} || (!has(e.valueFrom) && e.?value.orValue("") == {{ .value | toJson }} && !e.?value.orValue("").contains("$("))) &&
+{{- end }}
+{{- end }} true))
+{{- end -}}
 {{- end -}}

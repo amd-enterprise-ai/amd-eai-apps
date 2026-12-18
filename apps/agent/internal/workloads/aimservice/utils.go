@@ -7,10 +7,10 @@ package aimservice
 import (
 	"fmt"
 
-	aimv1alpha1 "github.com/amd-enterprise-ai/aim-engine/api/v1alpha1"
+	aimv1alpha2 "github.com/amd-enterprise-ai/aim-engine/api/v1alpha2"
 )
 
-func GetStatus(svc *aimv1alpha1.AIMService) (string, string) {
+func GetStatus(svc *aimv1alpha2.AIMService) (string, string) {
 	statusValue := string(svc.Status.Status)
 	if statusValue == "" {
 		return "", "Status information could not be determined"

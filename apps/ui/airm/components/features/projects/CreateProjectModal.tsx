@@ -95,11 +95,11 @@ const CreateProjectModal: React.FC<Props> = ({
           [ProjectFormFields.NAME]: z
             .string()
             .trim()
-            .min(2, t('modal.create.form.name.validation.length') || '')
-            .max(41, t('modal.create.form.name.validation.length') || '')
+            .min(2, t('modal.create.form.name.validation.length'))
+            .max(41, t('modal.create.form.name.validation.length'))
             .regex(
               /^[a-z0-9]+(-[a-z0-9]+)*$/,
-              t('modal.create.form.name.validation.format') || '',
+              t('modal.create.form.name.validation.format'),
             )
             .refine(
               (name) =>
@@ -107,24 +107,23 @@ const CreateProjectModal: React.FC<Props> = ({
                   (g) => g.name.toLowerCase() === name.toLowerCase(),
                 ),
               {
-                message: t('modal.create.form.name.validation.unique') || '',
+                message: t('modal.create.form.name.validation.unique'),
               },
             ),
           [ProjectFormFields.DESCRIPTION]: z
             .string()
             .trim()
-            .min(2, t('modal.create.form.description.validation.length') || '')
-            .max(
-              1024,
-              t('modal.create.form.description.validation.length') || '',
-            ),
+            .min(2, t('modal.create.form.description.validation.length'))
+            .max(1024, t('modal.create.form.description.validation.length')),
           [ProjectFormFields.CLUSTER_ID]: z
             .string({
-              required_error:
-                t('modal.create.form.cluster.validation.required') || '',
+              error: (issue) =>
+                issue.input === undefined
+                  ? t('modal.create.form.cluster.validation.required')
+                  : undefined,
             })
             .trim()
-            .min(1, t('modal.create.form.cluster.validation.required') || '')
+            .min(1, t('modal.create.form.cluster.validation.required'))
             .refine(
               (clusterId) => {
                 const count = projects.filter(
@@ -133,13 +132,12 @@ const CreateProjectModal: React.FC<Props> = ({
                 return count < MAX_PROJECTS_IN_CLUSTER;
               },
               {
-                message:
-                  t(
-                    'modal.create.form.cluster.validation.exceedProjectsCount',
-                    {
-                      num: MAX_PROJECTS_IN_CLUSTER,
-                    },
-                  ) || '',
+                message: t(
+                  'modal.create.form.cluster.validation.exceedProjectsCount',
+                  {
+                    num: MAX_PROJECTS_IN_CLUSTER,
+                  },
+                ),
               },
             ),
           [ProjectGpuPreemptionFormFields.ENABLED]: z.boolean(),

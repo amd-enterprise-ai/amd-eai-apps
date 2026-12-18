@@ -1,0 +1,25 @@
+{
+  "get crd aigatewayroutes.aigateway.envoyproxy.io": [0, "", ""],
+  "get aigatewayroutes.aigateway.envoyproxy.io -A -o json": [
+    0,
+    "{\"items\": []}",
+    ""
+  ],
+  "get securitypolicies.gateway.envoyproxy.io -A -o json": [
+    0,
+    "{\"items\": [{\"metadata\": {\"namespace\": \"gw-system\", \"name\": \"inference-deny\"}, \"spec\": {\"extAuth\": {\"http\": {}}, \"targetRefs\": [{\"group\": \"gateway.networking.k8s.io\", \"kind\": \"Gateway\", \"name\": \"inference\"}]}}]}",
+    ""
+  ],
+  "get crd httproutes.gateway.networking.k8s.io": [0, "", ""],
+  "get httproutes.gateway.networking.k8s.io -A -o json": [
+    0,
+    "{\"items\": [{\"metadata\": {\"namespace\": \"aiwb\"}, \"spec\": {\"parentRefs\": [{\"name\": \"inference\", \"namespace\": \"gw-system\"}]}}]}",
+    ""
+  ],
+  "get crd grpcroutes.gateway.networking.k8s.io": [0, "", ""],
+  "get grpcroutes.gateway.networking.k8s.io -A -o json": [
+    0,
+    "{\"items\": []}",
+    ""
+  ]
+}

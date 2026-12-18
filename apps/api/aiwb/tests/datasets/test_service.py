@@ -149,34 +149,26 @@ async def test_create_and_upload_dataset_validation_failure(
 
 
 @pytest.mark.asyncio
-async def test_download_dataset_file_success(db_session: AsyncSession, test_namespace: str, test_user: str) -> None:
-    """Test successful dataset file download using streaming."""
+async def test_download_dataset_file_streams_after_the_session_ends(
+    db_session: AsyncSession, test_namespace: str
+) -> None:
+    """The body is streamed after the request's session is committed, which expires every row."""
     dataset = await factory.create_dataset(
         db_session, name="Download Test Dataset", path="download-test.jsonl", namespace=test_namespace
     )
-
     mock_file_content = b'{"text": "dataset content"}\n'
+    mock_client = AsyncMock(spec=MinioClient)
+    mock_client.stat_object.return_value = MagicMock(size=len(mock_file_content))
+    mock_client.stream_object.return_value = iter([mock_file_content])
 
-    def mock_stream():
-        yield mock_file_content
+    response = await download_dataset_file(dataset.id, test_namespace, db_session, mock_client)
+    db_session.expire_all()
+    body = b"".join([chunk async for chunk in response.body_iterator])
 
-    with patch("app.datasets.service.download_from_s3_stream") as mock_download:
-        mock_download.return_value = mock_stream()
-
-        mock_client = AsyncMock(spec=MinioClient)
-        mock_stat = MagicMock()
-        mock_stat.size = len(mock_file_content)
-        mock_client.stat_object.return_value = mock_stat
-
-        response = await download_dataset_file(dataset.id, test_namespace, db_session, mock_client)
-
-        assert response is not None
-        assert response.media_type == "application/jsonl; charset=utf-8"
-        assert "download-test.jsonl" in response.headers["Content-Disposition"]
-        assert response.headers["Content-Length"] == str(len(mock_file_content))
-
-        mock_download.assert_called_once_with(dataset, mock_client)
-        mock_client.stat_object.assert_called_once()
+    assert body == mock_file_content
+    assert response.media_type == "application/jsonl; charset=utf-8"
+    assert "download-test.jsonl" in response.headers["Content-Disposition"]
+    assert response.headers["Content-Length"] == str(len(mock_file_content))
 
 
 @pytest.mark.asyncio

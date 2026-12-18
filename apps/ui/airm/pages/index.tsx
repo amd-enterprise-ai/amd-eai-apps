@@ -40,10 +40,6 @@ import {
   rollupTimeSeriesData,
   transformTimeSeriesDataToChartData,
 } from '@amdenterpriseai/utils/app';
-import {
-  DOCS_RESOURCE_MANAGER_BASE,
-  WithDocumentationLink,
-} from '@amdenterpriseai/utils/app';
 import { getProjectDashboardUrl } from '@/utils/projects';
 import { displayFixedNumber } from '@amdenterpriseai/utils/app';
 import { getCurrentTimeRange } from '@amdenterpriseai/utils/app';
@@ -78,9 +74,7 @@ const columns: TableColumns<ConsumptionByProjectTableField> = [
 
 const CLUSTER_DASHBOARD_METRICS_QUERY_PREFIX = ['metrics'] as const;
 
-const DashboardPage: React.FC<Props> & WithDocumentationLink = ({
-  clusterStats,
-}: Props) => {
+const DashboardPage: React.FC<Props> = ({ clusterStats }: Props) => {
   const { t } = useTranslation('dashboard');
   const [timeRange, setTimeRange] = useState<TimeRange>(
     getCurrentTimeRange(TimeRangePeriod['1H']),
@@ -375,8 +369,6 @@ const DashboardPage: React.FC<Props> & WithDocumentationLink = ({
     </div>
   );
 };
-
-DashboardPage.documentationLink = `${DOCS_RESOURCE_MANAGER_BASE}/dashboard.html`;
 
 export default DashboardPage;
 

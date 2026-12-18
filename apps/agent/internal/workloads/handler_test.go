@@ -13,8 +13,17 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/discovery/cached/memory"
+	discoveryfake "k8s.io/client-go/discovery/fake"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
+	fakeclientset "k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/restmapper"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/silogen/agent/internal/messaging"
 	common "github.com/silogen/agent/internal/workloads/common"
@@ -92,10 +101,11 @@ metadata:
 func TestWorkloadHandler_HandleDelete_NoResourcesPublishesDeletedStatus(t *testing.T) {
 	pub := &mockPublisher{}
 	h := &Handler{
+		clientset: fakeclientset.NewSimpleClientset(),
 		publisher: pub,
 		logger:    logr.Discard(),
 		mapper:    newEmptyMapper(),
-		// dynamicClient is intentionally nil; mapping fails so we never call it.
+		// No project namespaces, so the search returns before it asks the mapper.
 	}
 
 	payload := []byte(`{"message_type":"delete_workload","workload_id":"11111111-1111-1111-1111-111111111111"}`)
@@ -112,6 +122,21 @@ func TestWorkloadHandler_HandleDelete_NoResourcesPublishesDeletedStatus(t *testi
 	assert.Equal(t, "11111111-1111-1111-1111-111111111111", statusMsg.WorkloadID)
 	require.NotNil(t, statusMsg.StatusReason)
 	assert.Contains(t, *statusMsg.StatusReason, "No resources found for deletion")
+}
+
+func TestWorkloadHandler_HandleDelete_UnreadableProjectsIsNotReportedDeleted(t *testing.T) {
+	clientset := fakeclientset.NewSimpleClientset()
+	clientset.PrependReactor("list", "namespaces", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, fmt.Errorf("unavailable")
+	})
+	pub := &mockPublisher{}
+	h := &Handler{clientset: clientset, publisher: pub, logger: logr.Discard(), mapper: newEmptyMapper()}
+
+	payload := []byte(`{"message_type":"delete_workload","workload_id":"11111111-1111-1111-1111-111111111111"}`)
+	err := h.HandleDelete(context.Background(), &messaging.RawMessage{Type: messaging.MessageTypeDeleteWorkload, Payload: payload})
+
+	require.Error(t, err)
+	assert.Empty(t, pub.published)
 }
 
 func TestWorkloadHandler_HandleDelete_InvalidWorkloadID(t *testing.T) {
@@ -218,4 +243,99 @@ func TestWorkloadHandler_HandleUpdate_NotSupported(t *testing.T) {
 	err := h.HandleUpdate(context.Background(), &messaging.RawMessage{Type: messaging.MessageTypeWorkload})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "update operation not supported")
+}
+
+func TestWorkloadHandler_HandleDelete_NamedNamespaceSkipsTheProjectScan(t *testing.T) {
+	clientset := fakeclientset.NewSimpleClientset(projectNamespace("proj"))
+	clientset.PrependReactor("list", "namespaces", func(k8stesting.Action) (bool, runtime.Object, error) {
+		t.Error("listed project namespaces although the message names one")
+		return true, nil, fmt.Errorf("unexpected")
+	})
+	gvr := schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}
+	dynamicClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{gvr: "ConfigMapList"},
+	)
+	pub := &mockPublisher{}
+	h := &Handler{
+		clientset: clientset, dynamicClient: dynamicClient, publisher: pub,
+		logger: logr.Discard(), mapper: configMapMapper(clientset),
+	}
+
+	payload := []byte(`{"message_type":"delete_workload","workload_id":"11111111-1111-1111-1111-111111111111","namespace":"proj"}`)
+	require.NoError(t, h.HandleDelete(context.Background(), &messaging.RawMessage{Type: messaging.MessageTypeDeleteWorkload, Payload: payload}))
+
+	require.Len(t, pub.published, 1)
+}
+
+func TestWorkloadHandler_HandleDelete_DiscoveryFailureIsRetried(t *testing.T) {
+	clientset := fakeclientset.NewSimpleClientset(projectNamespace("proj"))
+	pub := &mockPublisher{}
+	h := &Handler{clientset: clientset, publisher: pub, logger: logr.Discard(), mapper: newEmptyMapper()}
+
+	payload := []byte(`{"message_type":"delete_workload","workload_id":"11111111-1111-1111-1111-111111111111","namespace":"proj"}`)
+	err := h.HandleDelete(context.Background(), &messaging.RawMessage{Type: messaging.MessageTypeDeleteWorkload, Payload: payload})
+
+	require.Error(t, err)
+	assert.Empty(t, pub.published)
+}
+
+func TestWorkloadHandler_HandleDelete_InvalidNamespace(t *testing.T) {
+	h := &Handler{publisher: &mockPublisher{}, logger: logr.Discard(), mapper: newEmptyMapper()}
+
+	payload := []byte(`{"message_type":"delete_workload","workload_id":"11111111-1111-1111-1111-111111111111","namespace":"Not_A_Label"}`)
+	err := h.HandleDelete(context.Background(), &messaging.RawMessage{Type: messaging.MessageTypeDeleteWorkload, Payload: payload})
+
+	require.ErrorContains(t, err, "invalid namespace")
+}
+
+func configMapMapper(clientset *fakeclientset.Clientset) apimeta.RESTMapper {
+	clientset.Discovery().(*discoveryfake.FakeDiscovery).Resources = []*metav1.APIResourceList{{
+		GroupVersion: "v1",
+		APIResources: []metav1.APIResource{{Name: "configmaps", Kind: "ConfigMap", Namespaced: true}},
+	}}
+	return restmapper.NewDeferredDiscoveryRESTMapper(memory.NewMemCacheClient(clientset.Discovery()))
+}
+
+func TestWorkloadHandler_HandleDelete_GoneNamespaceIsReportedDeleted(t *testing.T) {
+	clientset := fakeclientset.NewSimpleClientset()
+	dynamicClient := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+	dynamicClient.PrependReactor("list", "*", func(k8stesting.Action) (bool, runtime.Object, error) {
+		t.Error("listed components in a namespace that is already gone")
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "configmaps"}, "", fmt.Errorf("no grant"))
+	})
+	pub := &mockPublisher{}
+	h := &Handler{
+		clientset: clientset, dynamicClient: dynamicClient, publisher: pub,
+		logger: logr.Discard(), mapper: configMapMapper(clientset),
+	}
+
+	payload := []byte(`{"message_type":"delete_workload","workload_id":"11111111-1111-1111-1111-111111111111","namespace":"proj"}`)
+	require.NoError(t, h.HandleDelete(context.Background(), &messaging.RawMessage{Type: messaging.MessageTypeDeleteWorkload, Payload: payload}))
+
+	require.Len(t, pub.published, 1)
+	status, ok := pub.published[0].(*common.WorkloadStatusMessage)
+	require.True(t, ok)
+	assert.Equal(t, common.WorkloadStatusDeleted, status.Status)
+}
+
+func TestWorkloadHandler_HandleDelete_UnreadableExistingNamespaceIsRetried(t *testing.T) {
+	clientset := fakeclientset.NewSimpleClientset(projectNamespace("proj"))
+	gvr := schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}
+	dynamicClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{gvr: "ConfigMapList"},
+	)
+	dynamicClient.PrependReactor("list", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(gvr.GroupResource(), "", fmt.Errorf("grant already released"))
+	})
+	pub := &mockPublisher{}
+	h := &Handler{
+		clientset: clientset, dynamicClient: dynamicClient, publisher: pub,
+		logger: logr.Discard(), mapper: configMapMapper(clientset),
+	}
+
+	payload := []byte(`{"message_type":"delete_workload","workload_id":"11111111-1111-1111-1111-111111111111","namespace":"proj"}`)
+	err := h.HandleDelete(context.Background(), &messaging.RawMessage{Type: messaging.MessageTypeDeleteWorkload, Payload: payload})
+
+	require.Error(t, err)
+	assert.Empty(t, pub.published)
 }

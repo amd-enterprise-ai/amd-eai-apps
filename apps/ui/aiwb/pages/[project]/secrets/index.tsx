@@ -6,18 +6,12 @@ import React from 'react';
 
 import { WorkbenchSecretsPageContent } from '@/components/features/secrets/WorkbenchSecretsPageContent';
 import { getPageTranslations } from '@/lib/server/i18n';
-import {
-  DOCS_WORKBENCH_BASE,
-  WithDocumentationLink,
-} from '@amdenterpriseai/utils/app';
 
-const WorkbenchSecretsPage: React.FC & WithDocumentationLink = () => {
+const WorkbenchSecretsPage: React.FC = () => {
   return <WorkbenchSecretsPageContent />;
 };
 
 export default WorkbenchSecretsPage;
-
-WorkbenchSecretsPage.documentationLink = `${DOCS_WORKBENCH_BASE}/secrets.html`;
 
 export async function getServerSideProps(context: any) {
   const { locale } = context;

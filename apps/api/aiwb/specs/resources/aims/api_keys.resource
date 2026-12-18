@@ -27,8 +27,11 @@ Resource            resources/airm_workloads.resource
 Resource            resources/airm_projects.resource
 Resource            resources/api/common.resource
 Resource            resources/api/api_keys_api.resource
+Resource            resources/aiwb_ai_gateway.resource
 Library             BuiltIn
 Library             Collections
+Library             DateTime
+Library             MetricsAssertions
 Library             ModelCatalog
 
 
@@ -41,7 +44,12 @@ Library             ModelCatalog
 An AIM model is running
     [Documentation]    Ensure an AIMS model is in Running state
     AIM is deployed and running
-    # Get the external endpoint from AIM Service (AIWB API)
+    The running AIM's external endpoint is recorded
+
+The running AIM's external endpoint is recorded
+    [Documentation]    Reads the external endpoint of the running deployment from the AIM Service.
+    ...    Requires: TEST_AIM_ID
+    ...    Sets: TEST_AIM_EXTERNAL_HOST
     ${response}=    Get AIM Service By ID    ${TEST_AIM_ID}    expected_status=200
     ${json}=    Set variable    ${response.json()}
     ${endpoints}=    Get from dictionary    ${json}    endpoints
@@ -51,6 +59,13 @@ An AIM model is running
 An AIM model is running with api key
     [Documentation]    Ensure AIMS model is running and has API key assigned
     An AIM model is running
+    The running AIM has an API key
+
+The running AIM has an API key
+    [Documentation]    Binds an API key to the running deployment and discovers the model id it
+    ...    serves, so its external and gateway endpoints authorize.
+    ...    Requires: TEST_AIM_ID, TEST_AIM_EXTERNAL_HOST
+    ...    Sets: TEST_API_KEY, TEST_API_KEY_VALUE, TEST_AIM_MODEL_ID
     User is authenticated
     Api key exists for user
     Api key is assigned to AIMS model
@@ -180,6 +195,96 @@ AIMS model access works with api key
     Request is made to AIMS model with valid api key
     Request should succeed
 
+# API Key Usage Metrics Keywords
+A chat request is sent through the AI Gateway with the api key
+    [Documentation]    Usage is attributed only to requests that pass through the shared AI
+    ...    Gateway; the per-workload external URL bypasses it, so its traffic never reaches the
+    ...    per-key metrics. Requires a Ready model with a key assigned (TEST_AIM_ID,
+    ...    TEST_AIM_MODEL_ID, TEST_API_KEY_VALUE).
+    A chat completion request is sent to the AI Gateway for that model
+    Request should succeed
+
+A warm-up chat request is already visible in the api key usage metrics
+    [Documentation]    Send one request and wait until the scalar totals show it. The windowed
+    ...    token series use increase(), which is zero for a series whose first scraped sample
+    ...    already holds the whole burst; a scraped baseline must exist before the measured
+    ...    traffic. Only the scalar totals are awaited here, since the windowed series cannot
+    ...    be positive until a second sample exists.
+    A chat request is sent through the AI Gateway with the api key
+    VAR    ${TEST_SENT_REQUEST_COUNT}    ${1}    scope=TEST
+    Wait until keyword succeeds    4 min    15 sec
+    ...    Api key usage totals account for the warm-up request
+
+${count} chat requests are made with the api key
+    [Documentation]    Send ${count} chat requests through the gateway with the current key,
+    ...    adding them to the running count of requests sent so the metrics assertion can
+    ...    compare against it.
+    ${already_sent}=    Get variable value    ${TEST_SENT_REQUEST_COUNT}    ${0}
+    FOR    ${index}    IN RANGE    ${count}
+        A chat request is sent through the AI Gateway with the api key
+    END
+    VAR    ${TEST_SENT_REQUEST_COUNT}    ${already_sent + ${count}}    scope=TEST
+
+${count} transcription requests are made through the AI Gateway with the api key
+    [Documentation]    Send ${count} transcription requests through the gateway with the current
+    ...    key, addressed to the AIM by its routing headers, and add them to the running count of
+    ...    requests sent. Requires a Ready transcription model with a key assigned.
+    ...
+    ...    The setup waits only for the key to reach the workloads endpoint; the gateway route
+    ...    has its own authorization policy, which can still reject a fresh key. Each request is
+    ...    retried until it succeeds, so only accepted requests are counted.
+    ${already_sent}=    Get variable value    ${TEST_SENT_REQUEST_COUNT}    ${0}
+    FOR    ${index}    IN RANGE    ${count}
+        Wait until keyword succeeds    2 min    5 sec
+        ...    A transcription request through the AI Gateway should succeed
+    END
+    VAR    ${TEST_SENT_REQUEST_COUNT}    ${already_sent + ${count}}    scope=TEST
+
+A transcription request through the AI Gateway should succeed
+    [Documentation]    Single attempt, used as the polling condition above.
+    A transcription request is sent to the AI Gateway for that model
+    Request should succeed
+
+The api key usage metrics should count the requests
+    [Documentation]    Polls like the token-bearing check below, but asserts only the request
+    ...    count: the gateway records no token usage for audio transcription.
+    Wait until keyword succeeds    4 min    15 sec
+    ...    Api key request count accounts for the sent requests
+
+Api key request count accounts for the sent requests
+    [Documentation]    Single poll: query the last hour and assert the request count.
+    ${project}=    Get Project Namespace
+    ${end}=    Get current date    time_zone=UTC    result_format=%Y-%m-%dT%H:%M:%SZ
+    ${start}=    Get current date    time_zone=UTC    increment=-1 hour    result_format=%Y-%m-%dT%H:%M:%SZ
+    ${response}=    api_keys_api.Get api key metrics    ${TEST_API_KEY}[id]
+    ...    project=${project}    start=${start}    end=${end}    expected_status=200
+    Api key request count should reflect traffic    ${response.json()}    ${TEST_SENT_REQUEST_COUNT}
+
+The api key usage metrics should reflect the requests
+    [Documentation]    Usage metrics lag the traffic by the Prometheus scrape interval (30s)
+    ...    plus the OTLP batch delay, so poll up to 4 minutes. The final failure carries the
+    ...    endpoint's actual values.
+    Wait until keyword succeeds    4 min    15 sec
+    ...    Api key usage metrics account for the sent requests
+
+Api key usage totals account for the warm-up request
+    [Documentation]    Single poll: the scalar totals show the warm-up request and tokens.
+    ${project}=    Get Project Namespace
+    ${end}=    Get current date    time_zone=UTC    result_format=%Y-%m-%dT%H:%M:%SZ
+    ${start}=    Get current date    time_zone=UTC    increment=-1 hour    result_format=%Y-%m-%dT%H:%M:%SZ
+    ${response}=    api_keys_api.Get api key metrics    ${TEST_API_KEY}[id]
+    ...    project=${project}    start=${start}    end=${end}    expected_status=200
+    Api key usage totals should reflect traffic    ${response.json()}    ${TEST_SENT_REQUEST_COUNT}
+
+Api key usage metrics account for the sent requests
+    [Documentation]    Single poll: query the last hour and assert requests and tokens.
+    ${project}=    Get Project Namespace
+    ${end}=    Get current date    time_zone=UTC    result_format=%Y-%m-%dT%H:%M:%SZ
+    ${start}=    Get current date    time_zone=UTC    increment=-1 hour    result_format=%Y-%m-%dT%H:%M:%SZ
+    ${response}=    api_keys_api.Get api key metrics    ${TEST_API_KEY}[id]
+    ...    project=${project}    start=${start}    end=${end}    expected_status=200
+    Api key usage metrics should reflect traffic    ${response.json()}    ${TEST_SENT_REQUEST_COUNT}
+
 # AIMS Model Lifecycle Keywords
 AIMS model is permanently deleted
     [Documentation]    Permanently delete the deployed AIMS model
@@ -235,8 +340,8 @@ Revoked api key request should be denied
 # AIM Redeployment Keywords
 Same AIM is redeployed
     [Documentation]    Redeploy the same AIM that was just undeployed
-    # Use the existing deployment keyword which handles everything
-    AIM is deployed and running
+    # The redeploy is the step under test, so it calls the body without the setup-only retry.
+    An AIM is ensured deployed and running
     # Get the new external host from AIM Service (AIWB API)
     ${response}=    Get AIM Service By ID    ${TEST_AIM_ID}    expected_status=200
     ${json}=    Set variable    ${response.json()}

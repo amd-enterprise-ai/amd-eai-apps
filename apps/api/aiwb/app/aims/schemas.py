@@ -10,9 +10,10 @@ from pydantic import Field, computed_field, field_validator, model_validator
 from api_common.schemas import BaseModel
 
 from ..artifacts.schemas import ArtifactName
-from .constants import AIM_SERVING_READY_CONDITIONS, MAX_LORA_RANK_ENGINE_ARG, LoraRank
+from .constants import MAX_LORA_RANK_ENGINE_ARG, LoraRank, serving_ready_conditions
 from .crds import AIMModelResource, AIMServiceResource, HTTPRouteResource
 from .enums import AdapterMode, AIMModelStatus, OptimizationMetric
+from .profile_yaml import MAX_PROFILE_YAML_BYTES
 from .utils import extract_endpoints, is_condition_true
 
 # Mirrors the AIMService CRD's own maxItems on spec.adapters. Bounded here so an oversized list is a
@@ -228,6 +229,23 @@ class AIMDeployRequest(ScalingPolicyMixin, AdaptersMixin):
         ),
         examples=["high-speed"],
     )
+    profile_yaml: str | None = Field(
+        None,
+        max_length=MAX_PROFILE_YAML_BYTES,
+        description=(
+            "A full profile in the aim-build YAML format (aim_id, model_id, metadata, engine_args, "
+            "env_vars), sent as a raw string — typically one downloaded from a deployment and edited. "
+            "Beyond aim-build it also accepts metadata.base_profile (pins the base profile), "
+            "metadata.accelerator_vendor and accelerator_partitioning_mode, container_env (string "
+            "values only), features (adapters, adapters-scale-only) and resources (requests/limits). "
+            "Catalog models only. The deployment runs exactly this profile: engine args missing from "
+            "the document are removed from the base profile it was derived from, which is "
+            "`profileName` when set, else metadata.base_profile, else the model's profile matching "
+            "the document's metadata. Fixed fields (engine, precision, metric, type, accelerator "
+            "type) must match the base, and so must aim_id and model_id when the base states them. "
+            "Cannot be combined with `engineArgs`, `engineEnv`, `gpuCount` or `containerEnv`."
+        ),
+    )
     display_name: str | None = Field(
         None,
         description="User-visible display name for this AIM deployment. Stored as a K8s annotation; any characters are allowed.",
@@ -275,6 +293,17 @@ class AIMDeployRequest(ScalingPolicyMixin, AdaptersMixin):
         return self
 
     @model_validator(mode="after")
+    def _profile_yaml_is_the_whole_profile(self) -> "AIMDeployRequest":
+        # Mixing would make the result depend on which source wins per key.
+        if self.profile_yaml is not None and (
+            self.engine_args or self.engine_env or self.container_env or self.gpu_count is not None
+        ):
+            raise ValueError(
+                "profileYaml carries the whole profile; drop engineArgs, engineEnv, gpuCount and containerEnv"
+            )
+        return self
+
+    @model_validator(mode="after")
     def _max_lora_rank_is_a_dynamic_only_field(self) -> "AIMDeployRequest":
         if self.max_lora_rank is not None and self.adapter_mode != AdapterMode.DYNAMIC:
             raise ValueError(
@@ -309,9 +338,9 @@ class AIMServiceResponse(AIMServiceResource):
 
     @computed_field
     def endpoints(self) -> dict[str, str]:
-        # Endpoints require both routing and inference service to be ready.
-        # We check both conditions because endpoints represent inference service URLs
-        # and should only be shown when the full stack is functional.
-        if not all(is_condition_true(self.status.conditions, c) for c in AIM_SERVING_READY_CONDITIONS):
+        # Endpoints require both routing and inference service to be ready (routing is not
+        # required when it is switched off). We check every condition because endpoints represent
+        # inference service URLs and should only be shown when the full stack is functional.
+        if not all(is_condition_true(self.status.conditions, c) for c in serving_ready_conditions()):
             return {}
         return extract_endpoints(self, httproute=self.httproute, inference_service_name=self.inference_service_name)

@@ -27,4 +27,4 @@ WORKDIR /code/apps/api/airm
 RUN uv sync --locked --no-dev
 
 # Run the application
-CMD ["uv", "run", "uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8080"]
+CMD ["uv", "run", "--no-sync", "uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8080"]

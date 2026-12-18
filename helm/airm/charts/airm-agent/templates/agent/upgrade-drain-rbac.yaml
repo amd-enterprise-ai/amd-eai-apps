@@ -1,0 +1,88 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+
+# The drain Job runs before the chart's own ServiceAccount exists on a first sync, and before
+# an upgrade replaces the access an older agent used to reach objects in a terminating namespace.
+# This account and role exist only for that hook and are applied at a lower weight than the Job.
+# Helm removes them after the hook succeeds. On failure it may delete only the Job, so the Job
+# adopts these two and deletes the binding before it exits; garbage collection then removes what
+# the binding owns. That is best effort: if the Job is killed before it runs, the cluster-wide
+# list and patch stay bound until Helm cleans the hook up or the ClusterRoleBinding is deleted by hand.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: "{{ include "airm-agent.upgradeDrainName" . }}"
+  namespace: "{{ .Release.Namespace }}"
+  annotations:
+    helm.sh/hook: pre-upgrade
+    helm.sh/hook-weight: "-5"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded,hook-failed
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: "{{ include "airm-agent.upgradeDrainName" . }}"
+  annotations:
+    helm.sh/hook: pre-upgrade
+    helm.sh/hook-weight: "-5"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded,hook-failed
+rules:
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["list"]
+  - apiGroups: [""]
+    resources: ["pods", "services", "configmaps", "secrets"]
+    verbs: ["list", "patch"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets", "daemonsets", "replicasets"]
+    verbs: ["list", "patch"]
+  - apiGroups: ["batch"]
+    resources: ["jobs", "cronjobs"]
+    verbs: ["list", "patch"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["ingresses"]
+    verbs: ["list", "patch"]
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["httproutes"]
+    verbs: ["list", "patch"]
+  - apiGroups: ["kaiwo.silogen.ai"]
+    resources: ["kaiwojobs", "kaiwoservices"]
+    verbs: ["list", "patch"]
+  - apiGroups: ["aim.eai.amd.com"]
+    resources: ["aimservices"]
+    verbs: ["list", "patch"]
+  - apiGroups: ["external-secrets.io"]
+    resources: ["externalsecrets"]
+    verbs: ["list", "patch"]
+  # The Job deletes this binding itself. While the binding still exists it can adopt the
+  # account and the role, which is what lets them be collected with the binding.
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["clusterrolebindings"]
+    verbs: ["get", "delete"]
+    resourceNames: ["{{ include "airm-agent.upgradeDrainName" . }}"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["clusterroles"]
+    verbs: ["get", "update"]
+    resourceNames: ["{{ include "airm-agent.upgradeDrainName" . }}"]
+  - apiGroups: [""]
+    resources: ["serviceaccounts"]
+    verbs: ["get", "update"]
+    resourceNames: ["{{ include "airm-agent.upgradeDrainName" . }}"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: "{{ include "airm-agent.upgradeDrainName" . }}"
+  annotations:
+    helm.sh/hook: pre-upgrade
+    helm.sh/hook-weight: "-5"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded,hook-failed
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: "{{ include "airm-agent.upgradeDrainName" . }}"
+subjects:
+  - kind: ServiceAccount
+    name: "{{ include "airm-agent.upgradeDrainName" . }}"
+    namespace: "{{ .Release.Namespace }}"

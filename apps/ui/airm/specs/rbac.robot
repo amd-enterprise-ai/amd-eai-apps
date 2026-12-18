@@ -15,7 +15,7 @@ Documentation       Frontend E2E tests for AIRM role-based access control.
 Resource            resources/common/browser_setup.resource
 Resource            resources/rbac.resource
 
-Suite Setup         Require the team member account
+Suite Setup         Require the team member account and a project they belong to
 Test Setup          Open test browser
 Test Teardown       Close test browser
 
@@ -24,7 +24,7 @@ Test Teardown       Close test browser
 Team member sees restricted sidebar navigation
     [Documentation]    Verify that a team member user only sees navigation items
     ...                accessible to their role, and admin-only items are hidden.
-    [Tags]    ui    airm    rbac    access-control    smoke
+    [Tags]    ui    airm    rbac    access-control    smoke    needs-team-member
 
     Given a team member user is logged in
     When the sidebar navigation is rendered
@@ -35,7 +35,7 @@ Team member cannot access admin-only pages
     [Documentation]    Verify that directly navigating to admin-only page URLs
     ...                redirects the team member to an accessible page.
     ...                Dashboard and Users pages enforce server-side RBAC and redirect.
-    [Tags]    ui    airm    rbac    access-control
+    [Tags]    ui    airm    rbac    access-control    needs-team-member
 
     Given a team member user is logged in
     When the user navigates to the admin dashboard directly
@@ -47,7 +47,7 @@ Team member cannot access admin-only pages
 Team member views their project dashboard
     [Documentation]    Verify that a team member can navigate to a project dashboard
     ...                and see project-level metrics and workloads.
-    [Tags]    ui    airm    rbac    access-control    projects
+    [Tags]    ui    airm    rbac    access-control    projects    needs-team-member
 
     Given a team member with project access is logged in
     And an accessible project exists
@@ -57,7 +57,7 @@ Team member views their project dashboard
 Team member sees restricted project settings
     [Documentation]    Verify that admin-only settings (like project deletion) are
     ...                hidden or read-only for team member users.
-    [Tags]    ui    airm    rbac    access-control    projects    settings
+    [Tags]    ui    airm    rbac    access-control    projects    settings    needs-team-member
 
     Given a team member with project access is logged in
     And an accessible project exists
@@ -68,7 +68,7 @@ Team member sees restricted project settings
 Team member can view the projects page
     [Documentation]    Verify that a team member can access the projects page
     ...                and see their assigned projects listed.
-    [Tags]    ui    airm    rbac    access-control    projects
+    [Tags]    ui    airm    rbac    access-control    projects    needs-team-member
 
     Given a team member with project access is logged in
     When the user views the projects page

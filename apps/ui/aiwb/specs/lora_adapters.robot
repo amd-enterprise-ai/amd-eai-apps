@@ -23,11 +23,10 @@ Test Teardown       Run Keywords
 Deployment LoRA adapters can be reviewed, replaced, and removed
     [Documentation]    A user can identify an attached adapter, replace it with another compatible
     ...    adapter, and clear the deployment's adapter selection.
-    [Tags]    ui    loras    aims    workloads    adapters    details    gpu
+    [Tags]    ui    loras    aims    workloads    adapters    details    requires-gpu    needs-aim-images    requires-gpu-unallocated:1
 
     Given a ready project with user access exists
-    And project quota is set to    gpu_count=2    cpu_milli_cores=8000    memory_bytes=68719476736
-    And an adapter-capable AIM exists in system
+    And the project has adapter-serving quota available
     And an adapter the model can serve exists in the project
     And another adapter the model can serve exists in the project
     And the model is deployed with a compatible adapter and a maximum LoRA rank
@@ -43,7 +42,7 @@ Deployment LoRA adapters can be reviewed, replaced, and removed
 Deploy wizard applies the selected maximum LoRA rank
     [Documentation]    A user can enable dynamic adapters, select a rank, and see that
     ...    selected capacity reflected on the resulting deployment.
-    [Tags]    ui    loras    aims    deploy    gpu
+    [Tags]    ui    loras    aims    deploy    requires-gpu    needs-aim-images    requires-gpu-unallocated:1
 
     Given a ready project with user access exists
     And the project has adapter-serving quota available

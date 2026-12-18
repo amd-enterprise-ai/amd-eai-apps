@@ -5,6 +5,12 @@
 """Gateway for accessing AIMClusterModel resources from Kubernetes."""
 
 import asyncio
+import json
+import math
+import random
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any
 from uuid import UUID
 
@@ -12,19 +18,25 @@ from kubernetes_asyncio.client import ApiException
 from loguru import logger
 from pydantic import ValidationError
 
-from api_common.exceptions import ConflictException, ExternalServiceError
+from api_common.exceptions import (
+    ConflictException,
+    ExternalServiceError,
+    InconsistentStateException,
+    ValidationException,
+)
 
+from ..custom_models.asr import recorded_capability
 from ..dispatch.kube_client import KubernetesClient
 from ..dispatch.utils import get_resource_version
 from ..inference.enums import InferenceCapability
-from ..workloads.constants import WORKLOAD_ID_LABEL
+from ..workloads.constants import MODEL_SOURCE_TYPE_LABEL, WORKLOAD_ID_LABEL
+from ..workloads.enums import ModelSourceType
 from .constants import (
     AIM_API_GROUP,
     AIM_API_VERSION,
     AIM_ARTIFACT_PLURAL,
     AIM_CLUSTER_MODEL_PLURAL,
     AIM_CLUSTER_PROFILE_PLURAL,
-    AIM_COND_HTTP_ROUTE_READY,
     AIM_LEGACY_API_VERSION,
     AIM_MODEL_LABEL,
     AIM_MODEL_PLURAL,
@@ -32,8 +44,8 @@ from .constants import (
     AIM_PROFILE_SET_PLURAL,
     AIM_SERVICE_PLURAL,
     AIM_SERVICE_RESOURCE,
-    AIM_SERVING_READY_CONDITIONS,
     CHAT_TAG_VALUE,
+    DIFFUSION_TAG_VALUES,
     FINE_TUNED_LABEL,
     HTTP_ROUTE_API_GROUP,
     HTTP_ROUTE_PLURAL,
@@ -41,6 +53,7 @@ from .constants import (
     KSERVE_INFERENCE_SERVICE_PLURAL,
     NAMESPACE_AIM_MODEL_LABEL,
     TRANSCRIPTION_TAG_VALUES,
+    serving_ready_conditions,
 )
 from .crds import (
     AIMArtifactResource,
@@ -61,35 +74,155 @@ from .utils import (
     is_condition_true,
 )
 
+# The API server sheds load with 429 under API Priority and Fairness, and 503 while a member is
+# unavailable. Both are "come back shortly", both carry Retry-After, and a LIST is idempotent, so
+# retrying is safe. Not retrying is not: an AIM catalog LIST is cluster-scoped and expensive, so it
+# is among the first requests shed, and the shed then reaches a user as a 502 on a cluster that is
+# merely busy.
+#
+# Hand-rolled rather than `tenacity`, which this repo uses elsewhere, for one reason: the wait is
+# dictated by the server, not by us. Honouring `Retry-After` means reading a header off the raised
+# `ApiException` and clamping it, which `tenacity`'s wait strategies cannot express without a
+# custom `wait` callable that reaches into the retry state's outcome — more indirection than the
+# loop below, for the same behaviour. Move to `tenacity` if the wait ever becomes purely local.
+_RETRYABLE_LIST_STATUSES = frozenset({429, 503})
+_LIST_RETRY_ATTEMPTS = 3
+_LIST_RETRY_BASE_DELAY_SECONDS = 0.5
+# Retry-After is attacker-free here (it comes from the API server) but still bounded: a large value
+# would hold a request handler open far past any client's patience.
+_LIST_RETRY_MAX_DELAY_SECONDS = 5.0
+# Added to every wait, never subtracted: the profile listings fan out one LIST per AIM through
+# `asyncio.gather`, so without it every retry in the fan-out fires at the same instant against a
+# server that has just asked for less load. Additive because a `Retry-After` is an instruction,
+# and jittering below it would retry earlier than the server allowed.
+_LIST_RETRY_JITTER_SECONDS = 0.25
+
+
+def _k8s_failure(
+    e: Exception, message: str, *, log_context: str = "", rejection_is_caller_error: bool = False
+) -> ExternalServiceError | ValidationException:
+    """Log a failed Kubernetes call and build the ``ExternalServiceError`` to raise from it.
+
+    The single place that decides how such failures are logged and surfaced: an ``ApiException``
+    reports its ``reason`` (the response body is not for users), anything else reports the fault
+    itself with a traceback. ``log_context`` adds detail to the log record only, for what the
+    client-facing message leaves out. Wrapped rather than re-raised bare: a bare ``ApiException``
+    from the asynchronous client reaches no registered handler and surfaces as an opaque 500.
+    """
+    logged = f"{message} {log_context}" if log_context else message
+    if isinstance(e, ApiException):
+        logger.error(f"{logged}: {e}")
+        if rejection_is_caller_error and e.status in (400, 422):
+            return ValidationException(f"Kubernetes rejected the request: {_api_server_message(e)}")
+        return ExternalServiceError(f"{message}: {e.reason}")
+    logger.exception(f"{logged}: {e}")
+    return ExternalServiceError(f"{message}: {e}")
+
+
+def _retry_after_seconds(error: ApiException) -> float | None:
+    """Seconds the API server asked us to wait, or None when it did not say.
+
+    Both RFC 9110 forms are accepted: delay-seconds, and an HTTP-date, which is converted to a
+    delay from now. Clamped at both ends — a malformed, past or negative value must not become a
+    negative sleep, and a large one must not hold a request handler open far past any client's
+    patience. Zero is a real answer ("retry immediately") and is returned as such rather than
+    being confused with silence, which is why the caller tests for None rather than falsiness.
+    """
+    raw = (error.headers or {}).get("Retry-After")
+    if raw is None:
+        return None
+    try:
+        seconds = float(raw)
+    except (TypeError, ValueError):
+        try:
+            when = parsedate_to_datetime(str(raw))
+        except (TypeError, ValueError):
+            # Logged rather than silently treated as absent: an unparsable value means the server
+            # asked for something we could not honour, which is not the same as it saying nothing.
+            logger.warning(f"Unparsable Retry-After {raw!r}; falling back to backoff")
+            return None
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=UTC)
+        seconds = (when - datetime.now(UTC)).total_seconds()
+    # float() accepts "nan" and "inf", and the clamp cannot be trusted with either. NaN is the
+    # dangerous one: every NaN comparison is False, so min/max return it untouched and
+    # asyncio.sleep(nan) raises ValueError — not an ApiException, so it escapes the retry loop
+    # and turns a retryable 429 into an unhandled 500 in the one path built for resilience.
+    # Infinities would clamp — +inf to the 5s ceiling, -inf to 0.0 — but neither is an answer: one
+    # is a silent stall, the other an immediate retry against a server that is shedding load. A
+    # server naming an infinite wait has said nothing usable, so every non-finite value takes the
+    # same route as an unparsable one. This returns None for both infinities as well as nan;
+    # none of the three reaches the clamp.
+    if not math.isfinite(seconds):
+        logger.warning(f"Non-finite Retry-After {raw!r}; falling back to backoff")
+        return None
+    return min(max(seconds, 0.0), _LIST_RETRY_MAX_DELAY_SECONDS)
+
+
+async def _list_with_retry[ListResult](
+    list_call: Callable[[], Awaitable[ListResult]],
+    description: str,
+) -> ListResult:
+    """Run an idempotent LIST, retrying while the API server is shedding load.
+
+    Generic because LIST responses differ by API: custom objects come back as dicts, core
+    resources as typed objects. The retry is indifferent to both, so neither caller needs a cast.
+    """
+    attempt = 0
+    while True:
+        try:
+            return await list_call()
+        except ApiException as e:
+            attempt += 1
+            if e.status not in _RETRYABLE_LIST_STATUSES or attempt >= _LIST_RETRY_ATTEMPTS:
+                raise
+            retry_after = _retry_after_seconds(e)
+            base = retry_after if retry_after is not None else _LIST_RETRY_BASE_DELAY_SECONDS * 2 ** (attempt - 1)
+            # Inside the ceiling, so the bound holds for the wait actually taken. Only a delay
+            # already at the ceiling loses its spread, and there the server is being ignored
+            # anyway: the clamp is already retrying sooner than it asked.
+            delay = min(base + random.uniform(0.0, _LIST_RETRY_JITTER_SECONDS), _LIST_RETRY_MAX_DELAY_SECONDS)
+            logger.warning(f"{description} shed by the API server ({e.status} {e.reason}); retrying in {delay}s")
+            await asyncio.sleep(delay)
+
 
 async def list_aims(
     kube_client: KubernetesClient,
     statuses: list[AIMModelStatus] | None = None,
 ) -> list[AIMModelResource]:
-    """Get all AIMClusterModels from Kubernetes."""
+    """Get all AIMClusterModels from Kubernetes.
+
+    An unreadable catalog is raised, never returned as an empty one: the two are
+    indistinguishable to every caller, and reporting a refused or shed read as "this cluster has
+    no models" sends the reader looking for missing models instead of the failed read. Individual
+    unparsable items are skipped, matching the profile listings.
+    """
     try:
-        result = await kube_client.custom_objects.list_cluster_custom_object(
-            group=AIM_API_GROUP,
-            version=AIM_API_VERSION,
-            plural=AIM_CLUSTER_MODEL_PLURAL,
+        result = await _list_with_retry(
+            lambda: kube_client.custom_objects.list_cluster_custom_object(
+                group=AIM_API_GROUP,
+                version=AIM_API_VERSION,
+                plural=AIM_CLUSTER_MODEL_PLURAL,
+            ),
+            "AIMClusterModel list",
         )
-
-        aims = []
-        for item in result.get("items", []):
-            aim = AIMModelResource.model_validate(item)
-            aims.append(aim)
-
-        logger.debug(f"Found {len(aims)} AIMClusterModels in cluster")
-
-        # Filter by status if provided
-        if statuses:
-            aims = [aim for aim in aims if aim.status.status in statuses]
-
-        return aims
-
     except Exception as e:
-        logger.exception(f"Failed to list AIMClusterModels: {e}")
-        return []
+        raise _k8s_failure(e, "Failed to list AIMClusterModels") from e
+
+    aims = []
+    for item in result.get("items", []):
+        try:
+            aims.append(AIMModelResource.model_validate(item))
+        except ValidationError as e:
+            logger.error(f"Failed to parse AIMClusterModel: {e}")
+
+    logger.debug(f"Found {len(aims)} AIMClusterModels in cluster")
+
+    # Filter by status if provided
+    if statuses:
+        aims = [aim for aim in aims if aim.status.status in statuses]
+
+    return aims
 
 
 async def list_aim_cluster_models(
@@ -97,12 +230,22 @@ async def list_aim_cluster_models(
     *,
     raise_on_error: bool = False,
 ) -> list[dict[str, Any]]:
-    """List raw AIMClusterModel resources from Kubernetes."""
+    """List raw AIMClusterModel resources from Kubernetes.
+
+    Shares the retry with the typed listing above: this is the same shed-prone cluster-scoped
+    catalog LIST. The custom-model service passes raise_on_error=True and lets the failure
+    through, so an unretried 429 fails a user-facing request on a cluster that is merely busy.
+    The cluster service passes it too but catches the error and falls back to accelerator
+    discovery, so there shedding silently narrows the image-family list instead.
+    """
     try:
-        result = await kube_client.custom_objects.list_cluster_custom_object(
-            group=AIM_API_GROUP,
-            version=AIM_API_VERSION,
-            plural=AIM_CLUSTER_MODEL_PLURAL,
+        result = await _list_with_retry(
+            lambda: kube_client.custom_objects.list_cluster_custom_object(
+                group=AIM_API_GROUP,
+                version=AIM_API_VERSION,
+                plural=AIM_CLUSTER_MODEL_PLURAL,
+            ),
+            "AIMClusterModel list",
         )
         if not isinstance(result, dict):
             logger.warning("AIMClusterModel list response is not a dict")
@@ -113,9 +256,9 @@ async def list_aim_cluster_models(
             return []
         return [item for item in items if isinstance(item, dict)]
     except Exception as e:
-        logger.exception(f"Failed to list AIMClusterModels: {e}")
+        failure = _k8s_failure(e, "Failed to list AIMClusterModels")
         if raise_on_error:
-            raise
+            raise failure from e
         return []
 
 
@@ -157,8 +300,7 @@ async def get_aim_cluster_model_strict(kube_client: KubernetesClient, resource_n
     except ApiException as e:
         if e.status == 404:
             return None
-        logger.error(f"Failed to get AIMClusterModel {resource_name}: {e}")
-        raise ExternalServiceError(f"Failed to get AIMClusterModel '{resource_name}': {e.reason}") from e
+        raise _k8s_failure(e, f"Failed to get AIMClusterModel '{resource_name}'") from e
 
 
 def _model_tags_match_capability(tags: list[str], capability: InferenceCapability) -> bool:
@@ -167,6 +309,8 @@ def _model_tags_match_capability(tags: list[str], capability: InferenceCapabilit
         return CHAT_TAG_VALUE in tags
     if capability is InferenceCapability.TRANSCRIPTION:
         return any(tag in TRANSCRIPTION_TAG_VALUES for tag in tags)
+    if capability is InferenceCapability.DIFFUSION:
+        return any(tag in DIFFUSION_TAG_VALUES for tag in tags)
     return False
 
 
@@ -174,33 +318,39 @@ def aim_service_has_capability(
     aim_service: AIMServiceResource,
     aims_by_name: dict[str, AIMModelResource],
     capability: InferenceCapability,
+    custom_model_capabilities: dict[str, InferenceCapability] | None = None,
 ) -> bool:
     """Check whether a ready AIM service exposes the given inference capability.
 
     A service qualifies when:
     1. InferenceServiceReady condition is True (endpoint is reachable), and
-    2. HTTPRouteReady condition is True (routing is configured), and
-    3. its associated AIMClusterModel advertises the capability via its image
-       metadata tags.
+    2. HTTPRouteReady condition is True (routing is configured), unless routing is
+       switched off, in which case no route exists to wait for, and
+    3. its model exposes the capability: an AIMClusterModel through its image
+       metadata tags, a custom-onboarded AIMModel through
+       ``custom_model_capabilities`` (keyed by AIMModel name), and a fine-tuned
+       AIMModel always as chat.
 
-    Namespace AIMModel services (custom-onboarded / fine-tuned) have no
-    cluster-scoped AIMClusterModel, so their capability cannot be read from the
-    catalog. Today they are treated as chat by label; classifying them from
-    their own source tags is handled separately.
+    A custom deployment whose model is not in ``custom_model_capabilities`` is
+    excluded rather than guessed: it could be a speech-to-text model.
 
     Note: We check conditions rather than status.status because a service
     can be in Degraded status while still having a functional inference endpoint.
     """
     conditions = aim_service.status.conditions
-    if not all(is_condition_true(conditions, c) for c in AIM_SERVING_READY_CONDITIONS):
+    if not all(is_condition_true(conditions, c) for c in serving_ready_conditions()):
         return False
 
-    # Namespace AIMModel services (fine-tuned/custom-onboarded) have no associated
-    # AIMClusterModel, so we cannot read a catalog tag. They are still classified
-    # as chat by label; classifying them from their own source tags (so a custom
-    # speech-to-text model is also surfaced as transcription-capable) is deferred.
-    if NAMESPACE_AIM_MODEL_LABEL in aim_service.metadata.labels or FINE_TUNED_LABEL in aim_service.metadata.labels:
+    # Fine-tuned models carry no capability tags and are always chat models.
+    if FINE_TUNED_LABEL in aim_service.metadata.labels:
         return capability is InferenceCapability.CHAT
+    # Custom-onboarded models have no AIMClusterModel; they are classified from
+    # their own AIMModel instead.
+    if NAMESPACE_AIM_MODEL_LABEL in aim_service.metadata.labels:
+        model_name = aim_service.spec.model.name
+        if not model_name:
+            return False
+        return (custom_model_capabilities or {}).get(model_name) is capability
 
     aim_name = aim_service.spec.model.name
     if not aim_name:
@@ -214,6 +364,30 @@ def aim_service_has_capability(
     return _model_tags_match_capability(aim_crd.status.image_metadata.model.tags, capability)
 
 
+def _is_custom_model_service_item(item: dict[str, Any]) -> bool:
+    """Whether a raw AIMService list item deploys a custom-onboarded (not fine-tuned) model."""
+    labels = (item.get("metadata") or {}).get("labels") or {}
+    return NAMESPACE_AIM_MODEL_LABEL in labels and FINE_TUNED_LABEL not in labels
+
+
+async def _get_custom_model_capabilities(
+    kube_client: KubernetesClient,
+    namespace: str,
+) -> dict[str, InferenceCapability]:
+    """Capability of each custom-onboarded model in a namespace, keyed by AIMModel name.
+
+    The capability recorded when onboarding chose the model's runtime, so a later
+    tag edit cannot change it; a model onboarded before it was recorded falls back to
+    its source tags, classified by the same rule onboarding uses.
+    """
+    models = await list_aim_models(
+        kube_client,
+        namespace,
+        label_selector=f"{MODEL_SOURCE_TYPE_LABEL}={ModelSourceType.CUSTOM}",
+    )
+    return {model.metadata.name: recorded_capability(model.metadata.annotations or {}) for model in models}
+
+
 async def list_aim_services(
     kube_client: KubernetesClient,
     namespace: str,
@@ -225,47 +399,62 @@ async def list_aim_services(
     When ``capability`` is set, only serving-ready services whose catalog model
     advertises that capability are returned; ``status_filter`` further narrows the
     results to the given statuses.
+
+    A failed read is raised, never returned as an empty namespace. The capability filter reads
+    the AIM catalog, so swallowing its failure here would reinstate exactly the "cluster with no
+    models" lie one level up. It matters more than a misleading read on this path: the AIMService
+    syncer reconciles the database against this listing and marks every service missing from it
+    Deleted, so one shed LIST would retire live deployments on paper. Aborting lets the next sync
+    tick reconcile against a complete view instead.
     """
     try:
-        result = await kube_client.custom_objects.list_namespaced_custom_object(
-            group=AIM_API_GROUP,
-            version=AIM_API_VERSION,
-            namespace=namespace,
-            plural=AIM_SERVICE_PLURAL,
+        result = await _list_with_retry(
+            lambda: kube_client.custom_objects.list_namespaced_custom_object(
+                group=AIM_API_GROUP,
+                version=AIM_API_VERSION,
+                namespace=namespace,
+                plural=AIM_SERVICE_PLURAL,
+            ),
+            f"AIMService list in namespace {namespace}",
         )
+    except Exception as e:
+        raise _k8s_failure(e, f"Failed to list AIMServices in namespace '{namespace}'") from e
 
-        httproutes, isvc_names, aims_by_name = await asyncio.gather(
-            _get_httproutes_for_aim_services(kube_client, namespace),
-            _get_isvc_names(kube_client, namespace),
-            _get_aims_by_name(kube_client) if capability is not None else asyncio.sleep(0, result={}),
-        )
+    # Only read the namespace's custom models when a custom deployment needs classifying.
+    needs_custom_model_capabilities = capability is not None and any(
+        _is_custom_model_service_item(item) for item in result.get("items", [])
+    )
+    httproutes, isvc_names, aims_by_name, custom_model_capabilities = await asyncio.gather(
+        _get_httproutes_for_aim_services(kube_client, namespace),
+        _get_isvc_names(kube_client, namespace),
+        _get_aims_by_name(kube_client) if capability is not None else asyncio.sleep(0, result={}),
+        _get_custom_model_capabilities(kube_client, namespace)
+        if needs_custom_model_capabilities
+        else asyncio.sleep(0, result={}),
+    )
 
-        aim_services = []
-        for item in result.get("items", []):
-            try:
-                aim_service = AIMServiceResource.model_validate(item)
+    aim_services = []
+    for item in result.get("items", []):
+        try:
+            aim_service = AIMServiceResource.model_validate(item)
 
-                # Filter by status inclusions
-                if status_filter and aim_service.status.status not in status_filter:
-                    continue
-
-                # Apply capability filter
-                if capability is not None and not aim_service_has_capability(aim_service, aims_by_name, capability):
-                    continue
-
-                if is_condition_true(aim_service.status.conditions, AIM_COND_HTTP_ROUTE_READY):
-                    aim_service.httproute = httproutes.get(aim_service.metadata.name)
-                    aim_service.inference_service_name = isvc_names.get(aim_service.metadata.name)
-                aim_services.append(aim_service)
-            except Exception as e:
-                logger.error(f"Failed to parse AIMService: {e}")
+            # Filter by status inclusions
+            if status_filter and aim_service.status.status not in status_filter:
                 continue
 
-        return aim_services
+            # Apply capability filter
+            if capability is not None and not aim_service_has_capability(
+                aim_service, aims_by_name, capability, custom_model_capabilities
+            ):
+                continue
 
-    except Exception as e:
-        logger.exception(f"Failed to list AIMServices: {e}")
-        return []
+            _attach_serving_resources(aim_service, httproutes, isvc_names)
+            aim_services.append(aim_service)
+        except ValidationError as e:
+            logger.error(f"Failed to parse AIMService: {e}")
+            continue
+
+    return aim_services
 
 
 async def get_aim_service_by_id(
@@ -289,8 +478,7 @@ async def get_aim_service_by_id(
             label_selector=label_selector,
         )
     except ApiException as e:
-        logger.error(f"Failed to get AIMService by id {str(id)}: {e}")
-        raise ExternalServiceError(f"Failed to get AIMService by id '{id}': {e.reason}") from e
+        raise _k8s_failure(e, f"Failed to get AIMService by id '{id}'") from e
 
     items = result.get("items", [])
     if not items:
@@ -299,15 +487,61 @@ async def get_aim_service_by_id(
     try:
         aim_service = AIMServiceResource.model_validate(items[0])
     except Exception as e:
-        logger.error(f"Failed to parse AIMService by id {str(id)}: {e}")
-        raise ExternalServiceError(f"Failed to parse AIMService for id '{id}': {e}") from e
+        raise _k8s_failure(e, f"Failed to parse AIMService for id '{id}'") from e
 
-    if is_condition_true(aim_service.status.conditions, AIM_COND_HTTP_ROUTE_READY):
+    # Endpoints stay empty until the service is serving-ready, so skip the lookups until then.
+    if _is_serving_ready(aim_service):
         httproutes = await _get_httproutes_for_aim_services(kube_client, namespace)
         isvc_names = await _get_isvc_names(kube_client, namespace)
-        aim_service.httproute = httproutes.get(aim_service.metadata.name)
-        aim_service.inference_service_name = isvc_names.get(aim_service.metadata.name)
+        _attach_serving_resources(aim_service, httproutes, isvc_names)
     return aim_service
+
+
+def _is_serving_ready(aim_service: AIMServiceResource) -> bool:
+    return all(is_condition_true(aim_service.status.conditions, c) for c in serving_ready_conditions())
+
+
+def _attach_serving_resources(
+    aim_service: AIMServiceResource,
+    httproutes: dict[str, HTTPRouteResource],
+    isvc_names: dict[str, str],
+) -> None:
+    """Attach the resources endpoint derivation reads.
+
+    Endpoints stay empty until the service is serving-ready, which ``AIMServiceResponse.endpoints``
+    decides. The InferenceService name is the in-cluster fallback, and the only source of an
+    address when routing is off and no HTTPRoute exists.
+    """
+    name = aim_service.metadata.name
+    aim_service.httproute = httproutes.get(name)
+    aim_service.inference_service_name = isvc_names.get(name)
+
+
+async def _create_aim_service_object(kube_client: KubernetesClient, namespace: str, manifest: dict[str, Any]) -> Any:
+    """Create the AIMService, turning an API-server rejection of its content into a 400 with the reason.
+
+    Free-form deploy fields (a profile file's partitioning mode, accelerator model or resource
+    quantities) can produce a manifest the API server refuses; that is the caller's input, not a
+    server fault. Any other failure keeps the generic external-service error.
+    """
+    try:
+        return await kube_client.custom_objects.create_namespaced_custom_object(
+            group=AIM_API_GROUP,
+            version=AIM_API_VERSION,
+            namespace=namespace,
+            plural=AIM_SERVICE_PLURAL,
+            body=manifest,
+        )
+    except ApiException as e:
+        raise _k8s_failure(e, "Failed to create the AIMService", rejection_is_caller_error=True) from e
+
+
+def _api_server_message(e: ApiException) -> str:
+    try:
+        message = json.loads(e.body or "{}").get("message")
+    except (TypeError, ValueError, AttributeError):
+        message = None
+    return message if isinstance(message, str) and message else str(e.reason)
 
 
 async def create_aim_service(
@@ -320,8 +554,13 @@ async def create_aim_service(
     display_name: str | None = None,
     pinned_model_id: str | None = None,
     pinned_aim_id: str | None = None,
+    extra_profile_overrides: dict[str, Any] | None = None,
+    resources: dict[str, Any] | None = None,
 ) -> AIMServiceResource:
     """Create an AIMService in Kubernetes.
+
+    ``extra_profile_overrides`` (camelCase) and ``resources`` carry the parts of an uploaded profile
+    YAML that the deploy request fields cannot express.
 
     ``pinned_model_id``/``pinned_aim_id`` are the weights the requested adapters were built for,
     resolved by the caller and passed through to the profile selector.
@@ -341,15 +580,11 @@ async def create_aim_service(
         display_name=display_name,
         pinned_model_id=pinned_model_id,
         pinned_aim_id=pinned_aim_id,
+        extra_profile_overrides=extra_profile_overrides,
+        resources=resources,
     )
 
-    created = await kube_client.custom_objects.create_namespaced_custom_object(
-        group=AIM_API_GROUP,
-        version=AIM_API_VERSION,
-        namespace=namespace,
-        plural=AIM_SERVICE_PLURAL,
-        body=manifest,
-    )
+    created = await _create_aim_service_object(kube_client, namespace, manifest)
 
     return AIMServiceResource.model_validate(created)
 
@@ -395,13 +630,7 @@ async def create_namespace_aim_service(
         pinned_aim_id=pinned_aim_id,
     )
 
-    created = await kube_client.custom_objects.create_namespaced_custom_object(
-        group=AIM_API_GROUP,
-        version=AIM_API_VERSION,
-        namespace=namespace,
-        plural=AIM_SERVICE_PLURAL,
-        body=manifest,
-    )
+    created = await _create_aim_service_object(kube_client, namespace, manifest)
     return AIMServiceResource.model_validate(created)
 
 
@@ -472,10 +701,12 @@ async def list_aim_cluster_profiles_by_aim_ids(
         if field_selector is not None:
             list_kwargs["field_selector"] = field_selector
         try:
-            result = await kube_client.custom_objects.list_cluster_custom_object(**list_kwargs)
-        except ApiException as e:
-            logger.error(f"Failed to list AIMClusterProfiles: {e}")
-            raise ExternalServiceError(f"Failed to list AIMClusterProfiles: {e.reason}") from e
+            result = await _list_with_retry(
+                lambda: kube_client.custom_objects.list_cluster_custom_object(**list_kwargs),
+                "AIMClusterProfile list",
+            )
+        except Exception as e:
+            raise _k8s_failure(e, "Failed to list AIMClusterProfiles") from e
         return result.get("items", [])
 
     item_lists = await asyncio.gather(*(fetch(fs) for fs in selectors))
@@ -512,8 +743,7 @@ async def get_aim_cluster_profile_by_name(
     except ApiException as e:
         if e.status == 404:
             return None
-        logger.error(f"Failed to get AIMClusterProfile {name}: {e}")
-        raise ExternalServiceError(f"Failed to get AIMClusterProfile '{name}': {e.reason}") from e
+        raise _k8s_failure(e, f"Failed to get AIMClusterProfile '{name}'") from e
     return AIMProfileResource.model_validate(result)
 
 
@@ -522,13 +752,22 @@ async def patch_aim_service_spec(
     namespace: str,
     name: str,
     spec_patch: dict[str, Any],
+    *,
+    resource_version: str | None = None,
 ) -> AIMServiceResource:
     """Merge-patch ``spec`` on the named AIMService.
+
+    ``resource_version`` makes the write conditional: the API server answers 409 when the object
+    has moved past that version, instead of merging into state the caller never saw.
 
     ``ApiException`` is re-raised untouched: the API server's rejection of a spec mutation carries
     the CEL rule that explains it, and only the caller knows which of its own gates that maps to.
     """
     logger.info(f"Patching AIMService {name} spec fields: {sorted(spec_patch)}")
+
+    body: dict[str, Any] = {"spec": spec_patch}
+    if resource_version is not None:
+        body["metadata"] = {"resourceVersion": resource_version}
 
     try:
         patched = await kube_client.custom_objects.patch_namespaced_custom_object(
@@ -537,7 +776,7 @@ async def patch_aim_service_spec(
             namespace=namespace,
             plural=AIM_SERVICE_PLURAL,
             name=name,
-            body={"spec": spec_patch},
+            body=body,
             _content_type="application/merge-patch+json",
         )
     except ApiException:
@@ -559,9 +798,12 @@ async def list_aim_service_replicas(
     """
     label_selector = f"{WORKLOAD_ID_LABEL}={str(id)}"
     try:
-        result = await kube_client.core_v1.list_namespaced_pod(
-            namespace=namespace,
-            label_selector=label_selector,
+        result = await _list_with_retry(
+            lambda: kube_client.core_v1.list_namespaced_pod(
+                namespace=namespace,
+                label_selector=label_selector,
+            ),
+            f"pod list for AIM service {id}",
         )
         replicas = []
         for pod in result.items:
@@ -572,43 +814,55 @@ async def list_aim_service_replicas(
 
         return sorted(replicas, key=lambda r: r["metadata"]["name"])
     except Exception as e:
-        logger.exception(f"Failed to list pods for AIM service {id}: {e}")
-        return []
+        raise _k8s_failure(e, f"Failed to list pods for AIM service {id}") from e
 
 
 async def list_aim_models(
     kube_client: KubernetesClient,
     namespace: str,
     label_selector: str | None = None,
+    *,
+    strict: bool = False,
 ) -> list[AIMModelResource]:
     """List namespace-scoped AIMModel resources from Kubernetes.
 
     AIMModel CRs are created by the fine-tuning engine when a job completes successfully.
+
+    A CR that fails to parse is logged and skipped, which suits display listings. Pass
+    ``strict`` when the caller decides something from the absence of a model, such as
+    whether a shared base model is still in use: one fewer model than actually exists
+    could then let it be changed, so a parse failure raises instead.
     """
     try:
-        result = await kube_client.custom_objects.list_namespaced_custom_object(
-            group=AIM_API_GROUP,
-            version=AIM_API_VERSION,
-            namespace=namespace,
-            plural=AIM_MODEL_PLURAL,
-            label_selector=label_selector,
+        result = await _list_with_retry(
+            lambda: kube_client.custom_objects.list_namespaced_custom_object(
+                group=AIM_API_GROUP,
+                version=AIM_API_VERSION,
+                namespace=namespace,
+                plural=AIM_MODEL_PLURAL,
+                label_selector=label_selector,
+            ),
+            f"AIMModel list in namespace {namespace}",
         )
 
         models = []
+        unparseable = []
         for item in result.get("items", []):
             try:
-                model = AIMModelResource.model_validate(item)
-                models.append(model)
-            except Exception as e:
+                models.append(AIMModelResource.model_validate(item))
+            except ValidationError as e:
                 logger.error(f"Failed to parse AIMModel: {e}")
-                continue
-
-        logger.debug(f"Found {len(models)} AIMModels in namespace {namespace}")
-        return models
-
+                unparseable.append(str((item.get("metadata") or {}).get("name") or "<unknown>"))
     except Exception as e:
-        logger.exception(f"Failed to list AIMModels in namespace {namespace}: {e}")
-        return []
+        raise _k8s_failure(e, f"Failed to list AIMModels in namespace '{namespace}'") from e
+
+    if strict and unparseable:
+        raise InconsistentStateException(
+            f"Could not read AIMModel(s) {', '.join(sorted(unparseable))} in namespace '{namespace}'."
+        )
+
+    logger.debug(f"Found {len(models)} AIMModels in namespace {namespace}")
+    return models
 
 
 async def _get_aims_by_name(
@@ -629,12 +883,16 @@ async def _get_httproutes_for_aim_services(
     """Get all HTTPRoutes in a namespace, indexed by their owning AIMService name.
 
     Single API call to avoid N+1 queries when listing multiple AIMServices.
-    """
-    version = await get_resource_version(HTTP_ROUTE_API_GROUP, HTTP_ROUTE_PLURAL)
-    if not version:
-        return {}
 
+    This is an enrichment join, so an unavailable CRD degrades to no routes rather than failing
+    the listing. The version lookup is inside that guard for the same reason: it is a discovery
+    call that can fail on its own, and its failure means the same thing to the caller.
+    """
     try:
+        version = await get_resource_version(HTTP_ROUTE_API_GROUP, HTTP_ROUTE_PLURAL)
+        if not version:
+            return {}
+
         result = await kube_client.custom_objects.list_namespaced_custom_object(
             group=HTTP_ROUTE_API_GROUP,
             version=version,
@@ -663,12 +921,16 @@ async def _get_isvc_names(
     kube_client: KubernetesClient,
     namespace: str,
 ) -> dict[str, str]:
-    """Map AIMService names to their InferenceService names via ownerReferences."""
-    version = await get_resource_version(KSERVE_API_GROUP, KSERVE_INFERENCE_SERVICE_PLURAL)
-    if not version:
-        return {}
+    """Map AIMService names to their InferenceService names via ownerReferences.
 
+    Enrichment only, so an unavailable CRD — or a discovery call that fails looking for it —
+    degrades to no mapping rather than failing the listing that calls this.
+    """
     try:
+        version = await get_resource_version(KSERVE_API_GROUP, KSERVE_INFERENCE_SERVICE_PLURAL)
+        if not version:
+            return {}
+
         result = await kube_client.custom_objects.list_namespaced_custom_object(
             group=KSERVE_API_GROUP, version=version, namespace=namespace, plural=KSERVE_INFERENCE_SERVICE_PLURAL
         )
@@ -694,6 +956,20 @@ async def get_aim_model(
     name: str,
 ) -> AIMModelResource | None:
     """Get a namespace-scoped AIMModel by name."""
+    found = await get_aim_model_with_resource_version(kube_client, namespace, name)
+    return found[0] if found else None
+
+
+async def get_aim_model_with_resource_version(
+    kube_client: KubernetesClient,
+    namespace: str,
+    name: str,
+) -> tuple[AIMModelResource, str | None] | None:
+    """``get_aim_model``, also returning the ``resourceVersion`` a conditional patch needs.
+
+    Kept off ``K8sMetadata`` because that model is serialized into manifests that are
+    re-applied later, and a create carrying a stale ``resourceVersion`` is rejected.
+    """
     try:
         result = await kube_client.custom_objects.get_namespaced_custom_object(
             group=AIM_API_GROUP,
@@ -702,11 +978,11 @@ async def get_aim_model(
             plural=AIM_MODEL_PLURAL,
             name=name,
         )
-        return AIMModelResource.model_validate(result)
     except ApiException as e:
         if e.status == 404:
             return None
         raise
+    return AIMModelResource.model_validate(result), (result.get("metadata") or {}).get("resourceVersion")
 
 
 async def find_aim_model_by_label(
@@ -774,9 +1050,8 @@ async def list_aim_services_for_model(
                     f"namespace-wide list; its inUseBy refs will be omitted from the models grid: {e}"
                 )
                 continue
-            logger.error(f"Failed to parse AIMService referencing model {resource_name}: {e}")
-            raise ExternalServiceError(
-                f"Failed to parse AIMService referencing model '{resource_name}' in namespace '{namespace}': {e}"
+            raise _k8s_failure(
+                e, f"Failed to parse AIMService referencing model '{resource_name}' in namespace '{namespace}'"
             ) from e
     return matches
 
@@ -855,8 +1130,7 @@ async def create_aim_artifact(
             raise ConflictException(
                 f"AIMArtifact '{manifest.get('metadata', {}).get('name')}' already exists in namespace '{namespace}'"
             ) from e
-        logger.error(f"Failed to create AIMArtifact in namespace {namespace}: {e}")
-        raise ExternalServiceError(f"Failed to create AIMArtifact in namespace '{namespace}': {e.reason}") from e
+        raise _k8s_failure(e, f"Failed to create AIMArtifact in namespace '{namespace}'") from e
 
     return AIMArtifactResource.model_validate(created)
 
@@ -884,8 +1158,7 @@ async def get_aim_artifact(
     except ApiException as e:
         if e.status == 404:
             return None
-        logger.error(f"Failed to get AIMArtifact {name} in namespace {namespace}: {e}")
-        raise ExternalServiceError(f"Failed to get AIMArtifact '{name}': {e.reason}") from e
+        raise _k8s_failure(e, f"Failed to get AIMArtifact '{name}'", log_context=f"in namespace {namespace}") from e
 
 
 async def patch_aim_model(
@@ -893,16 +1166,25 @@ async def patch_aim_model(
     namespace: str,
     name: str,
     patch_body: dict,
+    *,
+    resource_version: str | None = None,
 ) -> AIMModelResource:
     """Patch a namespace-scoped AIMModel CR using merge-patch semantics.
 
-    Non-domain K8s failures wrap as ``ExternalServiceError`` (502). Status
-    passthrough via the global ApiException handler is a follow-up — the
-    FastAPI app currently only registers ``kubernetes.client.exceptions.ApiException``
-    (the sync class), so re-raising the async client's ``kubernetes_asyncio.client.ApiException``
-    would fall through to the generic handler and surface as an opaque 500
-    rather than the upstream K8s status/body.
+    With ``resource_version`` the patch applies only if the CR is unchanged since that
+    version was read; otherwise the API server refuses it and ``ConflictException``
+    (409) is raised, so a caller that decided from a stale read can retry.
+
+    Other K8s failures wrap as ``ExternalServiceError`` (502). The app registers a
+    handler only for the sync client's ``kubernetes.client.exceptions.ApiException``,
+    so re-raising the async client's ``kubernetes_asyncio.client.ApiException`` would
+    fall through to the generic handler and surface as an opaque 500.
     """
+    if resource_version is not None:
+        patch_body = {
+            **patch_body,
+            "metadata": {**(patch_body.get("metadata") or {}), "resourceVersion": resource_version},
+        }
     try:
         patched = await kube_client.custom_objects.patch_namespaced_custom_object(
             group=AIM_API_GROUP,
@@ -914,8 +1196,12 @@ async def patch_aim_model(
             _content_type="application/merge-patch+json",
         )
     except ApiException as e:
-        logger.error(f"Failed to patch AIMModel {name} in namespace {namespace}: {e}")
-        raise ExternalServiceError(f"Failed to patch AIMModel '{name}': {e.reason}") from e
+        if resource_version is not None and e.status == 409:
+            raise ConflictException(
+                f"AIMModel '{name}' in namespace '{namespace}' changed while this request was updating it. "
+                "Retry the request."
+            ) from e
+        raise _k8s_failure(e, f"Failed to patch AIMModel '{name}'", log_context=f"in namespace {namespace}") from e
 
     return AIMModelResource.model_validate(patched)
 
@@ -959,10 +1245,12 @@ async def list_aim_profiles_by_aim_ids(
         if field_selector is not None:
             list_kwargs["field_selector"] = field_selector
         try:
-            result = await kube_client.custom_objects.list_namespaced_custom_object(**list_kwargs)
-        except ApiException as e:
-            logger.error(f"Failed to list AIMProfiles in namespace {namespace}: {e}")
-            raise ExternalServiceError(f"Failed to list AIMProfiles in namespace '{namespace}': {e.reason}") from e
+            result = await _list_with_retry(
+                lambda: kube_client.custom_objects.list_namespaced_custom_object(**list_kwargs),
+                f"AIMProfile list in namespace {namespace}",
+            )
+        except Exception as e:
+            raise _k8s_failure(e, f"Failed to list AIMProfiles in namespace '{namespace}'") from e
         return result.get("items", [])
 
     item_lists = await asyncio.gather(*(fetch(fs) for fs in selectors))
@@ -1003,8 +1291,7 @@ async def get_aim_profile_by_name(
     except ApiException as e:
         if e.status == 404:
             return None
-        logger.error(f"Failed to get AIMProfile {name} in namespace {namespace}: {e}")
-        raise ExternalServiceError(f"Failed to get AIMProfile '{name}' in namespace '{namespace}': {e.reason}") from e
+        raise _k8s_failure(e, f"Failed to get AIMProfile '{name}' in namespace '{namespace}'") from e
     return AIMProfileResource.model_validate(result)
 
 
@@ -1073,8 +1360,7 @@ async def _list_aim_artifact_items(
         if e.status == 404:
             logger.debug(f"AIMArtifact CRD not found in namespace {namespace}; treating as empty")
             return []
-        logger.error(f"Failed to list AIMArtifacts in namespace {namespace}: {e}")
-        raise ExternalServiceError(f"Failed to list AIMArtifacts in namespace '{namespace}': {e.reason}") from e
+        raise _k8s_failure(e, f"Failed to list AIMArtifacts in namespace '{namespace}'") from e
     return list(result.get("items", []))
 
 
@@ -1151,8 +1437,7 @@ async def delete_aim_artifact(
     except ApiException as e:
         if e.status == 404:
             return False
-        logger.error(f"Failed to delete AIMArtifact {name} in namespace {namespace}: {e}")
-        raise ExternalServiceError(f"Failed to delete AIMArtifact '{name}': {e.reason}") from e
+        raise _k8s_failure(e, f"Failed to delete AIMArtifact '{name}'", log_context=f"in namespace {namespace}") from e
     return True
 
 
@@ -1201,8 +1486,7 @@ async def list_aim_services_referencing_artifact(
             plural=AIM_SERVICE_PLURAL,
         )
     except ApiException as e:
-        logger.error(f"Failed to list AIMServices in namespace {namespace}: {e}")
-        raise ExternalServiceError(f"Failed to list AIMServices in namespace '{namespace}': {e.reason}") from e
+        raise _k8s_failure(e, f"Failed to list AIMServices in namespace '{namespace}'") from e
 
     referencing: list[str] = []
     for item in result.get("items", []):
@@ -1245,17 +1529,16 @@ async def list_aim_profile_sets_for_model(
             label_selector=label_selector,
         )
     except ApiException as e:
-        logger.error(f"Failed to list AIMProfileSets in namespace {namespace}: {e}")
-        raise ExternalServiceError(f"Failed to list AIMProfileSets in namespace '{namespace}': {e.reason}") from e
+        raise _k8s_failure(e, f"Failed to list AIMProfileSets in namespace '{namespace}'") from e
 
     profile_sets: list[AIMProfileSetResource] = []
     for item in result.get("items", []):
         try:
             profile_sets.append(AIMProfileSetResource.model_validate(item))
         except Exception as e:
-            logger.error(f"Failed to parse AIMProfileSet: {e}")
             if strict:
-                raise ExternalServiceError(f"Failed to parse AIMProfileSet in namespace '{namespace}': {e}") from e
+                raise _k8s_failure(e, f"Failed to parse AIMProfileSet in namespace '{namespace}'") from e
+            logger.error(f"Failed to parse AIMProfileSet: {e}")
 
     logger.debug(f"Found {len(profile_sets)} AIMProfileSets for model {model_name or 'all'} in {namespace}")
     return profile_sets
@@ -1278,10 +1561,7 @@ async def get_aim_profile_set_by_name(
     except ApiException as e:
         if e.status == 404:
             return None
-        logger.error(f"Failed to get AIMProfileSet {name} in namespace {namespace}: {e}")
-        raise ExternalServiceError(
-            f"Failed to get AIMProfileSet '{name}' in namespace '{namespace}': {e.reason}"
-        ) from e
+        raise _k8s_failure(e, f"Failed to get AIMProfileSet '{name}' in namespace '{namespace}'") from e
     return AIMProfileSetResource.model_validate(result)
 
 
@@ -1309,8 +1589,7 @@ async def create_aim_profile_set(
             raise ConflictException(
                 f"AIMProfileSet '{manifest.get('metadata', {}).get('name')}' already exists in namespace '{namespace}'"
             ) from e
-        logger.error(f"Failed to create AIMProfileSet in namespace {namespace}: {e}")
-        raise ExternalServiceError(f"Failed to create AIMProfileSet in namespace '{namespace}': {e.reason}") from e
+        raise _k8s_failure(e, f"Failed to create AIMProfileSet in namespace '{namespace}'") from e
     return AIMProfileSetResource.model_validate(created)
 
 
@@ -1332,10 +1611,7 @@ async def patch_aim_profile_set(
             _content_type="application/merge-patch+json",
         )
     except ApiException as e:
-        logger.error(f"Failed to patch AIMProfileSet {name} in namespace {namespace}: {e}")
-        raise ExternalServiceError(
-            f"Failed to patch AIMProfileSet '{name}' in namespace '{namespace}': {e.reason}"
-        ) from e
+        raise _k8s_failure(e, f"Failed to patch AIMProfileSet '{name}' in namespace '{namespace}'") from e
     return AIMProfileSetResource.model_validate(patched)
 
 
@@ -1357,10 +1633,7 @@ async def delete_aim_profile(
     except ApiException as e:
         if e.status == 404:
             return
-        logger.error(f"Failed to delete AIMProfile {name} in namespace {namespace}: {e}")
-        raise ExternalServiceError(
-            f"Failed to delete AIMProfile '{name}' in namespace '{namespace}': {e.reason}"
-        ) from e
+        raise _k8s_failure(e, f"Failed to delete AIMProfile '{name}' in namespace '{namespace}'") from e
 
 
 async def delete_aim_profile_set(
@@ -1381,7 +1654,4 @@ async def delete_aim_profile_set(
     except ApiException as e:
         if e.status == 404:
             return
-        logger.error(f"Failed to delete AIMProfileSet {name} in namespace {namespace}: {e}")
-        raise ExternalServiceError(
-            f"Failed to delete AIMProfileSet '{name}' in namespace '{namespace}': {e.reason}"
-        ) from e
+        raise _k8s_failure(e, f"Failed to delete AIMProfileSet '{name}' in namespace '{namespace}'") from e

@@ -51,8 +51,9 @@ import copy
 # so the model's own output is `...reasoning...</think>answer` - with no reasoning
 # parser configured, that whole string lands in `content` and the only delimiter
 # present is the closing tag. The families that leak this way, deepseek-r1 and
-# gpt-oss, are exactly the ones mapped supports_suppression=False, so this scan is
-# the sole guard for them.
+# gpt-oss, are mapped supports_suppression=False, so this scan is the only guard
+# for them. muse-glimmer is also mapped False, but only because its control has no
+# off value; nothing here says it leaks this way.
 _INLINE_REASONING_MARKERS = (
     "<think>",
     "</think>",
@@ -111,6 +112,10 @@ _CHAT_TAG = "chat"
 #                  way deepseek-v3.1 does. Keyed to m3 rather than bare "minimax"
 #                  because only M3's template has been read; a sibling gets its own
 #                  entry once it is actually probed.
+#   muse-glimmer   Its template never reads enable_thinking; the only control is
+#                  "reasoning_strength", rendered into the system message and
+#                  defaulting to "high" when unset. There is no off-switch, so the
+#                  probe asks for "low" and cannot demand an empty reasoning field.
 # One family, two spellings: the HuggingFace name carries a dot, the image tag a
 # dash. Both rows share this literal so a future change to the control cannot be
 # applied to one spelling and silently miss the other.
@@ -122,6 +127,7 @@ _REASONING_FAMILIES: tuple[tuple[str, dict, bool], ...] = (
     ("deepseek-v3.1", _DEEPSEEK_V31_CONTROLS, True),
     ("deepseek-v3-1", _DEEPSEEK_V31_CONTROLS, True),
     ("minimax-m3", {"chat_template_kwargs": {"thinking_mode": "disabled"}}, True),
+    ("muse-glimmer", {"chat_template_kwargs": {"reasoning_strength": "low"}}, False),
 )
 
 # Every other family: ask the chat template to skip the reasoning pass outright,

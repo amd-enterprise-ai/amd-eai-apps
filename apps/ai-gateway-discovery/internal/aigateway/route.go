@@ -12,19 +12,19 @@ import (
 	"k8s.io/utils/ptr"
 )
 
-// BuildAIGatewayRoute constructs a per-IS AIGatewayRoute with up to three routing rules, ordered
-// most-specific first so backend-targeted requests bind deterministically:
+// BuildAIGatewayRoute constructs a per-IS AIGatewayRoute for cfg.AIRouteHostname with up to three
+// routing rules, ordered most-specific first so backend-targeted requests bind deterministically:
 //
-//  1. Host + x-ai-eg-backend + x-ai-eg-model(any value) — the backend rule when a model header is
+//  1. x-ai-eg-backend + x-ai-eg-model(any value) — the backend rule when a model header is
 //     present. The model header is matched as a wildcard, not this backend's model name, so ANY
-//     backend-targeted request keeps three header matches and out-ranks every other route's
-//     two-match model-only rule. This makes x-ai-eg-backend authoritative: the request binds to
+//     backend-targeted request keeps two header matches and out-ranks every other route's
+//     one-match model-only rule. This makes x-ai-eg-backend authoritative: the request binds to
 //     this backend's route (and its apiKeyAuth) whatever x-ai-eg-model says. Pinning the model
 //     (Exact) here would instead drop a mismatched request to rule 2, which ties on specificity
 //     with the named model's rule 3 — letting that model's SecurityPolicy authorize a different
-//     backend the client targets by UUID (a cross-model bypass).
+//     backend the client targets by UUID (a cross-model auth bypass).
 //
-//  2. Host + x-ai-eg-backend — the backend rule for requests that target a backend by UUID but omit
+//  2. x-ai-eg-backend — the backend rule for requests that target a backend by UUID but omit
 //     the optional model header. The UUID uniquely identifies the backend and, being a
 //     client-supplied header, is available at Envoy route-selection time, so the request still
 //     binds to this backend's route (and its apiKeyAuth) before the AI Gateway ext_proc resolves
@@ -32,12 +32,17 @@ import (
 //     rule, never reaches this backend's apiKeyAuth, and is authorized against the wrong (or no)
 //     policy — an auth bypass.
 //
-//  3. Host + x-ai-eg-model — fallback for standard OpenAI-compatible clients that do not send a
+//  3. x-ai-eg-model — fallback for standard OpenAI-compatible clients that do not send a
 //     backend header. Non-deterministic when the same model name is deployed across projects.
 //
-// Rules 1 and 2 exist only when the IS carries a workload id. Rule 1 (three header matches) is more
-// specific than rule 2 (two), which is more specific than any cross-route model-only rule (two), so
-// specificity — not creation order — decides routing, and a present x-ai-eg-backend always wins.
+// Rules 1 and 2 exist only when the IS carries a workload id. Rule 1 (two header matches) is more
+// specific than rule 2 and any cross-route model-only rule (one each), so specificity — not
+// creation order — decides routing, and a present x-ai-eg-backend always wins.
+//
+// The hostname goes in spec.hostnames, which the AI Gateway copies to the generated HTTPRoute.
+// Envoy Gateway matches it with the port ignored, so a client whose base URL names the port and
+// sends "Host: <hostname>:443" reaches the same rules. Without a hostname the route would match
+// every hostname on the Gateway.
 //
 // The route is owned by the InferenceService via ownerReferences so Kubernetes GC
 // deletes it automatically when the IS is deleted.
@@ -54,6 +59,8 @@ func BuildAIGatewayRoute(entry BackendEntry, cfg *config.ControllerConfig) *unst
 			"namespace": cfg.GatewayNamespace,
 		},
 	}, "spec", "parentRefs")
+
+	_ = unstructured.SetNestedStringSlice(obj.Object, []string{cfg.AIRouteHostname}, "spec", "hostnames")
 
 	_ = unstructured.SetNestedSlice(obj.Object, []interface{}{
 		map[string]interface{}{"metadataKey": "llm_input_token", "type": "InputToken"},
@@ -94,29 +101,28 @@ func BuildAIGatewayRoute(entry BackendEntry, cfg *config.ControllerConfig) *unst
 		}
 	}
 
-	host := headerMatch("Host", cfg.AIRouteHostname)
 	model := headerMatch("x-ai-eg-model", entry.ModelName)
 
 	rules := []interface{}{}
 	if entry.WorkloadID != "" {
 		backend := headerMatch("x-ai-eg-backend", entry.WorkloadID)
-		// Rule 1: Host + backend + x-ai-eg-model(any) — the backend rule when a model header is
+		// Rule 1: backend + x-ai-eg-model(any) — the backend rule when a model header is
 		// present. The model is matched as a wildcard (any value), NOT this backend's model, so any
-		// request carrying x-ai-eg-backend keeps three header matches and out-ranks every other
-		// route's two-match model-only rule. That makes x-ai-eg-backend authoritative: the request
+		// request carrying x-ai-eg-backend keeps two header matches and out-ranks every other
+		// route's one-match model-only rule. That makes x-ai-eg-backend authoritative: the request
 		// binds to THIS backend's route (and its apiKeyAuth) regardless of what x-ai-eg-model says,
 		// so a key valid only for the model named in the header cannot authorize against a different
-		// backend it targets by UUID (a cross-model bypass). Pinning the model here (Exact)
-		// instead would drop such a request to rule 2, which ties with the named model's rule 3 and
-		// lets that model's SecurityPolicy authorize the wrong backend.
-		rules = append(rules, routeRule(host, backend, headerPresent("x-ai-eg-model")))
-		// Rule 2: Host + backend — binds model-less backend requests to the correct apiKeyAuth
-		// — without it they fall through to a foreign model rule and bypass auth.
-		rules = append(rules, routeRule(host, backend))
+		// backend it targets by UUID. Pinning the model here (Exact) instead would drop such a
+		// request to rule 2, which ties with the named model's rule 3 and lets that model's
+		// SecurityPolicy authorize the wrong backend.
+		rules = append(rules, routeRule(backend, headerPresent("x-ai-eg-model")))
+		// Rule 2: backend — binds model-less backend requests to the correct apiKeyAuth; without
+		// it they fall through to a foreign model rule and bypass auth.
+		rules = append(rules, routeRule(backend))
 	}
-	// Rule 3: Host + model — fallback for clients that do not send x-ai-eg-backend.
+	// Rule 3: model — fallback for clients that do not send x-ai-eg-backend.
 	// Non-deterministic when multiple AIMs serve the same model name.
-	rules = append(rules, routeRule(host, model))
+	rules = append(rules, routeRule(model))
 
 	_ = unstructured.SetNestedSlice(obj.Object, rules, "spec", "rules")
 

@@ -5,9 +5,12 @@
 from unittest.mock import MagicMock
 
 from app.namespaces.enums import NamespaceStatus
+from app.namespaces.models import Namespace
 from app.projects.enums import ProjectStatus
+from app.projects.models import Project
 from app.projects.utils import resolve_project_status
 from app.quotas.enums import QuotaStatus
+from app.quotas.models import Quota
 
 
 async def test_resolve_project_status_deleting() -> None:
@@ -27,6 +30,25 @@ async def test_resolve_project_status_deleting() -> None:
 
     assert status == ProjectStatus.DELETING
     assert reason == "Project is being deleted."
+
+
+def test_resolve_project_status_deleting_explains_a_stalled_component() -> None:
+    """A deletion blocked by a component keeps DELETING but carries the component's reason."""
+    namespace = MagicMock(spec=Namespace)
+    namespace.status = NamespaceStatus.DELETED
+    namespace.status_reason = None
+
+    quota = MagicMock(spec=Quota)
+    quota.status = QuotaStatus.DELETING
+    quota.status_reason = "KaiwoQueueConfig status is failed"
+
+    project = MagicMock(spec=Project)
+    project.status = ProjectStatus.DELETING
+
+    status, reason = resolve_project_status(namespace, quota, project)
+
+    assert status == ProjectStatus.DELETING
+    assert reason == "Project is being deleted. quota: KaiwoQueueConfig status is failed"
 
 
 def test_resolve_project_status_all_ready():

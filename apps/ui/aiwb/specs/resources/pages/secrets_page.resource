@@ -82,7 +82,7 @@ Fill Secret Name
     [Documentation]    Fills in the secret name field in the Add Secret drawer.
     [Arguments]    ${name}
 
-    Fill Text    css=${DRAWER_SELECTOR} input[name="name"]    ${name}
+    Fill Text    css=${DRAWER_SELECTOR} input[name="displayName"]    ${name}
 
 Select Secret Use Case
     [Documentation]    Selects a use case from the dropdown in the Add Secret drawer.

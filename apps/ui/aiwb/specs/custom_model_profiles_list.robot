@@ -9,7 +9,8 @@ Documentation       Frontend E2E tests for the custom profiles list screen.
 ...                 creation time alongside any saved profile, that searching narrows
 ...                 the list, that the default is edited through model settings, that a
 ...                 chosen profile can be deployed from its row, and that the default
-...                 profile cannot be deleted.
+...                 profile cannot be deleted, and that an outage while the list keeps
+...                 refreshing is reported once rather than on every refresh.
 
 Resource            resources/common/browser_setup.resource
 Resource            resources/custom_model_profiles.resource
@@ -17,6 +18,7 @@ Resource            resources/airm_projects.resource
 Resource            resources/airm_secrets.resource
 
 Suite Teardown      Run Keywords    Clean Up All Created Custom Models    AND    Clean Up All Created Projects
+Test Tags           needs-aim-images    requires-base-image-family
 Test Setup          Open test browser
 Test Teardown       Close test browser
 
@@ -77,10 +79,10 @@ Searching the profiles list narrows it to what matches
     And user is logged in
     And project "${TEST_PROJECT}[name]" is selected
     And an onboarded custom model with a default profile exists
-    And the model has a saved profile named "Low latency"
+    And the model has a saved profile named "Searchable"
     And user is on the custom profiles list
-    When user searches the profiles for "Low latency"
-    Then only the profile named "Low latency" should be listed
+    When user searches the profiles for "Searchable"
+    Then only the profile named "Searchable" should be listed
 
 Default profile is edited through model settings
     [Documentation]    Verify that editing the profile a model was onboarded with leads to
@@ -122,10 +124,10 @@ Profiles list starts a deploy on the chosen profile
     And user is logged in
     And project "${TEST_PROJECT}[name]" is selected
     And an onboarded custom model with a default profile exists
-    And the model has a saved profile named "Low latency" that is ready to serve
+    And the model has a saved profile named "Deploy target" that is ready to serve
     And user is on the custom profiles list
-    When user deploys the profile named "Low latency"
-    Then the deploy should start on the profile named "Low latency"
+    When user deploys the profile named "Deploy target"
+    Then the deploy should start on the profile named "Deploy target"
 
 User can return to the custom models list
     [Documentation]    Verify that the profiles list offers a way back to the models
@@ -140,3 +142,23 @@ User can return to the custom models list
     And user is on the custom profiles list
     When user returns to the custom models list
     Then the custom models list should be shown
+
+Profiles list reports an outage once while it keeps refreshing
+    [Documentation]    While a profile is still being prepared the list refreshes on its own.
+    ...                If the service stops answering, the user is told once rather than on
+    ...                every refresh, and told again only when a later outage follows a
+    ...                recovery.
+    [Tags]    ui    models    custom-models    profiles    errors
+
+    Given a ready project with user access exists
+    And secret "minio-credentials-fetcher" is assigned to project
+    And user is logged in
+    And the project is selected
+    And an onboarded custom model with a default profile exists
+    And the model's profiles are still being prepared
+    And user is on the custom profiles list
+    When the service stops answering while the profiles list keeps refreshing
+    Then the user should have been told 1 time(s) that the profiles could not be loaded
+    When the service answers again
+    And the service stops answering while the profiles list keeps refreshing
+    Then the user should have been told 2 time(s) that the profiles could not be loaded

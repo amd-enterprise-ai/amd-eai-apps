@@ -4,6 +4,8 @@
 
 import React from 'react';
 import { act, fireEvent, render, screen } from '@testing-library/react';
+import { getServerSession } from 'next-auth';
+import { serverSideTranslations } from 'next-i18next/serverSideTranslations';
 
 import { useAccessControl } from '@/hooks/useAccessControl';
 
@@ -12,14 +14,25 @@ import { updateProject } from '@/services/app';
 
 import { fetchProjectSecrets } from '@/services/app';
 import { fetchProjectStorages } from '@/services/app';
+import {
+  getProject,
+  getCluster as getServerCluster,
+  getProjectSecrets,
+  getProjectStorages,
+  getSecrets,
+  getStorages,
+} from '@/services/server';
 
 import { generateMockProjectWithMembers } from '@/__mocks__/utils/project-mock';
 
 import { Cluster } from '@/types/clusters';
 import { ClusterStatus } from '@/types/enums/cluster-status';
 import { QuotaResource } from '@/types/enums/quotas';
+import { UserRole } from '@amdenterpriseai/types';
 
-import ProjectEditPage from '@/pages/projects/[id]/edit';
+import ProjectEditPage, {
+  getServerSideProps,
+} from '@/pages/projects/[id]/edit';
 
 import wrapper from '@/__tests__/ProviderWrapper';
 import '@testing-library/jest-dom';
@@ -34,6 +47,23 @@ vi.mock('@/services/app', async (importOriginal) => {
     getCluster: vi.fn(),
   };
 });
+
+vi.mock('next-auth', () => ({
+  getServerSession: vi.fn(),
+}));
+
+vi.mock('next-i18next/serverSideTranslations', () => ({
+  serverSideTranslations: vi.fn(),
+}));
+
+vi.mock('@/services/server', () => ({
+  getProject: vi.fn(),
+  getCluster: vi.fn(),
+  getProjectSecrets: vi.fn(),
+  getProjectStorages: vi.fn(),
+  getSecrets: vi.fn(),
+  getStorages: vi.fn(),
+}));
 
 vi.mock('@/hooks/useAccessControl', () => ({
   useAccessControl: vi.fn(() => ({
@@ -105,6 +135,32 @@ describe('projects/[id]', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(getServerSession).mockResolvedValue({
+      accessToken: 'token-abc',
+      user: { roles: [UserRole.PLATFORM_ADMIN] },
+    } as any);
+    vi.mocked(serverSideTranslations).mockResolvedValue({
+      _nextI18Next: {
+        initialI18nStore: {
+          en: {
+            projects: {
+              title: 'Projects',
+              settings: { navigation: 'Settings' },
+            },
+          },
+        },
+      },
+      i18n: true,
+    } as any);
+    vi.mocked(getProject).mockResolvedValue(mockProject as any);
+    vi.mocked(getProjectSecrets).mockResolvedValue({ data: [] } as any);
+    vi.mocked(getProjectStorages).mockResolvedValue({ data: [] } as any);
+    vi.mocked(getSecrets).mockResolvedValue({
+      data: [{ id: 'secret-1' }],
+    } as any);
+    vi.mocked(getStorages).mockResolvedValue({
+      data: [{ id: 'storage-1' }],
+    } as any);
   });
 
   it('should not crash the page', () => {
@@ -245,5 +301,138 @@ describe('projects/[id]', () => {
     } finally {
       mockedUseAccessControl.mockReturnValue(adminAccessControl);
     }
+  });
+
+  describe('getServerSideProps', () => {
+    it('returns project settings page props for platform admin', async () => {
+      vi.mocked(getServerCluster).mockResolvedValue(mockCluster as any);
+
+      const result = await getServerSideProps({
+        req: {},
+        res: {},
+        locale: 'en',
+        params: { id: mockProject.id },
+      } as any);
+
+      expect(getProject).toHaveBeenCalledWith(mockProject.id, 'token-abc');
+      expect(getServerCluster).toHaveBeenCalledWith(
+        mockProject.clusterId,
+        'token-abc',
+      );
+      expect(getProjectSecrets).toHaveBeenCalledWith(
+        'token-abc',
+        mockProject.id,
+      );
+      expect(getProjectStorages).toHaveBeenCalledWith(
+        'token-abc',
+        mockProject.id,
+      );
+      expect(getSecrets).toHaveBeenCalledWith('token-abc');
+      expect(getStorages).toHaveBeenCalledWith('token-abc');
+      expect(result).toEqual({
+        props: expect.objectContaining({
+          i18n: true,
+          cluster: mockCluster,
+          project: mockProject,
+          pageBreadcrumb: [
+            { title: 'Projects', href: '/projects' },
+            { title: mockProject.name, href: `/projects/${mockProject.id}` },
+            { title: 'Settings', href: `/projects/${mockProject.id}/edit` },
+          ],
+          secrets: [{ id: 'secret-1' }],
+          storages: [{ id: 'storage-1' }],
+          projectSecrets: [],
+          projectStorages: [],
+        }),
+      });
+    });
+
+    it('returns empty secrets/storages for non-admin users', async () => {
+      vi.mocked(getServerSession).mockResolvedValue({
+        accessToken: 'token-abc',
+        user: { roles: [] },
+      } as any);
+      vi.mocked(getServerCluster).mockResolvedValue(mockCluster as any);
+
+      const result = await getServerSideProps({
+        req: {},
+        res: {},
+        locale: 'en',
+        params: { id: mockProject.id },
+      } as any);
+
+      expect(getSecrets).not.toHaveBeenCalled();
+      expect(getStorages).not.toHaveBeenCalled();
+      expect(result).toEqual({
+        props: expect.objectContaining({
+          secrets: [],
+          storages: [],
+        }),
+      });
+    });
+
+    it('redirects when project loading fails', async () => {
+      vi.mocked(getProject).mockRejectedValue(new Error('missing project'));
+
+      const result = await getServerSideProps({
+        req: {},
+        res: {},
+        locale: 'en',
+        params: { id: mockProject.id },
+      } as any);
+
+      expect(result).toEqual({
+        redirect: {
+          destination: '/',
+          permanent: false,
+        },
+      });
+    });
+
+    it('handles missing session and undefined data payload fallbacks', async () => {
+      vi.mocked(getServerSession).mockResolvedValue(null as any);
+      vi.mocked(getServerCluster).mockResolvedValue(mockCluster as any);
+      vi.mocked(getProjectSecrets).mockResolvedValue(undefined as any);
+      vi.mocked(getProjectStorages).mockResolvedValue(undefined as any);
+
+      const result = await getServerSideProps({
+        req: {},
+        res: {},
+        locale: 'en',
+        params: { id: mockProject.id },
+      } as any);
+
+      expect(getSecrets).not.toHaveBeenCalled();
+      expect(getStorages).not.toHaveBeenCalled();
+      expect(result).toEqual({
+        props: expect.objectContaining({
+          session: null,
+          secrets: [],
+          storages: [],
+          projectSecrets: [],
+          projectStorages: [],
+        }),
+      });
+    });
+
+    it('falls back to empty arrays when admin secret/storage payloads are undefined', async () => {
+      vi.mocked(getServerCluster).mockResolvedValue(mockCluster as any);
+      vi.mocked(getSecrets).mockResolvedValue(undefined as any);
+      vi.mocked(getStorages).mockResolvedValue(undefined as any);
+
+      const result = await getServerSideProps({
+        req: {},
+        res: {},
+        locale: 'en',
+        params: { id: mockProject.id },
+      } as any);
+
+      expect(result).toEqual({
+        props: expect.objectContaining({
+          secrets: [],
+          storages: [],
+        }),
+      });
+    });
   });
 });

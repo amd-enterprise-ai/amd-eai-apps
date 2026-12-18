@@ -22,7 +22,8 @@ dependencies = [
     "httpx>=0.25.0",
     "loguru>=0.7.3",
     "python-dotenv>=1.2.2",
-    "pydantic>=2.13.4"
+    "pydantic>=2.13.4",
+    "truststore>=0.10.4",
 ]
 
 [project.optional-dependencies]
@@ -32,7 +33,7 @@ test = ["pytest>=9.0.3"]
 include-package-data = true
 
 [tool.setuptools.package-data]
-"workloads_manager" = ["data/**/*"]
+"workloads_manager" = ["data/**/*", "CHART_VERSIONS.yaml"]
 
 [tool.setuptools.data-files]
 "data/patches" = ["data/patches/*.patch"]

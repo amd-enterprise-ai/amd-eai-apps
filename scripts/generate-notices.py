@@ -4,9 +4,10 @@
 # SPDX-License-Identifier: MIT
 """Generate THIRD-PARTY-NOTICES.md for AMD AI Workbench.
 
-Collects license metadata from all Python virtual environments (via pip-licenses)
-and the Node.js workspace (via license-checker), then writes a human-readable
-attribution document at the repo root.
+Collects license metadata from all Python virtual environments (via pip-licenses),
+the Node.js workspace (via license-checker, plus the versions it misses from
+`pnpm licenses list`) and every tracked Go module (via go-licenses), then writes a
+human-readable attribution document at the repo root.
 
 Usage:
     python3 scripts/generate-notices.py
@@ -20,7 +21,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from _oss_shared import discover_go_subprojects
+from _oss_shared import discover_go_subprojects, pnpm_packages
 
 
 def _version_tuple(v: str) -> tuple[int, ...]:
@@ -34,6 +35,20 @@ def _version_tuple(v: str) -> tuple[int, ...]:
         except ValueError:
             break
     return tuple(result) or (0,)
+
+
+def _semver_key(version: str) -> tuple:
+    """A sort key that orders npm versions by semver precedence.
+
+    pnpm lists a prerelease (`2.0.0-rc.1`) alongside its release, and the notices name the highest
+    version, so a key that ignored the prerelease would name `rc.1` over `2.0.0`.
+    """
+    release, _, prerelease = version.split("+")[0].partition("-")
+    return (
+        tuple(int(p) for p in release.split(".")),
+        not prerelease,
+        tuple((0, int(i), "") if i.isdigit() else (1, 0, i) for i in prerelease.split(".")),
+    )
 
 REPO_ROOT = Path(__file__).parent.parent.resolve()
 
@@ -159,6 +174,12 @@ _COPYRIGHT_STMT_RE = re.compile(
     r"(?i)^copyright\s*(\(c\)|©|\d{4})",
 )
 
+# Years, lists and ranges ("2015, 2018", "2010-202x", "1997-8", "2020-present"), including open ones
+# ("2013-", "2001+"). A short year or "present" only counts after a range separator, so a holder
+# whose name starts with it ("2020 Present Systems") keeps its name. One optional separator group,
+# not two adjacent `\s*`, so a long run of spaces cannot backtrack quadratically.
+_YEARS = r"\d{4}(?:(?:\s*[-–,])?\s*\d{3}[\dx]|\s*[-–]\s*(?:\d{1,2}|present)\b|\s*[-–+])*[\s,]*"
+
 
 def copyright_from_license_file(license_file: str) -> str:
     """Extract the first copyright holder from a package's LICENSE file."""
@@ -170,7 +191,7 @@ def copyright_from_license_file(license_file: str) -> str:
             # clauses like "copyright notice that is included in or attached to the work".
             if not _COPYRIGHT_STMT_RE.match(stripped):
                 continue
-            holder = re.sub(r"(?i)^copyright\s*(\(c\)|©)?\s*(\d{4}[\d\s,\-–x]+)?\s*", "", stripped).strip()
+            holder = re.sub(rf"(?i)^copyright\s*(\(c\)|©)?\s*({_YEARS})?", "", stripped).strip()
             holder = holder.rstrip(",").strip()
             if holder:
                 return holder
@@ -199,8 +220,9 @@ providing the source code.
 
 def collect_python(project_dir: Path) -> list[dict]:
     print(f"  Collecting Python licenses from {project_dir.relative_to(REPO_ROOT)} ...", flush=True)
+    # pip-licenses 6 reports Author as a list of name and email; normalize_python_copyright takes a string.
     result = subprocess.run(
-        ["uv", "run", "--with", "pip-licenses",
+        ["uv", "run", "--with", "pip-licenses<6",
          "pip-licenses", "--format=json", "--with-authors", "--with-urls", "--with-license-file"],
         cwd=project_dir,
         capture_output=True,
@@ -221,7 +243,22 @@ def collect_node(workspace: Path) -> dict[str, dict]:
     )
     if result.returncode != 0 or not result.stdout.strip():
         sys.exit(f"license-checker failed:\n{result.stderr[-500:]}")
-    return json.loads(result.stdout)
+    packages = json.loads(result.stdout)
+    # license-checker sees only the hoisted version of each package, and the notices list the
+    # highest version, which can be one that only pnpm's nested store holds.
+    for package in pnpm_packages(workspace):
+        try:
+            files = list(Path(package["path"]).iterdir())
+        except OSError as error:
+            sys.exit(f"Cannot read {package['name']}@{package['version']}, which pnpm lists: {error}. Run `pnpm i`.")
+        license_files = sorted(f for f in files if re.match(r"(?i)(licen[cs]e|copying)", f.name))
+        packages.setdefault(f"{package['name']}@{package['version']}", {
+            "licenses": package.get("license") or "Unknown",
+            "publisher": package.get("author", ""),
+            "path": package["path"],
+            "licenseFile": str(license_files[0]) if license_files else "",
+        })
+    return packages
 
 
 def merge_python(all_results: list[list[dict]]) -> dict[str, dict]:
@@ -341,8 +378,13 @@ def format_node_section(raw: dict[str, dict]) -> tuple[str, int]:
         if name in FIRST_PARTY_NODE:
             continue
         existing = seen.get(name)
-        if existing is None or _version_tuple(version) > _version_tuple(existing.get("_version", "")):
-            seen[name] = {**meta, "_version": version}
+        if existing is not None:
+            try:
+                if _semver_key(version) <= _semver_key(existing["_version"]):
+                    continue
+            except ValueError:
+                sys.exit(f"Cannot tell which version of {name} is highest: {existing['_version']!r} or {version!r}.")
+        seen[name] = {**meta, "_version": version}
 
     for name in sorted(seen, key=str.lower):
         meta = seen[name]
@@ -383,7 +425,7 @@ def _go_module_dirs(project_dir: Path) -> dict[str, Path]:
 
 
 _GO_SOURCE_COPYRIGHT_RE = re.compile(
-    r"(?:^//\s*|^/\*\s*|^\s*)Copyright\s+(?:\(c\)|©)?\s*(?:\d{4}[\d,\s\-–]*)?\s*(.+?)(?:\.|,|\n|\*/|$)",
+    rf"(?:^//\s*|^/\*\s*|^\s*)Copyright\s+(?:\(c\)|©)?\s*(?:{_YEARS})?(.+?)(?:\.|,|\n|\*/|$)",
     re.IGNORECASE | re.MULTILINE,
 )
 

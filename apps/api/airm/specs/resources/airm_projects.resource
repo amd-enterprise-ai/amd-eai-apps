@@ -24,13 +24,36 @@ Library             Process
 Library             SecretLookup
 Library             TestPrefix
 Library             ../libraries/Quota.py
+Library             ../libraries/AdoptedProjectCleanup.py
+Library             ../libraries/ProjectDeletion.py
+Library             ../libraries/QuotaHeadroom.py
 
 
 *** Variables ***
+# Opt-in: name of the install-time project to lower when the cluster lacks the unallocated quota the
+# quota-owning suites need (e.g. --variable QUOTA_HEADROOM_PROJECT:demo). Restored at run end.
+${QUOTA_HEADROOM_PROJECT}           ${EMPTY}
+${QUOTA_HEADROOM_CPU_MILLI}         ${25000}
+${QUOTA_HEADROOM_MEMORY_BYTES}      ${107374182400}
+${QUOTA_HEADROOM_STORAGE_BYTES}     ${2147483648}
+${QUOTA_HEADROOM_GPU}               ${3}
 # CREATED_PROJECT_IDS is lazy-initialized by Track Project For Cleanup, and holds isolated
 # projects a test created — those may be deleted by a per-test teardown. ADOPTED_PROJECT_IDS is
 # lazy-initialized by Track Adopted Project For Suite Cleanup and holds shared projects, whether
 # this run adopted or created them; those are deleted once, at the end of the whole directory suite.
+#
+# ADOPTED_CLEANUP_BUDGET is the TOTAL seconds Clean Up Adopted Projects may spend CONFIRMING
+# deletions, shared across every project it drains rather than granted per project. A shared
+# project still holding a run's worth of workloads has been seen to take more than 5 min to go,
+# so 10 min; it must still fit, with the run itself, inside the lane's wall-clock bound. It bounds
+# the confirmation pass only: the delete pass that precedes it issues one non-blocking request
+# per project and is outside this budget.
+${ADOPTED_CLEANUP_BUDGET}    ${600}
+# A standing environment whose shared projects are prepared once and reused by every run keeps
+# them: deleting and recreating a project costs about a minute, a short run's whole budget. True or false in any common spelling,
+# read by libraries/AdoptedProjectCleanup.py. It covers the projects tracked here, not the AIM catalog
+# suites' own project, which those suites always delete (see aim_catalog.resource).
+${KEEP_ADOPTED_PROJECTS}    ${FALSE}
 
 
 *** Keywords ***
@@ -248,6 +271,13 @@ A fresh project with ${gpu_count} GPU quota and user access exists
     ${quota_data}=    Prepare Quota    gpu_count=${gpu_count}    cpu_milli_cores=100    memory_bytes=134217728    ephemeral_storage_bytes=134217728
     Create Project With User Access    quota_data=${quota_data}    project_name=${None}
 
+A fresh project "${project_name}" with ${gpu_count} GPU quota and user access exists
+    [Documentation]    Creates a named project that the test owns and deletes at teardown, so the
+    ...    quota it holds is released before the next test instead of stacking until run end.
+    ...    Minimal CPU and memory: jobs borrow the rest through Kueue cohort borrowing.
+    ${quota_data}=    Prepare Quota    gpu_count=${gpu_count}    cpu_milli_cores=100    memory_bytes=134217728    ephemeral_storage_bytes=134217728
+    Create Project With User Access    quota_data=${quota_data}    project_name=${project_name}
+
 A Ready Project "${project_name}" With User Access Exists
     [Documentation]    Ensures a named ready project with user access exists (reuses existing or creates new)
     ...    Checks if project already exists by name, reuses it if found, creates if not.
@@ -338,6 +368,7 @@ Project "${project_name}" Exists In System
     # after which the next test's setup waited out the still in-flight deletion in the branch
     # above. The interrupted-run guarantee is preserved by Clean Up Adopted Projects.
     Track Adopted Project For Suite Cleanup    ${project_id}
+    Remember Project Name    ${project_id}    ${project_name}
 
     Log    Reusing existing project "${project_name}" (ID: ${TEST_PROJECT_ID})    INFO
 
@@ -640,6 +671,7 @@ Create project request is sent
 
     Log    Project created: ${project_name} (ID: ${project_id})    INFO
     Track Project For Cleanup    ${project_id}
+    Remember Project Name    ${project_id}    ${project_name}
 
     Wait Until Keyword Succeeds    2 min    2 sec
     ...    Verify project is fully provisioned
@@ -677,12 +709,15 @@ Update project request is sent
 
 Delete project request is sent
     [Documentation]    Sends request to delete a project.
+    ...    An accepted deletion of a shared project is tracked as pending, so the run-root teardown
+    ...    confirms its cleanup even in a run that keeps its shared projects.
     ...    Requires: TEST_PROJECT_ID
     ...    Sets: TEST_RESPONSE
     Log    Deleting project ${TEST_PROJECT_ID}    INFO
     ${response}=    Delete project    ${TEST_PROJECT_ID}    expected_status=any
     Set Test Variable    ${TEST_RESPONSE}    ${response}
     Log    Project ${TEST_PROJECT_ID} deletion requested    DEBUG
+    Record Accepted Deletion Of Adopted Project    ${TEST_PROJECT_ID}    ${response.status_code}
     RETURN    ${response}
 
 The user deletes the project
@@ -857,6 +892,11 @@ Clean Up GPU Pre-emption Test Resources
     IF    $project != $None
         ${namespace}=    Get From Dictionary    ${project}    name
         Run Process    kubectl    delete    deployments    --all    -n    ${namespace}    --ignore-not-found\=true
+        # Wait here rather than leaving it to whoever runs next: these pods hold GPUs in a namespace
+        # no later suite knows to watch, and deleting a Deployment returns while they are still
+        # terminating. The priority-class suite starts seconds after this one and sizes its fill
+        # against a cluster it expects to have those GPUs back.
+        Namespace should release its GPUs before teardown continues    ${namespace}
     END
     Clean Up All Created Workloads
     Clean Up All Created Projects
@@ -1127,18 +1167,78 @@ Track Adopted Project For Suite Cleanup
         Log    Tracking adopted project ${project_id} for run-scoped cleanup    DEBUG
     END
 
+Track Project Pending Deletion
+    [Documentation]    Records a project whose deletion was attempted and not confirmed, so the
+    ...    run-root teardown deletes and confirms it even in a run that keeps its shared projects:
+    ...    keeping applies to fixtures meant for reuse, never to a project already being removed.
+    ...    It is also tracked as adopted, so a run that does not keep projects retries it as before.
+    [Arguments]    ${project_id}
+    Track Adopted Project For Suite Cleanup    ${project_id}
+    Record Project Pending Deletion    ${project_id}
+
+A donor is refused when the run keeps its projects
+    [Documentation]    Kept projects would hold a donor's lent quota for good, so a run that keeps
+    ...    them may not borrow one. Free Quota Headroom For Run checks the donor it is given itself before
+    ...    it lowers it; a setup that can fail earlier, before it changes anything else, calls this first too.
+    ...    The donor is the run's configured one unless a caller names another.
+    [Arguments]    ${donor}=${QUOTA_HEADROOM_PROJECT}
+    Refuse A Donor When Projects Are Kept    ${KEEP_ADOPTED_PROJECTS}    ${donor}
+
+Free quota headroom for this run
+    [Documentation]    Lowers the opt-in donor project once per run so quota-owning tests fit.
+    ...    Installed as the root suite setup by AdoptedProjectCleanupModifier, so single-suite runs
+    ...    get it too. A no-op unless QUOTA_HEADROOM_PROJECT is set. Refused, before the donor is
+    ...    touched, when the run keeps its projects: they would hold the lent quota for good.
+    A donor is refused when the run keeps its projects
+    Free Quota Headroom For Run    ${QUOTA_HEADROOM_PROJECT}    ${QUOTA_HEADROOM_CPU_MILLI}    ${QUOTA_HEADROOM_MEMORY_BYTES}    ${QUOTA_HEADROOM_STORAGE_BYTES}    ${QUOTA_HEADROOM_GPU}
+
 Clean Up Adopted Projects
-    [Documentation]    Deletes the shared projects tracked for run-scoped cleanup — whether this run
-    ...    adopted them or created them via Create Shared Project With Validation. Run once at the
-    ...    directory-suite teardown of both the AIRM and AIWB suites. This is what preserves the
-    ...    guarantee that a project left behind by a previous interrupted run is still removed,
-    ...    without letting a per-test teardown delete a shared project other tests are still using.
+    [Documentation]    Deletes the shared projects tracked for run-scoped cleanup, once, from the
+    ...    execution-root teardown installed by AdoptedProjectCleanupModifier.
+    ...
+    ...    Several things here are not obvious from the body:
+    ...
+    ...    - An id is dropped only once its deletion is confirmed by a bounded wait for 404, and
+    ...    every other id is still attempted after one fails. Which ids were confirmed is decided
+    ...    in libraries/ProjectDeletion.py, not by statements here: Robot's teardown
+    ...    continue-on-failure runs statements after a failing one, so a Robot-side flag could
+    ...    record a deletion that never completed.
+    ...    - Any unconfirmed id fails this teardown. That is deliberate: this keyword owns the whole
+    ...    tracking list, so a project it cannot remove is the run's own result. The failure names,
+    ...    per project, what its DELETE got and what the last read saw, so the run's reconciliation
+    ...    can tell a deletion still in progress from a refused one. The child-suite equivalent,
+    ...    Clean Up Catalog Project, only warns, because it owns one project and would otherwise
+    ...    fail its whole suite over someone else's leak.
+    ...    - Keeping an unconfirmed id helps only the NEXT run, not this one: a Robot global dies
+    ...    with the process. Shared projects have fixed names, so the leftover is re-adopted by
+    ...    name via Project "${project_name}" Exists In System and attempted again.
+    ...    - It also puts back the donor project's quota lowered by "Free quota headroom for this
+    ...    run", but only AFTER every adopted project's deletion is confirmed: while they still hold quota, AIRM
+    ...    rejects raising the donor back. With nothing adopted it restores and returns.
+    ...    - With ${KEEP_ADOPTED_PROJECTS} set (a standing environment that reuses its projects
+    ...    between runs) it deletes nothing and does NOT restore the donor's quota: the kept
+    ...    projects still hold theirs, so raising the donor back would be rejected. Setup refuses
+    ...    to lower a donor in such a run; should one be configured anyway, the projects are
+    ...    deleted as usual so the donor gets its quota back. A project recorded by Track Project
+    ...    Pending Deletion is not kept: it is deleted and confirmed, and fails this teardown if it
+    ...    cannot be, exactly as in a run that keeps nothing.
     ${adopted}=    Get Variable Value    ${ADOPTED_PROJECT_IDS}    ${None}
+    IF    $adopted is None
+        Restore Quota Headroom After Run    ${QUOTA_HEADROOM_PROJECT}
+        RETURN
+    END
+    ${adopted}=    Ids The Teardown Deletes    ${adopted}    ${KEEP_ADOPTED_PROJECTS}    ${QUOTA_HEADROOM_PROJECT}
+    # None: the run keeps them all, and their quota with them, so there is no donor quota to give back.
     IF    $adopted is None    RETURN
     ${count}=    Get Length    ${adopted}
-    IF    ${count} == 0    RETURN    END
+    IF    ${count} == 0
+        Restore Quota Headroom After Run    ${QUOTA_HEADROOM_PROJECT}
+        RETURN
+    END
     Log    Deleting ${count} adopted project(s) at suite teardown    INFO
 
+    # Two passes, not one: deletion is asynchronous server-side, so issuing every delete
+    # before waiting on any lets them drain concurrently instead of one at a time.
     FOR    ${project_id}    IN    @{adopted}
         TRY
             Delete project    ${project_id}    expected_status=any
@@ -1147,9 +1247,49 @@ Clean Up Adopted Projects
         END
     END
 
-    @{empty_list}=    Create List
-    Set Global Variable    ${ADOPTED_PROJECT_IDS}    ${empty_list}
-    Log    Adopted project cleanup complete    INFO
+    # One deadline shared by every project, not a window each; see Confirm Project Deletions Within Budget.
+    ${confirmation}=    Confirm Project Deletions Within Budget    ${adopted}    ${ADOPTED_CLEANUP_BUDGET}
+    VAR    @{deleted_ids}    @{confirmation}[confirmed]
+    VAR    @{causes}    @{confirmation}[causes]
+
+    ${still_adopted}=    Ids Pending Confirmed Deletion    ${adopted}    ${deleted_ids}
+    # An id stays adopted until its resources are confirmed absent too, so a leftover queue is
+    # retried by name on the next run instead of being forgotten with its id.
+    VAR    ${settle_error}    ${EMPTY}
+    TRY
+        Settle Project Deletion    ${deleted_ids}
+    EXCEPT    AS    ${error}
+        VAR    ${settle_error}    ${error}
+    END
+    ${outcome}=    Adopted Cleanup Outcome    ${adopted}    ${still_adopted}    ${settle_error}    ${causes}
+    Set Global Variable    ${ADOPTED_PROJECT_IDS}    ${outcome}[still_adopted]
+    # ELSE, not a trailing Log: continue-on-failure executes statements after Fail inside a
+    # teardown, so a trailing Log would announce success regardless of the outcome above.
+    IF    ${outcome}[restore_donor]
+        Restore Quota Headroom After Run    ${QUOTA_HEADROOM_PROJECT}
+    END
+    IF    ${outcome}[record_evidence]
+        # The donor stays lowered while these projects hold quota, but the evidence is still owed.
+        Record Quota Headroom Evidence    ${QUOTA_HEADROOM_PROJECT}
+    END
+    IF    $outcome['failures']
+        Log    Adopted project(s) kept for a retry by the next run: ${outcome}[still_adopted]    WARN
+        # One Fail per failure: in a teardown each is reported, so a slow deletion and a settle
+        # failure stay two findings rather than one sentence a reader has to take apart.
+        FOR    ${failure}    IN    @{outcome}[failures]
+            Fail    ${failure}
+        END
+    ELSE
+        Log    Adopted project cleanup complete    INFO
+    END
+
+Release quota held by shared projects
+    [Documentation]    Zeroes the quota of every shared project at the end of a suite, so quota the
+    ...    suite raised for its workloads is not held until run teardown, where it would stack with
+    ...    the next suite's. The project itself is still removed by the run-root teardown.
+    ${adopted}=    Get Variable Value    ${ADOPTED_PROJECT_IDS}    ${None}
+    IF    $adopted is None    RETURN
+    Release Quota Of Projects    ${adopted}
 
 Clean Up All Created Projects With Wait
     [Documentation]    Extended cleanup that waits for complete project deletion
@@ -1171,18 +1311,15 @@ Clean Up All Created Projects With Wait
     END
 
     Log    Waiting for all ${count} project deletions to complete    INFO
-    FOR    ${project_id}    IN    @{tracking_list}
-        TRY
-            Wait Until Project Deleted    ${project_id}    timeout=1 min
-            Log    Project ${project_id} deletion confirmed    DEBUG
-        EXCEPT    AS    ${wait_error}
-            Log    Project ${project_id} deletion verification failed: ${wait_error}    WARN
-        END
-    END
+    @{pending}=    Copy List    ${tracking_list}
+    Clear Tracked Ids After Settlement    CREATED_PROJECT_IDS    ${pending}    Project
+    ...    settle_keyword=Confirm And Settle Project Deletion    keep_error_message=${True}
 
-    @{empty_list}=    Create List
-    Set Suite Variable    ${CREATED_PROJECT_IDS}    ${empty_list}
-    Log    Project cleanup complete    INFO
+Confirm And Settle Project Deletion
+    [Documentation]    Confirms every deletion, then settles; fails naming whatever is not confirmed or left behind.
+    [Arguments]    ${project_ids}
+    Projects Should Be Confirmed Deleted    ${project_ids}    Wait Until Project Deleted
+    Settle Project Deletion    ${project_ids}
 
 Project Should Be Deleted
     [Documentation]    Verifies that a project has been fully deleted (returns 404)
@@ -1506,7 +1643,7 @@ Assign fresh MinIO credentials fetcher to current project
     ...    ${SPACE}${SPACE}${SPACE}${SPACE}${SPACE}${SPACE}${SPACE}${SPACE}key: minio-api-secret-key
     ...    ${SPACE}${SPACE}${SPACE}${SPACE}${SPACE}${SPACE}${SPACE}${SPACE}property: value
     ...    ${SPACE}${SPACE}${SPACE}${SPACE}${SPACE}${SPACE}secretKey: minio-secret-key
-    ...    ${SPACE}${SPACE}refreshInterval: 1h
+    ...    ${SPACE}${SPACE}refreshInterval: 15s
     ...    ${SPACE}${SPACE}secretStoreRef:
     ...    ${SPACE}${SPACE}${SPACE}${SPACE}kind: ClusterSecretStore
     ...    ${SPACE}${SPACE}${SPACE}${SPACE}name: openbao-secret-store
@@ -1819,16 +1956,18 @@ Workload should not exist in cluster
 # NOTE: The first step uses the existing keyword "A Ready Project With User Access Exists" (line 177)
 
 Project quota is set to
-    [Documentation]    SYNCHRONOUS: Updates project quota and waits for Kueue propagation
+    [Documentation]    Updates the project quota and waits for AIRM to report it.
     ...
-    ...    This keyword is BLOCKING - when it returns, the quota is FULLY PROPAGATED:
-    ...    - Quota updated in AIRM database (via PUT request)
-    ...    - AIRM QuotaReconciler processed the change
-    ...    - Kueue ClusterQueue configured with new quota
-    ...    - kubectl workloads can be submitted immediately without suspension
+    ...    When this returns, the quota is set and AIRM's own project response carries it. That is
+    ...    NOT the same instant Kueue has it: AIRM reconciles the ClusterQueue afterwards, and this
+    ...    keyword does not read Kueue at all.
     ...
-    ...    CRITICAL: For kubectl-based workload tests, this wait is essential.
-    ...    Submitting jobs before ClusterQueue is configured causes Kueue to suspend them.
+    ...    A test that reads the ClusterQueue itself, such as sizing a workload fill from what Kueue
+    ...    will admit, must wait for that second step itself. Two keywords do: "Project GPU quota
+    ...    is in force" in airm_workloads.resource waits for it on its own, and
+    ...    "Get GPU exhaustion job count for namespace" folds the same check into the read it sizes
+    ...    a workload fill from. Submitting kubectl workloads immediately after this keyword can
+    ...    still see them suspended, for the same reason.
     ...
     ...    Usage:
     ...    Project quota is set to    gpu_count=8
@@ -1931,3 +2070,21 @@ Project query parameters are set up
     ${query_params}=        Create Dictionary       projectId=${TEST_PROJECT_ID}
     Set Test Variable       ${TEST_QUERY_PARAMS}         ${query_params}
     Log                     Query parameters set up with project ID: ${TEST_PROJECT_ID}    DEBUG
+
+A ready project from a cancelled run was left behind
+    [Documentation]    A test project named like the ones CI runs create, as a cancelled run leaves it.
+    ...    Sets: TEST_PROJECT_ID, TEST_PROJECT
+    A Ready Project Exists
+
+The leftover project is removed
+    [Documentation]    Removes the leftover project through the AIRM API, as the pre-nightly cleanup does.
+    Delete project request is sent
+    Response status should be 204
+
+Project queue should not exist in cluster
+    [Documentation]    Verifies the project's ClusterQueue is gone. Uses TEST_PROJECT.
+    Cluster queue should not exist    ${TEST_PROJECT}[name]
+
+Queue configuration should be ready
+    [Documentation]    Verifies the Kaiwo queue configuration is usable for the next run, which a leftover queue would break.
+    Queue configuration should be ready in cluster

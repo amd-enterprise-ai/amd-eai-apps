@@ -16,16 +16,60 @@ import ResourceAllocationInformer from '@/components/features/catalog/ResourceAl
 
 import type { DeployWorkspaceFormValues } from '../types';
 
-type RequiredResources = {
+type ResourceAllocation = {
   gpus: number;
   memoryPerGpu: number;
   cpuPerGpu: number;
 };
 
-type AvailableResources = {
+export type AvailableResources = {
   gpus: number;
   memory: number;
   cpu: number;
+};
+
+/**
+ * The most of a cluster-wide total that each of `gpus` GPUs can be given
+ * without the request exceeding it, but never below the sliders' minimum of 1.
+ */
+export const maxPerGpu = (total: number, gpus: number) =>
+  Math.max(Math.floor(total / Math.max(gpus, 1)), 1);
+
+/**
+ * The resources a deployment requests: the required resources unless the user
+ * customized them. `available` is the cluster's capacity once it is known.
+ * Customized values are seeded from the required resources before it loads,
+ * so they can exceed the slider ranges; capping them here keeps the request
+ * and the totals equal to what the sliders show.
+ */
+export const resolveResourceAllocation = (
+  values: Pick<
+    DeployWorkspaceFormValues,
+    'customizeResources' | 'gpus' | 'memoryPerGpu' | 'cpuPerGpu'
+  >,
+  requiredResources: ResourceAllocation,
+  available?: AvailableResources,
+): ResourceAllocation => {
+  if (!values.customizeResources) {
+    return requiredResources;
+  }
+  const requested = {
+    gpus: values.gpus ?? requiredResources.gpus,
+    memoryPerGpu: values.memoryPerGpu ?? requiredResources.memoryPerGpu,
+    cpuPerGpu: values.cpuPerGpu ?? requiredResources.cpuPerGpu,
+  };
+  if (!available) {
+    return requested;
+  }
+  const gpus = Math.min(requested.gpus, available.gpus);
+  return {
+    gpus,
+    memoryPerGpu: Math.min(
+      requested.memoryPerGpu,
+      maxPerGpu(available.memory, gpus),
+    ),
+    cpuPerGpu: Math.min(requested.cpuPerGpu, maxPerGpu(available.cpu, gpus)),
+  };
 };
 
 export const createTargetStepSchema = (t: (key: string) => string) =>
@@ -45,31 +89,30 @@ export const createTargetStepSchema = (t: (key: string) => string) =>
 
 type TargetStepFieldsProps = {
   form: UseFormReturn<DeployWorkspaceFormValues>;
-  requiredResources: RequiredResources;
+  requiredResources: ResourceAllocation;
+  allocation: ResourceAllocation;
   availableResources: AvailableResources;
   enableResourceAllocation: boolean;
   isLoadingClusterResources: boolean;
+  /** Without the cluster's capacity there are no slider ranges to customize within. */
+  hasClusterCapacity: boolean;
   allocationCalculationNotReady: boolean;
 };
 
 export const TargetStepFields = ({
   form,
   requiredResources,
+  allocation,
   availableResources,
   enableResourceAllocation,
   isLoadingClusterResources,
+  hasClusterCapacity,
   allocationCalculationNotReady,
 }: TargetStepFieldsProps) => {
   const { t } = useTranslation('catalog');
   const customizeResources = form.watch('customizeResources');
-  const gpus = form.watch('gpus') ?? requiredResources.gpus;
-  const memoryPerGpu =
-    form.watch('memoryPerGpu') ?? requiredResources.memoryPerGpu;
-  const cpuPerGpu = form.watch('cpuPerGpu') ?? requiredResources.cpuPerGpu;
-  const currentResources = { gpus, memoryPerGpu, cpuPerGpu };
-  const maxCpuPerGpu = Math.ceil(
-    availableResources.cpu / Math.max(currentResources.gpus, 1),
-  );
+  const maxMemoryPerGpu = maxPerGpu(availableResources.memory, allocation.gpus);
+  const maxCpuPerGpu = maxPerGpu(availableResources.cpu, allocation.gpus);
 
   return (
     <>
@@ -87,7 +130,7 @@ export const TargetStepFields = ({
         form={form}
         name="customizeResources"
         data-testid="customize-resources-toggle"
-        isDisabled={isLoadingClusterResources || !enableResourceAllocation}
+        isDisabled={!hasClusterCapacity || !enableResourceAllocation}
       >
         {t('deployModal.settings.resourceAllocation.label')}
       </FormSwitch>
@@ -97,6 +140,7 @@ export const TargetStepFields = ({
             form={form}
             name="gpus"
             key={`gpus-slider-${requiredResources.gpus}`}
+            data-testid="resource-allocation-gpus-slider"
             label={t('deployModal.settings.resourceAllocation.gpuCount')}
             isDisabled={allocationCalculationNotReady}
             maxValue={availableResources.gpus}
@@ -119,18 +163,16 @@ export const TargetStepFields = ({
             form={form}
             name="memoryPerGpu"
             key={`memoryPerGpu-slider-${requiredResources.memoryPerGpu}`}
+            data-testid="resource-allocation-memoryPerGpu-slider"
             label={t('deployModal.settings.resourceAllocation.systemMemory')}
             isDisabled={allocationCalculationNotReady}
-            maxValue={Math.ceil(availableResources.memory / Math.max(gpus, 1))}
+            maxValue={maxMemoryPerGpu}
             minValue={1}
             step={1}
             getValue={(item) =>
               t('deployModal.settings.resourceAllocation.systemMemoryValue', {
                 value: item,
-                maxValue: Math.ceil(
-                  availableResources.memory /
-                    Math.max(currentResources.gpus, 1),
-                ),
+                maxValue: maxMemoryPerGpu,
               })
             }
             marks={[
@@ -144,6 +186,7 @@ export const TargetStepFields = ({
             form={form}
             name="cpuPerGpu"
             key={`cpuPerGpu-slider-${requiredResources.cpuPerGpu}`}
+            data-testid="resource-allocation-cpuPerGpu-slider"
             label={t('deployModal.settings.resourceAllocation.cpuCoreCount')}
             isDisabled={allocationCalculationNotReady}
             maxValue={maxCpuPerGpu}
@@ -166,9 +209,7 @@ export const TargetStepFields = ({
       ) : null}
       <ResourceAllocationInformer
         isLoading={isLoadingClusterResources}
-        currentResources={
-          customizeResources ? currentResources : requiredResources
-        }
+        currentResources={allocation}
         quota={undefined}
         requiredResources={requiredResources}
       />
@@ -178,26 +219,20 @@ export const TargetStepFields = ({
 
 type TargetStepSummaryProps = {
   data: DeployWorkspaceFormValues;
-  requiredResources: RequiredResources;
+  allocation: ResourceAllocation;
 };
 
 export const TargetStepSummary = ({
   data,
-  requiredResources,
+  allocation,
 }: TargetStepSummaryProps) => {
   const { t } = useTranslation('catalog');
 
-  const gpus = data.gpus ?? requiredResources.gpus;
-  const memoryPerGpu = data.memoryPerGpu ?? requiredResources.memoryPerGpu;
-  const cpuPerGpu = data.cpuPerGpu ?? requiredResources.cpuPerGpu;
-  const resources = data.customizeResources
-    ? { gpus, memoryPerGpu, cpuPerGpu }
-    : requiredResources;
-  const gpuMultiplier = Math.max(resources.gpus, 1);
+  const gpuMultiplier = Math.max(allocation.gpus, 1);
   const allocationSummary = t('deployModal.summary.allocationSummary', {
-    gpuCount: resources.gpus,
-    cpuCount: gpuMultiplier * resources.cpuPerGpu,
-    ramGb: gpuMultiplier * resources.memoryPerGpu,
+    gpuCount: allocation.gpus,
+    cpuCount: gpuMultiplier * allocation.cpuPerGpu,
+    ramGb: gpuMultiplier * allocation.memoryPerGpu,
   });
 
   return (

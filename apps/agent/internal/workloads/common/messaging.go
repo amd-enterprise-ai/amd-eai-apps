@@ -20,6 +20,9 @@ type WorkloadMessage struct {
 type DeleteWorkloadMessage struct {
 	MessageType messaging.MessageType `json:"message_type"`
 	WorkloadID  string                `json:"workload_id"`
+	// Namespace is the project namespace holding the workload. Messages from an older API omit it,
+	// and the agent then searches every project namespace.
+	Namespace string `json:"namespace,omitempty"`
 }
 
 type WorkloadStatusMessage struct {

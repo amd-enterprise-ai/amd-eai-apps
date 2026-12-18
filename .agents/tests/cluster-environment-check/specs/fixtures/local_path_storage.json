@@ -1,0 +1,12 @@
+{
+  "get crd volumes.longhorn.io": [
+    1,
+    "",
+    "the server doesn't have a resource type \"volumes.longhorn.io\""
+  ],
+  "get storageclass -o json": [
+    0,
+    "{\"items\": [{\"metadata\": {\"name\": \"default\"}, \"provisioner\": \"rancher.io/local-path\"}]}",
+    ""
+  ]
+}

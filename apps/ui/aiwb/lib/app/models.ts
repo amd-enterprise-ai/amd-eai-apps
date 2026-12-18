@@ -90,7 +90,7 @@ export const listProjectFineTunedModels = async (
  *
  * Thin wrapper around fetchAllPages. Returns `[]` on any failure so callers
  * (joins against deployments / workloads) can render empty state
- * without an error boundary — matches `listAllInferenceDeployments`.
+ * without an error boundary.
  *
  * Note: this is a philosophical shift from the previous `getProjectFineTunedModels`
  * stop-gap, which deliberately re-threw on failure to drive React Query error

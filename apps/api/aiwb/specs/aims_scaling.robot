@@ -21,7 +21,9 @@ Documentation       Test scenarios for AIM scaling and autoscaling operations.
 Resource            resources/aiwb_aims.resource
 Resource            resources/airm_keywords.resource
 Resource            resources/airm_projects.resource
-Suite Teardown      Clean Up All Tracked Resources
+Suite Teardown      Run Keywords    AIM deployments created by this suite are removed
+...                 AND    Clean Up All Tracked Resources
+...                 AND    Release quota held by shared projects
 
 
 *** Test Cases ***
@@ -29,10 +31,10 @@ Update AIM scaling policy via API
     [Documentation]    Verify that AIM scaling policy can be updated via API endpoint
     ...    Tests that the API accepts valid scaling configuration
     ...    and updates the AIMService spec accordingly.
-    [Tags]    aims    scaling    smoke    gpu
+    [Tags]    aims    scaling    smoke    requires-gpu    needs-aim-images    requires-gpu-unallocated:1
 
     Given a ready project with user access exists
-    And project quota is set to    gpu_count=1
+    And the project has GPU quota available
     And AIM is deployed
     And Valid AIM scaling policy data is prepared    min_replicas=1    max_replicas=3
     When Update AIM scaling policy request is sent
@@ -42,10 +44,10 @@ Update AIM scaling policy via API
 Update scaling policy to higher replica count
     [Documentation]    Verify that AIM scaling policy accepts increased replica range.
     ...    Tests updating minReplicas and maxReplicas to higher values via API.
-    [Tags]    aims    scaling    gpu
+    [Tags]    aims    scaling    requires-gpu    needs-aim-images    requires-gpu-unallocated:1
 
     Given a ready project with user access exists
-    And project quota is set to    gpu_count=1
+    And the project has GPU quota available
     And AIM is deployed
     And Valid AIM scaling policy data is prepared    min_replicas=2    max_replicas=3
     When Update AIM scaling policy request is sent
@@ -56,10 +58,10 @@ Update scaling policy to lower replica count
     [Documentation]    Verify that AIM scaling policy accepts decreased replica range.
     ...    Tests reducing minReplicas and maxReplicas via API.
     ...    First sets a higher range as a precondition, then reduces it as the action under test.
-    [Tags]    aims    scaling    gpu
+    [Tags]    aims    scaling    requires-gpu    needs-aim-images    requires-gpu-unallocated:1
 
     Given a ready project with user access exists
-    And project quota is set to    gpu_count=1
+    And the project has GPU quota available
     And AIM is deployed
     And Valid AIM scaling policy data is prepared    min_replicas=2    max_replicas=3
     And Update AIM scaling policy request is sent
@@ -74,10 +76,10 @@ Update autoscaling configuration via API
     [Documentation]    Verify that autoscaling configuration is stored correctly via API.
     ...    Tests that the API accepts and persists a full autoscaling policy
     ...    with minReplicas, maxReplicas, and autoScaling config.
-    [Tags]    aims    scaling    autoscaling    gpu
+    [Tags]    aims    scaling    autoscaling    requires-gpu    needs-aim-images    requires-gpu-unallocated:1
 
     Given a ready project with user access exists
-    And project quota is set to    gpu_count=1
+    And the project has GPU quota available
     And AIM is deployed
     And Valid AIM scaling policy data is prepared    min_replicas=1    max_replicas=2
     When Update AIM scaling policy request is sent
@@ -88,10 +90,10 @@ Update autoscaling configuration via API
 Scaling policy reflected in Kubernetes AIMService CR
     [Documentation]    Verify that the scaling policy is reflected in the Kubernetes
     ...    AIMService Custom Resource after PATCH. Uses kubectl to verify spec fields.
-    [Tags]    aims    scaling    smoke    gpu    kubectl
+    [Tags]    aims    scaling    smoke    requires-gpu    kubectl    needs-aim-images    requires-gpu-unallocated:1
 
     Given a ready project with user access exists
-    And project quota is set to    gpu_count=1
+    And the project has GPU quota available
     And AIM is deployed
     And Valid AIM scaling policy data is prepared    min_replicas=1    max_replicas=3
     When Update AIM scaling policy request is sent
@@ -102,11 +104,10 @@ Increasing minimum replicas scales up running pods
     [Documentation]    Verify that increasing minReplicas causes actual pod scale-up.
     ...    Deploys AIM with 1 replica, then patches minReplicas=2 and waits for
     ...    the controller to report 2 desired replicas and 2 running pods.
-    [Tags]    aims    scaling    autoscaling    gpu
+    [Tags]    aims    scaling    autoscaling    requires-gpu    requires-gpu-total:2    needs-aim-images    requires-gpu-unallocated:2
 
     Given a ready project with user access exists
-    # Each AIM replica requests ~4 CPU + 32GiB memory; guarantee resources for 2
-    And project quota is set to    gpu_count=2    cpu_milli_cores=8000    memory_bytes=68719476736
+    And the project has GPU quota for 2 replicas of that AIM
     And AIM is deployed and running
     And Valid AIM scaling policy data is prepared    min_replicas=2    max_replicas=3
     When Update AIM scaling policy request is sent
@@ -118,10 +119,10 @@ Load-based autoscaling scales replicas up
     [Documentation]    Verify that sustained inference load triggers HPA to scale up replicas.
     ...    Deploys AIM with autoscaling (min=1, max=3, target=1 running request),
     ...    then sends concurrent inference requests to exceed the threshold.
-    [Tags]    aims    scaling    autoscaling    gpu
+    [Tags]    aims    scaling    autoscaling    requires-gpu    requires-gpu-total:3    needs-aim-images    requires-gpu-unallocated:3
 
     Given a ready project with user access exists
-    And project quota is set to    gpu_count=3    cpu_milli_cores=12000    memory_bytes=103079215104
+    And the project has GPU quota for 3 replicas of that AIM
     And AIM is deployed and running
     And An API key exists and is assigned to AIM
     And AIM autoscaling policy is configured    min_replicas=1    max_replicas=3    target_requests=1
@@ -134,10 +135,10 @@ Redeploy resets scaling policy to defaults
     [Documentation]    Verify that scaling policy resets when AIM is redeployed.
     ...    Tests that undeploying and redeploying an AIM does not retain the
     ...    previous scaling configuration - each deployment starts fresh.
-    [Tags]    aims    scaling    gpu
+    [Tags]    aims    scaling    requires-gpu    needs-aim-images    requires-gpu-unallocated:1
 
     Given a ready project with user access exists
-    And project quota is set to    gpu_count=1
+    And the project has GPU quota available
     And AIM is deployed
     And Valid AIM scaling policy data is prepared    min_replicas=2    max_replicas=5
     And Update AIM scaling policy request is sent

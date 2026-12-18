@@ -38,7 +38,9 @@ from robot.parsing.model.statements import (
     Setup,
     Teardown,
     Template,
+    TestTeardown,
     Var,
+    Variable,
 )
 
 
@@ -107,6 +109,71 @@ def test_case(path: Path, name: str) -> TestCase:
     raise AssertionError(f"no Robot test case named {name!r} in {path.name}")
 
 
+def test_cases(path: Path) -> list[TestCase]:
+    """Every test case in a suite, in declaration order.
+
+    Whole-suite rather than one named block, because a guard about how widely a fixture is
+    shared has to see every case that could be sharing it. Understating the list is the
+    dangerous direction: a case this missed is a sharer no assertion can object to, so the
+    omission reads as a pass.
+    """
+    return list(_blocks(path, TestCase))
+
+
+def keywords(path: Path) -> list[Keyword]:
+    """Every keyword defined in a file, in declaration order.
+
+    The whole-file counterpart to :func:`keyword`, for a guard that has to resolve a name
+    it did not know in advance -- following a teardown into the keyword it invokes, say.
+    """
+    return list(_blocks(path, Keyword))
+
+
+def _disables_fixture(name: str | None) -> bool:
+    """Whether a fixture name is Robot's ``NONE``, which means "run no fixture at all".
+
+    Reporting it as a call to a keyword named NONE invents an invocation that never
+    happens, and a guard following that name resolves nothing -- so the mistake is
+    invisible until something does resolve it.
+    """
+    return not name or name.upper() == "NONE"
+
+
+def default_test_teardown(path: Path) -> Call | None:
+    """The suite's ``Test Teardown`` setting, or ``None`` when it declares no default.
+
+    A case without its own ``[Teardown]`` runs this one, so a guard that read only case
+    bodies would be blind to a teardown declared once for the whole suite -- and blind in
+    the direction that reads as a pass, since the case simply appears to have no teardown.
+
+    ``Test Teardown    NONE`` declares no default, so it reads as ``None`` too.
+    """
+    for section in _model(path).sections:
+        for node in getattr(section, "body", []):
+            if isinstance(node, TestTeardown):
+                return None if _disables_fixture(node.name) else Call(keyword=node.name, args=tuple(node.args))
+    return None
+
+
+def variables(path: Path) -> dict[str, tuple[str, ...]]:
+    """The variables table, name to declared values.
+
+    A declaration carrying no usable value -- no value at all, or only a trailing comment --
+    yields an empty tuple, because the parser already distinguishes a value from a comment.
+    A guard reading the line as text has to re-derive that, and the three spellings are
+    easy to get wrong in the direction that accepts an empty declaration as a real value.
+
+    Where a name is declared twice the first declaration wins, which is what Robot resolves
+    the variable to. Taking the last would report a value the suite never sees.
+    """
+    found: dict[str, tuple[str, ...]] = {}
+    for section in _model(path).sections:
+        for node in getattr(section, "body", []):
+            if isinstance(node, Variable):
+                found.setdefault(node.name, tuple(node.value))
+    return found
+
+
 def calls(block: Any) -> list[Call]:
     """Every keyword the block invokes, wherever the invocation is written.
 
@@ -123,7 +190,8 @@ def calls(block: Any) -> list[Call]:
             if isinstance(item, KeywordCall):
                 found.append(Call(item.keyword, tuple(item.args)))
             elif isinstance(item, (Setup, Teardown)):
-                if item.name:
+                # NONE disables the fixture rather than naming a keyword to run.
+                if not _disables_fixture(item.name):
                     found.append(Call(item.name, tuple(item.args)))
             elif isinstance(item, Template):
                 # A templated test runs this keyword once per data row, so it is called.
@@ -186,6 +254,21 @@ def branch(try_block: Try, branch_type: str) -> Try | None:
 def called_names(block: Any) -> list[str]:
     """Normalised names of the keywords the block calls, ready for comparison."""
     return [normalize(call.keyword) for call in calls(block)]
+
+
+def without_bdd_prefix(name: str) -> str:
+    """A call with any leading Given/When/Then/And/But removed, as Robot removes it.
+
+    Robot strips the prefix before it resolves the rest of the name, so anything that reads
+    the name itself -- a namespace, an embedded-argument pattern -- has to see the stripped
+    form. :func:`normalize` does this too, but only as part of reducing a name to a
+    comparison key; a reader that needs the name to stay readable needs it separately.
+    """
+    text = str(name).lstrip()
+    for prefix in _BDD_PREFIXES:
+        if text.lower().startswith(prefix):
+            return text[len(prefix) :].lstrip()
+    return text
 
 
 def normalize(name: str) -> str:

@@ -18,10 +18,6 @@ import { getPageTranslations } from '@/utils/i18n';
 import { getCluster, getClusterWorkloadsStatusStats } from '@/services/server';
 
 import { authOptions } from '@amdenterpriseai/utils/server';
-import {
-  DOCS_RESOURCE_MANAGER_BASE,
-  WithDocumentationLink,
-} from '@amdenterpriseai/utils/app';
 
 import { Cluster } from '@/types/clusters';
 import { WorkloadStatusStatsResponse } from '@/types/metrics';
@@ -36,7 +32,7 @@ interface Props {
   workloadsStatusStats: WorkloadStatusStatsResponse;
 }
 
-const ClusterWorkloadsPage: React.FC<Props> & WithDocumentationLink = ({
+const ClusterWorkloadsPage: React.FC<Props> = ({
   cluster,
   workloadsStatusStats,
 }) => {
@@ -94,8 +90,6 @@ const ClusterWorkloadsPage: React.FC<Props> & WithDocumentationLink = ({
     </div>
   );
 };
-
-ClusterWorkloadsPage.documentationLink = `${DOCS_RESOURCE_MANAGER_BASE}/workloads/overview.html`;
 
 export default ClusterWorkloadsPage;
 

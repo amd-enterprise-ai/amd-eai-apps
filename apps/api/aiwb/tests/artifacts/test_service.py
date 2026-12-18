@@ -4,6 +4,7 @@
 
 """Unit tests for artifact onboarding service logic."""
 
+import json
 import re
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -52,8 +53,10 @@ from app.artifacts.schemas import (
 from app.artifacts.service import (
     _PRESIGNED_URL_EXPIRY,
     MANAGED_STORAGE_URI_ANNOTATION,
+    UPLOAD_FILE_DIGESTS_ANNOTATION,
     create_adapter_artifact,
     delete_project_adapter_artifact,
+    digest_upload_path,
     download_project_artifact,
     get_project_adapter_artifact,
     list_project_adapter_artifacts,
@@ -68,7 +71,11 @@ from app.minio.config import (
     MINIO_CREDENTIALS_SECRET_NAME,
     MINIO_URL,
 )
-from app.workloads.constants import DESCRIPTION_ANNOTATION, DISPLAY_NAME_ANNOTATION
+from app.workloads.constants import (
+    DESCRIPTION_ANNOTATION,
+    DISPLAY_NAME_ANNOTATION,
+    TRAINING_HYPERPARAMETERS_ANNOTATION,
+)
 
 _RESOURCE_NAME_RE = re.compile(r"^adapter-[0-9a-f]{8}$")
 
@@ -324,6 +331,77 @@ async def test_rank_omitted_from_manifest_when_none() -> None:
 
     manifest = mock_create.call_args.args[2]
     assert "rank" not in manifest["spec"]
+
+
+@pytest.mark.asyncio
+async def test_hyperparameters_recorded_in_training_annotation_when_provided() -> None:
+    """Submitted hyperparameters are written into the same annotation fine-tuning uses, so an
+    uploaded adapter's LoRA settings show up in the existing detail views with no new UI."""
+    kube_client = _make_kube_client()
+    minio_client = _make_minio_client()
+    request = CreateArtifactRequest(
+        type="adapter",
+        source={"type": "upload"},
+        model_id="org/base-model",
+        compatible_with=["org/base-model"],
+        files=["adapter_config.json", "adapter_model.safetensors"],
+        hyperparameters={
+            "batchSize": None,
+            "epochs": None,
+            "learningRate": None,
+            "lora": {"rank": 16, "alpha": 32, "dropout": 0.1},
+        },
+    )
+
+    with patch("app.artifacts.service.create_aim_artifact") as mock_create:
+        mock_create.return_value = AIMArtifactResource(
+            metadata=K8sMetadata(name="adapter-abcd1234", namespace="test-namespace"),
+            spec=AIMArtifactSpec(),
+            status=AIMArtifactStatusFields(),
+        )
+        await create_adapter_artifact(
+            kube_client=kube_client,
+            minio_client=minio_client,
+            minio_external_client=minio_client,
+            namespace="test-namespace",
+            request=request,
+            submitter="test@example.com",
+        )
+
+    manifest = mock_create.call_args.args[2]
+    recorded = json.loads(manifest["metadata"]["annotations"][TRAINING_HYPERPARAMETERS_ANNOTATION])
+    assert recorded == {
+        "batchSize": None,
+        "epochs": None,
+        "learningRate": None,
+        "lora": {"rank": 16, "alpha": 32, "dropout": 0.1},
+    }
+
+
+@pytest.mark.asyncio
+async def test_training_annotation_omitted_when_no_hyperparameters_provided() -> None:
+    """A request that declares no hyperparameters leaves the fine-tuning provenance annotation
+    untouched, rather than writing an empty or null placeholder over it."""
+    kube_client = _make_kube_client()
+    minio_client = _make_minio_client()
+
+    with patch("app.artifacts.service.create_aim_artifact") as mock_create:
+        mock_create.return_value = AIMArtifactResource(
+            metadata=K8sMetadata(name="adapter-abcd1234", namespace="test-namespace"),
+            spec=AIMArtifactSpec(),
+            status=AIMArtifactStatusFields(),
+        )
+        await create_adapter_artifact(
+            kube_client=kube_client,
+            minio_client=minio_client,
+            minio_external_client=minio_client,
+            namespace="test-namespace",
+            request=_REQUEST,
+            submitter="test@example.com",
+        )
+
+    manifest = mock_create.call_args.args[2]
+    assert TRAINING_HYPERPARAMETERS_ANNOTATION not in manifest["metadata"]["annotations"]
 
 
 @pytest.mark.asyncio
@@ -709,6 +787,35 @@ async def test_upload_manifest_records_the_storage_it_allocated() -> None:
     assert manifest["metadata"]["annotations"][MANAGED_STORAGE_URI_ANNOTATION] == allocated
     # The same prefix the presigned URLs write to, so the record and the storage cannot diverge.
     assert manifest["spec"]["sourceUri"] == allocated
+
+
+@pytest.mark.asyncio
+async def test_upload_manifest_records_the_declared_files_but_not_the_manifest_it_writes() -> None:
+    """The record is what a later multipart start is checked against, so it must hold exactly the
+    caller's own files."""
+    request = _REQUEST.model_copy(
+        update={"files": [*_REQUEST.files, "nested/extra.bin", ADAPTER_MANIFEST_FILENAME]},
+    )
+
+    with patch("app.artifacts.service.create_aim_artifact") as mock_create:
+        mock_create.return_value = AIMArtifactResource(
+            metadata=K8sMetadata(name="adapter-abcd1234", namespace="test-namespace"),
+            spec=AIMArtifactSpec(),
+            status=AIMArtifactStatusFields(),
+        )
+        await create_adapter_artifact(
+            kube_client=_make_kube_client(),
+            minio_client=_make_minio_client(),
+            minio_external_client=_make_minio_client(),
+            namespace="test-namespace",
+            request=request,
+            submitter="test@example.com",
+        )
+
+    recorded = set(mock_create.call_args.args[2]["metadata"]["annotations"][UPLOAD_FILE_DIGESTS_ANNOTATION].split(","))
+    assert recorded == {
+        digest_upload_path(path) for path in ("adapter_config.json", "adapter_model.safetensors", "nested/extra.bin")
+    }
 
 
 @pytest.mark.asyncio
@@ -1273,6 +1380,327 @@ async def test_s3_source_manifest_rank_of_zero_is_not_treated_as_absent() -> Non
         )
 
     assert mock_create.call_args.args[2]["spec"]["rank"] == 0
+
+
+def _s3_request_with_lora_rank(rank: int) -> CreateArtifactRequest:
+    return CreateArtifactRequest(
+        type="adapter",
+        source={"type": "s3", "uri": _S3_SOURCE_URI},
+        model_id="org/base-model",
+        compatible_with=["org/base-model"],
+        hyperparameters={
+            "batchSize": None,
+            "epochs": None,
+            "learningRate": None,
+            "lora": {"rank": rank, "alpha": 32, "dropout": 0.1},
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_s3_source_rejects_hyperparameter_rank_the_recovery_manifest_overrides() -> None:
+    """Provenance is written from the request, so a manifest that replaces the rank would leave the
+    annotation reporting 16 on an artifact whose spec says 32."""
+    kube_client = _make_kube_client()
+    minio_client = _make_s3_minio_client()
+    minio_client.download_object.side_effect = None
+    minio_client.download_object.return_value = yaml.safe_dump(
+        {"modelId": "engine/produced-adapter", "compatibleWith": ["org/base-model"], "rank": 32}
+    ).encode("utf-8")
+
+    with patch("app.artifacts.service.create_aim_artifact") as mock_create:
+        with pytest.raises(ValidationException, match=r"hyperparameters\.lora\.rank \(16\).*\(32\)"):
+            await create_adapter_artifact(
+                kube_client=kube_client,
+                minio_client=minio_client,
+                minio_external_client=minio_client,
+                namespace="test-namespace",
+                request=_s3_request_with_lora_rank(16),
+                submitter="test@example.com",
+            )
+
+    mock_create.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_s3_source_accepts_hyperparameter_rank_matching_the_recovery_manifest() -> None:
+    kube_client = _make_kube_client()
+    minio_client = _make_s3_minio_client()
+    minio_client.download_object.side_effect = None
+    minio_client.download_object.return_value = yaml.safe_dump(
+        {"modelId": "engine/produced-adapter", "compatibleWith": ["org/base-model"], "rank": 32}
+    ).encode("utf-8")
+
+    with patch("app.artifacts.service.create_aim_artifact") as mock_create:
+        mock_create.return_value = AIMArtifactResource(
+            metadata=K8sMetadata(name="adapter-abcd1234", namespace="test-namespace"),
+            spec=AIMArtifactSpec(),
+            status=AIMArtifactStatusFields(),
+        )
+        await create_adapter_artifact(
+            kube_client=kube_client,
+            minio_client=minio_client,
+            minio_external_client=minio_client,
+            namespace="test-namespace",
+            request=_s3_request_with_lora_rank(32),
+            submitter="test@example.com",
+        )
+
+    manifest = mock_create.call_args.args[2]
+    recorded = json.loads(manifest["metadata"]["annotations"][TRAINING_HYPERPARAMETERS_ANNOTATION])
+    assert manifest["spec"]["rank"] == 32
+    assert recorded["lora"]["rank"] == 32
+
+
+async def _onboard_s3_with_manifest(manifest: dict, request: CreateArtifactRequest) -> dict:
+    """Onboard from S3 beside a stored manifest and return the CR the service created."""
+    minio_client = _make_s3_minio_client()
+    minio_client.download_object.side_effect = None
+    minio_client.download_object.return_value = yaml.safe_dump(manifest).encode("utf-8")
+
+    with patch("app.artifacts.service.create_aim_artifact") as mock_create:
+        mock_create.return_value = AIMArtifactResource(
+            metadata=K8sMetadata(name="adapter-abcd1234", namespace="test-namespace"),
+            spec=AIMArtifactSpec(),
+            status=AIMArtifactStatusFields(),
+        )
+        await create_adapter_artifact(
+            kube_client=_make_kube_client(),
+            minio_client=minio_client,
+            minio_external_client=minio_client,
+            namespace="test-namespace",
+            request=request,
+            submitter="test@example.com",
+        )
+    return mock_create.call_args.args[2]
+
+
+_EXPORTED_HYPERPARAMETERS = {
+    "batchSize": 8,
+    "epochs": 3,
+    "learningRate": 1.0,
+    "lora": {"rank": 32, "alpha": 64, "dropout": 0.05},
+}
+
+
+@pytest.mark.asyncio
+async def test_s3_source_restores_the_hyperparameters_an_exported_manifest_carries() -> None:
+    """An adapter exported and brought back shows the training record it left with."""
+    manifest = await _onboard_s3_with_manifest(
+        {
+            "modelId": "engine/produced-adapter",
+            "compatibleWith": ["org/base-model"],
+            "rank": 32,
+            "hyperparameters": _EXPORTED_HYPERPARAMETERS,
+        },
+        _S3_REQUEST,
+    )
+
+    recorded = json.loads(manifest["metadata"]["annotations"][TRAINING_HYPERPARAMETERS_ANNOTATION])
+    assert recorded == _EXPORTED_HYPERPARAMETERS
+
+
+@pytest.mark.asyncio
+async def test_s3_source_prefers_the_hyperparameters_the_caller_states() -> None:
+    manifest = await _onboard_s3_with_manifest(
+        {
+            "modelId": "engine/produced-adapter",
+            "compatibleWith": ["org/base-model"],
+            "rank": 32,
+            "hyperparameters": _EXPORTED_HYPERPARAMETERS,
+        },
+        _s3_request_with_lora_rank(32),
+    )
+
+    recorded = json.loads(manifest["metadata"]["annotations"][TRAINING_HYPERPARAMETERS_ANNOTATION])
+    assert recorded["lora"]["alpha"] == 32
+
+
+@pytest.mark.asyncio
+async def test_s3_source_restores_recorded_hyperparameters_only_when_the_caller_states_none() -> None:
+    """The same manifest yields the recorded values for a request that states none and the caller's
+    for one that does, so neither deleting the restore nor letting it override the caller passes."""
+    stored = {
+        "modelId": "engine/produced-adapter",
+        "compatibleWith": ["org/base-model"],
+        "rank": 32,
+        "hyperparameters": _EXPORTED_HYPERPARAMETERS,
+    }
+
+    restored = await _onboard_s3_with_manifest(stored, _S3_REQUEST)
+    stated = await _onboard_s3_with_manifest(stored, _s3_request_with_lora_rank(32))
+
+    restored_lora = json.loads(restored["metadata"]["annotations"][TRAINING_HYPERPARAMETERS_ANNOTATION])["lora"]
+    stated_lora = json.loads(stated["metadata"]["annotations"][TRAINING_HYPERPARAMETERS_ANNOTATION])["lora"]
+    assert restored_lora["alpha"] == 64
+    assert stated_lora["alpha"] == 32
+
+
+@pytest.mark.asyncio
+async def test_s3_source_restores_recorded_hyperparameters_that_name_no_lora_section() -> None:
+    """A full-parameter run records no rank, so there is nothing for the adapter's rank to disagree with."""
+    recorded_run = {"batchSize": 8, "epochs": 3, "learningRate": 1.0, "lora": None}
+    manifest = await _onboard_s3_with_manifest(
+        {
+            "modelId": "engine/produced-adapter",
+            "compatibleWith": ["org/base-model"],
+            "rank": 32,
+            "hyperparameters": recorded_run,
+        },
+        _S3_REQUEST,
+    )
+
+    recorded = json.loads(manifest["metadata"]["annotations"][TRAINING_HYPERPARAMETERS_ANNOTATION])
+    assert recorded["batchSize"] == 8
+    assert recorded["epochs"] == 3
+    assert recorded["lora"] is None
+
+
+@pytest.mark.asyncio
+async def test_s3_source_leaves_behind_recorded_hyperparameters_that_disagree_with_the_rank() -> None:
+    """The caller never wrote that rank, so it must not fail the onboard."""
+    manifest = await _onboard_s3_with_manifest(
+        {
+            "modelId": "engine/produced-adapter",
+            "compatibleWith": ["org/base-model"],
+            "rank": 16,
+            "hyperparameters": _EXPORTED_HYPERPARAMETERS,
+        },
+        _S3_REQUEST,
+    )
+
+    assert TRAINING_HYPERPARAMETERS_ANNOTATION not in manifest["metadata"]["annotations"]
+    assert manifest["spec"]["rank"] == 16
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "lora",
+    [
+        pytest.param({"rank": 32, "alpha": -3, "dropout": 0.1}, id="alpha-below-one"),
+        pytest.param({"rank": 32, "alpha": 64, "dropout": 7.5}, id="dropout-above-one"),
+        pytest.param({"rank": 32, "alpha": 64, "dropout": -0.5}, id="dropout-below-zero"),
+    ],
+)
+async def test_s3_source_does_not_restore_recorded_hyperparameters_that_are_out_of_range(lora: dict) -> None:
+    """A hand-edited manifest gets no way round the bounds a request is held to, yet the onboard,
+    whose identity the manifest still restores, goes through."""
+    manifest = await _onboard_s3_with_manifest(
+        {
+            "modelId": "engine/produced-adapter",
+            "compatibleWith": ["org/base-model"],
+            "rank": 32,
+            "hyperparameters": {**_EXPORTED_HYPERPARAMETERS, "lora": lora},
+        },
+        _S3_REQUEST,
+    )
+
+    assert TRAINING_HYPERPARAMETERS_ANNOTATION not in manifest["metadata"]["annotations"]
+    assert manifest["spec"]["modelId"] == "engine/produced-adapter"
+    assert manifest["spec"]["rank"] == 32
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "settings",
+    [
+        pytest.param({"batchSize": 0}, id="batch-size-zero"),
+        pytest.param({"epochs": -1}, id="epochs-negative"),
+        pytest.param({"learningRate": 0.0}, id="learning-rate-zero"),
+        pytest.param({"learningRate": -1.0}, id="learning-rate-negative"),
+        pytest.param({"learningRate": float("nan")}, id="learning-rate-nan"),
+    ],
+)
+async def test_s3_source_does_not_restore_recorded_training_settings_that_are_out_of_range(settings: dict) -> None:
+    """The manifest can be edited between an export and the onboarding that reads it back, and the
+    settings are shown to users, so they are held to the bounds a request is."""
+    manifest = await _onboard_s3_with_manifest(
+        {
+            "modelId": "engine/produced-adapter",
+            "compatibleWith": ["org/base-model"],
+            "rank": 32,
+            "hyperparameters": {**_EXPORTED_HYPERPARAMETERS, **settings},
+        },
+        _S3_REQUEST,
+    )
+
+    assert TRAINING_HYPERPARAMETERS_ANNOTATION not in manifest["metadata"]["annotations"]
+    assert manifest["spec"]["modelId"] == "engine/produced-adapter"
+    assert manifest["spec"]["rank"] == 32
+
+
+@pytest.mark.asyncio
+async def test_s3_source_does_not_restore_a_recorded_rank_below_one() -> None:
+    """The manifest states no rank of its own, so only the bounds check can refuse this block: a rank
+    that merely disagreed with the adapter's would be refused by the comparison, whatever the bounds."""
+    manifest = await _onboard_s3_with_manifest(
+        {
+            "modelId": "engine/produced-adapter",
+            "compatibleWith": ["org/base-model"],
+            "hyperparameters": {**_EXPORTED_HYPERPARAMETERS, "lora": {"rank": 0, "alpha": 64, "dropout": 0.1}},
+        },
+        _S3_REQUEST,
+    )
+
+    assert TRAINING_HYPERPARAMETERS_ANNOTATION not in manifest["metadata"]["annotations"]
+    assert manifest["spec"]["modelId"] == "engine/produced-adapter"
+    assert "rank" not in manifest["spec"]
+
+
+@pytest.mark.asyncio
+async def test_s3_source_onboards_when_the_recorded_hyperparameters_are_unreadable() -> None:
+    manifest = await _onboard_s3_with_manifest(
+        {
+            "modelId": "engine/produced-adapter",
+            "compatibleWith": ["org/base-model"],
+            "rank": 32,
+            "hyperparameters": {"lora": {"rank": 32}},
+        },
+        _S3_REQUEST,
+    )
+
+    assert TRAINING_HYPERPARAMETERS_ANNOTATION not in manifest["metadata"]["annotations"]
+    assert manifest["spec"]["modelId"] == "engine/produced-adapter"
+
+
+@pytest.mark.asyncio
+async def test_s3_source_adopts_the_recorded_rank_when_the_adapter_states_none() -> None:
+    """A rank known only from the training record is the adapter's rank, as it is when a request
+    states it only as a hyperparameter; otherwise the adapter would look rank-less."""
+    manifest = await _onboard_s3_with_manifest(
+        {
+            "modelId": "engine/produced-adapter",
+            "compatibleWith": ["org/base-model"],
+            "hyperparameters": _EXPORTED_HYPERPARAMETERS,
+        },
+        _S3_REQUEST,
+    )
+
+    recorded = json.loads(manifest["metadata"]["annotations"][TRAINING_HYPERPARAMETERS_ANNOTATION])
+    assert recorded == _EXPORTED_HYPERPARAMETERS
+    assert manifest["spec"]["rank"] == 32
+
+
+@pytest.mark.asyncio
+async def test_s3_source_restores_recorded_hyperparameters_beside_a_rank_only_the_request_states() -> None:
+    """A manifest silent on rank leaves the request's rank as the adapter's, which the record may match."""
+    manifest = await _onboard_s3_with_manifest(
+        {
+            "modelId": "engine/produced-adapter",
+            "compatibleWith": ["org/base-model"],
+            "hyperparameters": _EXPORTED_HYPERPARAMETERS,
+        },
+        CreateArtifactRequest(
+            type="adapter",
+            source={"type": "s3", "uri": _S3_SOURCE_URI},
+            model_id="org/base-model",
+            compatible_with=["org/base-model"],
+            rank=32,
+        ),
+    )
+
+    assert TRAINING_HYPERPARAMETERS_ANNOTATION in manifest["metadata"]["annotations"]
+    assert manifest["spec"]["rank"] == 32
 
 
 @pytest.mark.asyncio
@@ -2735,6 +3163,53 @@ async def test_delete_reclaims_the_storage_it_allocated():
 
 
 @pytest.mark.asyncio
+async def test_delete_aborts_open_multipart_uploads_before_sweeping_objects():
+    """remove_objects only removes finished objects; an open multipart upload needs its own abort
+    or its parts outlive the CR that was the only record of them."""
+    minio_client = _sweeping_minio()
+    minio_client.list_multipart_uploads.return_value = [(f"{_MANAGED_PREFIX}weights.bin", "upload-1")]
+    calls: list[str] = []
+    minio_client.abort_multipart_upload.side_effect = lambda *a: calls.append("abort")
+    with _patch_delete(_uploaded_adapter()) as (sweep, delete):
+        sweep.side_effect = lambda *a, **k: calls.append("sweep")
+        result = await delete_project_adapter_artifact(
+            kube_client=_kube_client(),
+            minio_client=minio_client,
+            namespace="test-namespace",
+            name="a-1",
+        )
+
+    assert result is True
+    delete.assert_awaited_once()
+    minio_client.list_multipart_uploads.assert_called_once_with(MINIO_BUCKET, _MANAGED_PREFIX)
+    minio_client.abort_multipart_upload.assert_called_once_with(
+        MINIO_BUCKET, f"{_MANAGED_PREFIX}weights.bin", "upload-1"
+    )
+    assert calls == ["abort", "sweep"]
+
+
+@pytest.mark.asyncio
+async def test_delete_keeps_the_artifact_when_open_multipart_uploads_cannot_all_be_listed():
+    """Aborting only the uploads that were read, then dropping the CR, would strand the unread ones."""
+    minio_client = _sweeping_minio()
+    minio_client.list_multipart_uploads.side_effect = ExternalServiceError("listing truncated")
+    with (
+        _patch_delete(_uploaded_adapter()) as (sweep, delete),
+        pytest.raises(ExternalServiceError, match="truncated"),
+    ):
+        await delete_project_adapter_artifact(
+            kube_client=_kube_client(),
+            minio_client=minio_client,
+            namespace="test-namespace",
+            name="a-1",
+        )
+
+    minio_client.abort_multipart_upload.assert_not_called()
+    sweep.assert_not_awaited()
+    delete.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_delete_of_onboarded_adapter_leaves_the_callers_files_alone():
     """Files the caller owned before onboarding are not the platform's to reclaim."""
     onboarded = _adapter_resource("a-1", source_uri=f"s3://{MINIO_BUCKET}/test-namespace/my-own-weights/")
@@ -3202,7 +3677,7 @@ def _listing_minio(*keys: str, size: int | None = 128, marker_size: int | None =
     client = MagicMock(spec=MinioClient)
     client.client = MagicMock(spec=Minio)
     client.client.list_objects.return_value = [
-        SimpleNamespace(object_name=k, size=marker_size if k.endswith("/") else size) for k in keys
+        SimpleNamespace(object_name=k, size=marker_size if k.endswith("/") else size, last_modified=None) for k in keys
     ]
     return client
 
@@ -3543,6 +4018,19 @@ async def test_download_refuses_an_object_whose_path_escapes_the_prefix():
 
 
 @pytest.mark.asyncio
+async def test_download_refuses_an_object_whose_path_holds_a_nul_character():
+    """Export cannot carry such a path without a zip entry name cutting it short at the NUL, and
+    download has to give the same verdict as export on the same artifact: a caller writing the
+    path to disk would meet the same truncation, onto the real weights' name."""
+    minio_client = _listing_minio(
+        *_peft_keys(_DOWNLOAD_PREFIX), f"{_DOWNLOAD_PREFIX}adapter_model.safetensors\x00extra"
+    )
+
+    with pytest.raises(ConflictException, match="NUL"):
+        await _download(_downloadable(), minio_client)
+
+
+@pytest.mark.asyncio
 async def test_download_refuses_an_object_whose_path_holds_an_interior_empty_segment():
     """An empty segment between two names is a key no directory can be rebuilt from faithfully: it
     resolves away, so the caller writes somewhere other than where the listing said. Unlike a
@@ -3667,7 +4155,7 @@ async def test_download_refuses_when_the_weights_are_absent():
     what is there would look like a successful export of an unusable adapter."""
     minio_client = _listing_minio(f"{_DOWNLOAD_PREFIX}adapter_config.json")
 
-    with pytest.raises(ConflictException, match="weights are not present"):
+    with pytest.raises(ConflictException, match="cannot be downloaded: its weights are not present"):
         await _download(_downloadable(), minio_client)
 
 
@@ -3931,7 +4419,7 @@ def _lazy_listing_minio(*keys: str, fail_after: int | None = None) -> tuple[Magi
             if index == fail_after:
                 raise _s3_error("SlowDown")
             pulled.append(key)
-            yield SimpleNamespace(object_name=key, size=0 if key.endswith("/") else 128)
+            yield SimpleNamespace(object_name=key, size=0 if key.endswith("/") else 128, last_modified=None)
 
     client = MagicMock(spec=MinioClient)
     client.client = MagicMock(spec=Minio)

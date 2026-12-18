@@ -145,6 +145,9 @@ class AIMProfileSpec(BaseModel):
     # `gpu` or `cpu`. Drives resource derivation strategy in aim-engine.
     accelerator_type: str | None = None
     accelerator_count: int | None = None
+    # Unset means the engine defaults: `amd` and `unpartitioned`.
+    accelerator_vendor: str | None = None
+    accelerator_partitioning_mode: str | None = None
     image: str | None = None
     # engineArgs is a free-form JSON object (CLI args for the inference engine).
     engine_args: dict[str, Any] | None = None
@@ -266,8 +269,9 @@ class ProfileOverrides(BaseModel):
     onto the derived profile. For ``role=base`` derivations CEL requires
     ``aim_id`` and ``model_id`` (base profiles carry no identity of their own);
     ``image`` overrides the runtime container image and ``model_sources`` supply
-    the BYO weights (with per-source ``env``). Opaque onboard ``customProfile``
-    keys (engine, precision, etc.) pass through via ``extra="allow"``."""
+    the BYO weights (with per-source ``env``). The other overrides-schema fields
+    an onboard ``customProfile`` carries (engineArgs, acceleratorModel, etc.)
+    pass through via ``extra="allow"``."""
 
     model_config = ConfigDict(extra="allow")
 
@@ -618,6 +622,16 @@ class AdapterRuntime(BaseModel):
     max_rank: LoraRank | None = None
 
 
+class AIMResourceRequirements(BaseModel):
+    """Pod resource requests and limits that aim-engine merges onto the ones it computes."""
+
+    model_config = ConfigDict(extra="allow")
+
+    # Kubernetes keeps int-or-string quantities as written, so a CR edited by hand can hold ints.
+    requests: dict[str, int | str] | None = None
+    limits: dict[str, int | str] | None = None
+
+
 class AIMServiceSpec(BaseModel):
     model: AIMServiceModelRef = Field(default_factory=AIMServiceModelRef)
     replicas: int = Field(1, description="The current replicas count")
@@ -629,10 +643,12 @@ class AIMServiceSpec(BaseModel):
     profile: AIMServiceProfileConfig | None = Field(default=None)
     # Per-service overrides on the resolved profile (engineArgs, containerEnv,
     # acceleratorModel, acceleratorCount, etc.). Materializes as a service-owned
-    # namespace AIMProfile copy on the aim-engine side. AIWB currently authors
-    # `acceleratorCount` here when the deploy request supplies `gpu_count`; other
-    # override knobs have no UI yet.
+    # namespace AIMProfile copy on the aim-engine side. AIWB authors the engine args, engine env,
+    # container env and `acceleratorCount` here from the deploy request, and the accelerator model,
+    # vendor, partitioning mode and extra features when a profile YAML changes them.
     profile_overrides: dict[str, Any] | None = Field(default=None)
+    # Merged onto the pod resources aim-engine computes from the profile.
+    resources: AIMResourceRequirements | None = None
     # Scaling policy fields
     min_replicas: int | None = Field(None, description="Minimum replicas for autoscaling")
     max_replicas: int | None = Field(None, description="Maximum replicas for autoscaling")

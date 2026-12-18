@@ -13,9 +13,14 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
@@ -427,6 +432,28 @@ func TestMergeKaiwoAnnotations_NilExisting(t *testing.T) {
 	manifest := map[string]string{KaiwoGpuPreemptionEnabledKey: "true"}
 	got := mergeKaiwoAnnotations(nil, manifest)
 	assert.Equal(t, "true", got[KaiwoGpuPreemptionEnabledKey])
+}
+
+func TestEnsureRoleBinding_AnAlreadyExistsRaceIsLeftAsIs(t *testing.T) {
+	scheme := newTestScheme()
+	require.NoError(t, rbacv1.AddToScheme(scheme))
+	c := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if _, ok := obj.(*rbacv1.RoleBinding); ok {
+				return apierrors.NewAlreadyExists(schema.GroupResource{
+					Group: "rbac.authorization.k8s.io", Resource: "rolebindings",
+				}, obj.GetName())
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+	}).Build()
+
+	created, err := ensureRoleBinding(context.Background(), c, &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "grant", Namespace: "proj"},
+	})
+
+	require.NoError(t, err)
+	assert.False(t, created, "a binding a concurrent reconcile already created is not created again")
 }
 
 func TestMergeKaiwoAnnotations_NilManifest(t *testing.T) {

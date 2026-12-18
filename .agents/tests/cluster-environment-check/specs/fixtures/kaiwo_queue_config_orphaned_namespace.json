@@ -1,0 +1,7 @@
+{
+  "get kaiwoqueueconfigs.kaiwo.silogen.ai -A -o json": [
+    0,
+    "{\"items\": [{\"metadata\": {\"name\": \"kaiwo\"}, \"status\": {\"status\": \"READY\"}, \"spec\": {\"clusterQueues\": [{\"name\": \"project-example\", \"namespaces\": [\"project-example\"]}]}}]}",
+    ""
+  ]
+}

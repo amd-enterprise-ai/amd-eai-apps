@@ -21,7 +21,8 @@ vi.mock('next-i18next', async (importOriginal) => {
   return {
     ...actual,
     useTranslation: () => ({
-      t: (key: string) => key,
+      t: (key: string, options?: Record<string, unknown>) =>
+        options ? `${key}:${JSON.stringify(options)}` : key,
       i18n: { language: 'en' },
     }),
   };
@@ -86,7 +87,9 @@ describe('DeleteWorkloadModal', () => {
       screen.getByText('list.actions.delete.confirmation.title'),
     ).toBeInTheDocument();
     expect(
-      screen.getByText('list.actions.delete.confirmation.description'),
+      screen.getByText(
+        'list.actions.delete.confirmation.description:{"name":"My Workload"}',
+      ),
     ).toBeInTheDocument();
   });
 
@@ -108,5 +111,30 @@ describe('DeleteWorkloadModal', () => {
     setup(mockWorkload);
     fireEvent.click(screen.getByText('actions.close.title'));
     expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it('uses workload.name in description when displayName is empty', () => {
+    setup({
+      ...mockWorkload,
+      displayName: '',
+      name: 'fallback-workload-name',
+    } as Workload);
+    expect(
+      screen.getByText(
+        'list.actions.delete.confirmation.description:{"name":"fallback-workload-name"}',
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it('uses empty name in description when displayName is empty and name does not exist', () => {
+    setup({
+      ...mockWorkloadWithMetrics,
+      displayName: '',
+    });
+    expect(
+      screen.getByText(
+        'list.actions.delete.confirmation.description:{"name":""}',
+      ),
+    ).toBeInTheDocument();
   });
 });

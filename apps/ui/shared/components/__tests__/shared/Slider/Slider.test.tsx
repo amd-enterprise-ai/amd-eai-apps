@@ -123,6 +123,48 @@ describe('Slider adapter', () => {
     expect(handleChange).toHaveBeenCalledWith(4);
   });
 
+  it('disables a slider whose range holds a single value', () => {
+    // With min equal to max, react-aria cannot place the thumb and a drag
+    // would report NaN.
+    render(
+      <Slider
+        aria-label="Single-value slider"
+        value={0}
+        minValue={0}
+        maxValue={0}
+        data-testid="slider"
+      />,
+    );
+    expect(screen.getByRole('slider')).toBeDisabled();
+  });
+
+  it('disables a slider whose maximum meets the default minimum', () => {
+    render(<Slider aria-label="Single-value slider" value={0} maxValue={0} />);
+    expect(screen.getByRole('slider')).toBeDisabled();
+  });
+
+  it('keeps a slider with default bounds enabled', () => {
+    render(<Slider aria-label="Default slider" value={50} />);
+    expect(screen.getByRole('slider')).not.toBeDisabled();
+  });
+
+  it('ignores mark clicks while disabled', () => {
+    const handleChange = vi.fn();
+    render(
+      <Slider
+        aria-label="Marked slider"
+        value={0}
+        minValue={0}
+        maxValue={0}
+        marks={[{ value: 1, label: 'req' }]}
+        onChange={handleChange}
+        data-testid="slider"
+      />,
+    );
+    fireEvent.click(screen.getByText('req'));
+    expect(handleChange).not.toHaveBeenCalled();
+  });
+
   it('renders description text', () => {
     render(
       <Slider

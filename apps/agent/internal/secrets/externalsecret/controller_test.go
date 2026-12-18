@@ -35,6 +35,7 @@ func setupExternalSecretReconciler(externalSecret runtime.Object) *ExternalSecre
 
 func setupExternalSecretReconcilerWithPublisher(publisher messaging.MessagePublisher, externalSecret runtime.Object) *ExternalSecretReconciler {
 	s := runtime.NewScheme()
+	_ = corev1.AddToScheme(s)
 
 	fakeClientBuilder := fake.NewClientBuilder().WithScheme(s)
 	if externalSecret != nil {

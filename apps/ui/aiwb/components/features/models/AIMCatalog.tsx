@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT
 import { IconCpu, IconRocket, IconTag } from '@tabler/icons-react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 
 import { useTranslation } from 'next-i18next';
 
@@ -11,11 +11,12 @@ import { useOverlayState, useSystemToast } from '@amdenterpriseai/hooks';
 
 import { getFilteredData } from '@amdenterpriseai/utils/app';
 
-import { FilterComponentType } from '@amdenterpriseai/types';
+import { ErrorCodes, FilterComponentType } from '@amdenterpriseai/types';
 import { ClientSideDataFilter, FilterValueMap } from '@amdenterpriseai/types';
 
 import { ActionsToolbar } from '@amdenterpriseai/components';
 import { PageLoader } from '@/components/shared/PageLoader';
+import ErrorMessage from '@/components/shared/PageErrorHandler/ErrorMessage';
 
 import { AIMCard } from './AIMCard';
 import { DeployAIMWizard } from './DeployAIMWizard';
@@ -77,6 +78,9 @@ const AIMCatalog: React.FC = () => {
   const {
     data: aims,
     isLoading: isAIMSLoading,
+    // isError rather than isLoadingError: this query polls, and a failed poll
+    // keeps the cached catalog, which is no longer known to be current.
+    isError: isAIMSError,
     refetch: refetchModels,
     error: modelsError,
   } = useQuery<ParsedAIM[]>({
@@ -102,16 +106,6 @@ const AIMCatalog: React.FC = () => {
       ),
     [memoizedAims, filters],
   );
-
-  useEffect(() => {
-    if (modelsError) {
-      toast.error(
-        t('actions.notifications.fetchError', {
-          error: String(modelsError.message),
-        }),
-      );
-    }
-  }, [modelsError, toast, t]);
 
   const tags = useMemo(() => {
     const allTags = new Set<string>();
@@ -332,7 +326,14 @@ const AIMCatalog: React.FC = () => {
         onRefresh={refetchModels}
       />
 
-      {isListEmpty ? (
+      {isAIMSError ? (
+        // A catalog that could not be read is not an empty catalog.
+        <ErrorMessage
+          code={ErrorCodes.FETCH_FAILED}
+          message={modelsError?.message}
+          onRefresh={refetchModels}
+        />
+      ) : isListEmpty ? (
         <div
           data-testid="aim-catalog-empty"
           className="flex flex-col items-center justify-center text-center gap-2 py-12"

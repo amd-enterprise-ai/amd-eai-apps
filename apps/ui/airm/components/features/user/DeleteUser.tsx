@@ -81,7 +81,7 @@ export const DeleteUser: React.FC<Props> = ({ id, email }) => {
             <span className="w-fit">
               <ActionButton
                 primary
-                aria-label={t('detail.delete.action.label') || ''}
+                aria-label={t('detail.delete.action.label')}
                 color="danger"
                 onPress={onOpen}
                 isDisabled={isLoggedInUser}

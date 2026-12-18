@@ -15,6 +15,7 @@ import { z } from 'zod';
 import { getMetricTranslationKey } from '@/lib/app/aims';
 import {
   ADVANCED_PARAM_AUTOMATIC,
+  ADVANCED_PROFILE_CUSTOM,
   filterProfilesByAdvancedParams,
   formatAccelerator,
   formatClass,
@@ -30,24 +31,41 @@ import {
   UnoptimizedProfileBadge,
 } from '../UnoptimizedProfileBadge';
 import {
+  PERFORMANCE_METRICS,
   PERFORMANCE_MODE_ADVANCED,
   type AdvancedProfileOptions,
   type DeployAIMFormValues,
 } from '../types';
 
-export const performanceStepSchema = z.object({
-  displayName: z.union([z.literal(''), z.string().min(2).max(253)]).optional(),
-  performanceMode: z.enum(['latency', 'throughput', PERFORMANCE_MODE_ADVANCED]),
-  optimizationClass: z.string().optional(),
-  gpuModel: z.string().optional(),
-  precision: z.string().optional(),
-  gpuCount: z.string().optional(),
-  profileName: z.string().optional(),
-});
+export const performanceStepSchema = z
+  .object({
+    displayName: z
+      .union([z.literal(''), z.string().min(2).max(253)])
+      .optional(),
+    performanceMode: z.enum([
+      ...PERFORMANCE_METRICS,
+      PERFORMANCE_MODE_ADVANCED,
+    ]),
+    optimizationClass: z.string().optional(),
+    gpuModel: z.string().optional(),
+    precision: z.string().optional(),
+    gpuCount: z.string().optional(),
+    profileName: z.string().optional(),
+    profileYaml: z.string().optional(),
+    profileYamlFileName: z.string().optional(),
+  })
+  // Choosing the custom row without a file would deploy nothing.
+  .refine(
+    (data) =>
+      data.performanceMode !== PERFORMANCE_MODE_ADVANCED ||
+      data.profileName !== ADVANCED_PROFILE_CUSTOM ||
+      !!data.profileYaml,
+    { path: ['profileYaml'] },
+  );
 
 export const performanceStepDefaults: Partial<DeployAIMFormValues> = {
   displayName: '',
-  performanceMode: 'latency',
+  performanceMode: PERFORMANCE_METRICS[0],
   optimizationClass: ADVANCED_PARAM_AUTOMATIC,
   gpuModel: ADVANCED_PARAM_AUTOMATIC,
   precision: ADVANCED_PARAM_AUTOMATIC,
@@ -115,7 +133,7 @@ export const PerformanceStepFields = ({
         tooltipContent={t('deployAIM.fields.metric.description')}
         data-testid="deployAimPerformanceModeGroup"
       >
-        {(['latency', 'throughput'] as const).map((metric) => (
+        {PERFORMANCE_METRICS.map((metric) => (
           <Radio
             key={metric}
             value={metric}
@@ -185,7 +203,12 @@ export const PerformanceStepSummary = ({
     (p) => p.spec?.type === AIM_PROFILE_TYPE_OPTIMIZED,
   );
   const showWarning = matches.length > 0 && !isAnyMatchOptimized;
-  const resolvedProfile = matches.length === 1 ? matches[0] : undefined;
+  const isCustomProfile =
+    isAdvancedMode && data.profileName === ADVANCED_PROFILE_CUSTOM;
+  // The custom row narrows nothing, so a lone catalog profile would otherwise be reported as the
+  // profile being deployed next to the uploaded file.
+  const resolvedProfile =
+    matches.length === 1 && !isCustomProfile ? matches[0] : undefined;
   const modelHasAnyOptimizedProfile = readyProfiles.some(
     (p) => p.spec?.type === AIM_PROFILE_TYPE_OPTIMIZED,
   );
@@ -197,9 +220,13 @@ export const PerformanceStepSummary = ({
         ? t('deployAIM.fields.metric.options.advanced.label')
         : t(getMetricTranslationKey(data.performanceMode));
 
+  // An uploaded file's precision is not read in the browser, so none is shown for it rather than
+  // the one left in the filter control.
   const precisionValue = resolvedProfile
     ? resolvedProfile.spec?.precision
-    : data.precision && data.precision !== ADVANCED_PARAM_AUTOMATIC
+    : data.precision &&
+        data.precision !== ADVANCED_PARAM_AUTOMATIC &&
+        !isCustomProfile
       ? data.precision
       : undefined;
 
@@ -219,6 +246,12 @@ export const PerformanceStepSummary = ({
         <Wizard.SummaryRow
           label={t('deployAIM.summary.precision')}
           value={precisionValue}
+        />
+      ) : null}
+      {isCustomProfile && data.profileYamlFileName ? (
+        <Wizard.SummaryRow
+          label={t('deployAIM.summary.customProfile')}
+          value={data.profileYamlFileName}
         />
       ) : null}
       {resolvedProfile ? (

@@ -20,6 +20,7 @@ import (
 	"context"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/silogen/ai-gateway-discovery/internal/aigateway"
 	"github.com/silogen/ai-gateway-discovery/internal/apikey"
@@ -83,6 +84,58 @@ func readyStatus(is *unstructured.Unstructured) string {
 type List struct {
 	Object string  `json:"object"`
 	Data   []Model `json:"data"`
+}
+
+// AnthropicModel is one entry of an Anthropic /v1/models response. Backend and Status carry the
+// same extensions as Model. Endpoint is left out because it is the OpenAI base URL, and the
+// Anthropic base URL depends on a gateway prefix this controller doesn't know.
+type AnthropicModel struct {
+	Type        string `json:"type"`
+	ID          string `json:"id"`
+	DisplayName string `json:"display_name"`
+	CreatedAt   string `json:"created_at"`
+	Backend     string `json:"backend"`
+	Status      string `json:"status"`
+}
+
+// AnthropicList is the Anthropic /v1/models response envelope. The whole list fits in one page, so
+// HasMore is always false; FirstID and LastID are null for an empty list, as Anthropic returns them.
+type AnthropicList struct {
+	Data    []AnthropicModel `json:"data"`
+	HasMore bool             `json:"has_more"`
+	FirstID *string          `json:"first_id"`
+	LastID  *string          `json:"last_id"`
+}
+
+// Anthropic returns the same list in the Anthropic /v1/models shape, with one entry per model name.
+// A served model name is the only name there is, so it doubles as the display name, and an
+// Anthropic client selects a model by that name alone: a model served by several backends would
+// otherwise show up as identical rows in its picker. The entry kept is the first Ready backend in
+// the list's order, or the first backend when none is Ready.
+func (l List) Anthropic() AnthropicList {
+	out := AnthropicList{Data: make([]AnthropicModel, 0, len(l.Data))}
+	index := make(map[string]int, len(l.Data))
+	for _, m := range l.Data {
+		entry := AnthropicModel{
+			Type:        "model",
+			ID:          m.ID,
+			DisplayName: m.ID,
+			CreatedAt:   time.Unix(m.Created, 0).UTC().Format(time.RFC3339),
+			Backend:     m.Backend,
+			Status:      m.Status,
+		}
+		i, seen := index[m.ID]
+		if !seen {
+			index[m.ID] = len(out.Data)
+			out.Data = append(out.Data, entry)
+		} else if out.Data[i].Status != "Ready" && m.Status == "Ready" {
+			out.Data[i] = entry
+		}
+	}
+	if n := len(out.Data); n > 0 {
+		out.FirstID, out.LastID = &out.Data[0].ID, &out.Data[n-1].ID
+	}
+	return out
 }
 
 // Build returns the model list a key may use: the workloads its Secret is bound to, intersected

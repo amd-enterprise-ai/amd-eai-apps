@@ -1,0 +1,12 @@
+{
+  "get pods -A -l app.kubernetes.io/name in (metrics-exporter,device-metrics-exporter) -o json": [
+    0,
+    "{\"items\": [{\"metadata\": {\"namespace\": \"kube-amd-gpu\", \"name\": \"gpu-operator-metrics-exporter-example\"}}]}",
+    ""
+  ],
+  "logs -n kube-amd-gpu gpu-operator-metrics-exporter-example --tail=200": [
+    0,
+    "exporting metrics ok",
+    ""
+  ]
+}

@@ -18,7 +18,7 @@ Workloads endpoint serves only cross-cutting read operations
     ...    Polymorphic list/get/logs/metrics remain on the workloads router;
     ...    chat, delete, and the chattable filter must respond from the
     ...    capability endpoints instead (inference / fine-tuning / workspaces).
-    [Tags]    workloads    smoke
+    [Tags]    workloads    smoke    pr-smoke
 
     Given a ready project with user access exists
     When the user lists workloads in the project

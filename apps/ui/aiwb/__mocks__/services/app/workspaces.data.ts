@@ -72,7 +72,7 @@ export const mockProjectScopedWorkspaceCatalogItems: WorkspaceCatalogItem[] = [
       systemMemory: 20,
     },
     externalUrl: 'https://mlflow.org/',
-    name: 'dev-tracking-mlflow',
+    name: 'aiworkload-dev-tracking-mlflow',
     type: 'WORKSPACE',
     id: '28d2eee1-616e-47ae-a73d-19c72a939d27',
     createdAt: '2025-09-24T09:53:26.239368Z',

@@ -48,13 +48,11 @@ def _keyword_block(text: str, name: str) -> str:
     return "\n".join(body)
 
 
-def test_comfyui_workspace_tests_are_tagged_for_exclusion():
-    """All ComfyUI workspace tests must carry the `comfyui` tag so CI can exclude them.
+def test_comfyui_workspace_tests_are_tagged_for_selection():
+    """All ComfyUI workspace tests must carry the `comfyui` tag so they can be selected by tag.
 
-    ComfyUI is skipped in CI (--exclude comfyui) until the fixed chart deploys; a
-    ComfyUI test lacking the tag would slip back into the run and hang it.
+    ComfyUI tests run in CI; an untagged one could not be selected or excluded by tag.
 
-    TODO: drop the exclusion once the fixed ai-workloads chart ships.
     """
     text = WORKSPACES_ROBOT.read_text()
     lines = text.splitlines()
@@ -100,7 +98,10 @@ def test_terminal_pod_state_lookup_treats_service_name_as_data(service_name):
     pod_list = {
         "items": [
             {
-                "metadata": {"name": f"{service_name}-predictor-abc"},
+                "metadata": {
+                    "name": f"{service_name}-predictor-abc",
+                    "labels": {"aim.eai.amd.com/service.name": service_name},
+                },
                 "status": {
                     "containerStatuses": [{"name": "inference", "state": {"waiting": {"reason": "ImagePullBackOff"}}}],
                     "initContainerStatuses": [
@@ -109,7 +110,10 @@ def test_terminal_pod_state_lookup_treats_service_name_as_data(service_name):
                 },
             },
             {
-                "metadata": {"name": "another-service-predictor-def"},
+                "metadata": {
+                    "name": "another-service-predictor-def",
+                    "labels": {"aim.eai.amd.com/service.name": "another-service"},
+                },
                 "status": {
                     "containerStatuses": [{"name": "inference", "state": {"waiting": {"reason": "CrashLoopBackOff"}}}]
                 },
@@ -136,7 +140,10 @@ def test_terminal_pod_state_lookup_preserves_all_terminal_reasons(reason, status
     pod_list = {
         "items": [
             {
-                "metadata": {"name": "aim-service-predictor-abc"},
+                "metadata": {
+                    "name": "aim-service-predictor-abc",
+                    "labels": {"aim.eai.amd.com/service.name": "aim-service"},
+                },
                 "status": {status_field: [{"name": "container", "state": {"waiting": {"reason": reason}}}]},
             }
         ]

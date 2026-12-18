@@ -2,6 +2,7 @@
 #
 # SPDX-License-Identifier: MIT
 
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
@@ -18,9 +19,11 @@ from app.workloads.enums import (
     WorkloadComponentKind,
     WorkloadStatus,
 )
+from app.workloads.messaging import WorkloadComponentStatusMessage
 from app.workloads.models import WorkloadComponent
 from app.workloads.utils import (
     extract_workload_components_from_manifest,
+    get_workload_component_for_status_update,
     inject_workload_metadata_to_manifest,
     resolve_workload_status,
     validate_and_parse_workload_manifest,
@@ -59,6 +62,54 @@ async def test_validate_and_parse_workload_manifest() -> None:
 
     assert result[0]["metadata"]["name"] == "test-deploy"
     assert result[0]["spec"]["containers"][0]["name"] == "test-container"
+
+
+@pytest.mark.asyncio
+async def test_validate_and_parse_workload_manifest_accepts_raw_yaml_string() -> None:
+    yaml_content = """
+apiVersion: v1
+kind: Deployment
+metadata:
+  name: test-deploy
+spec:
+  template:
+    spec:
+      containers:
+      - name: test-container
+        image: test-image
+"""
+
+    result = await validate_and_parse_workload_manifest(yaml_content)
+
+    assert result[0]["kind"] == "Deployment"
+    assert result[0]["metadata"]["name"] == "test-deploy"
+
+
+@pytest.mark.asyncio
+async def test_validate_and_parse_workload_manifest_missing_kind_raises() -> None:
+    mock_file = AsyncMock()
+    mock_file.read.return_value = b"""
+apiVersion: v1
+metadata:
+  name: no-kind
+"""
+
+    with pytest.raises(ValidationException, match="must specify a 'kind'"):
+        await validate_and_parse_workload_manifest(mock_file)
+
+
+@pytest.mark.asyncio
+async def test_validate_and_parse_workload_manifest_unsupported_kind_raises() -> None:
+    mock_file = AsyncMock()
+    mock_file.read.return_value = b"""
+apiVersion: v1
+kind: UnsupportedKind
+metadata:
+  name: bad-kind
+"""
+
+    with pytest.raises(ValidationException, match="Unsupported resource kind"):
+        await validate_and_parse_workload_manifest(mock_file)
 
 
 @pytest.mark.asyncio
@@ -1111,3 +1162,54 @@ def test_resolve_workload_status(
     """Test resolve_workload_status with various component statuses."""
     components = [WorkloadComponent(status=status, kind=kind) for kind, status in statuses]
     assert resolve_workload_status(prev_status, components) == expected_status
+
+
+def test_resolve_workload_status_empty_components_is_unknown() -> None:
+    assert resolve_workload_status(WorkloadStatus.PENDING, []) == WorkloadStatus.UNKNOWN
+
+
+def test_resolve_workload_status_delete_failed_takes_priority() -> None:
+    components = [WorkloadComponent(status=CommonComponentStatus.DELETE_FAILED, kind=WorkloadComponentKind.JOB)]
+    assert resolve_workload_status(WorkloadStatus.RUNNING, components) == WorkloadStatus.DELETE_FAILED
+
+
+def test_resolve_workload_status_deleting_is_sticky() -> None:
+    components = [WorkloadComponent(status=JobStatus.RUNNING, kind=WorkloadComponentKind.JOB)]
+    assert resolve_workload_status(WorkloadStatus.DELETING, components) == WorkloadStatus.DELETING
+
+
+def test_resolve_workload_status_all_completed_is_complete() -> None:
+    components = [WorkloadComponent(status=JobStatus.COMPLETE, kind=WorkloadComponentKind.JOB)]
+    assert resolve_workload_status(WorkloadStatus.PENDING, components) == WorkloadStatus.COMPLETE
+
+
+def test_get_workload_component_for_status_update_matches_by_id_kind_and_api_version() -> None:
+    component_id = uuid4()
+    matching_component = WorkloadComponent(
+        id=component_id,
+        kind=WorkloadComponentKind.DEPLOYMENT,
+        api_version="apps/v1",
+        name="comp",
+        status=JobStatus.PENDING,
+    )
+    non_matching = WorkloadComponent(
+        id=component_id,
+        kind=WorkloadComponentKind.JOB,
+        api_version="batch/v1",
+        name="other",
+        status=JobStatus.PENDING,
+    )
+    message = WorkloadComponentStatusMessage(
+        message_type="workload_component_status_update",
+        id=component_id,
+        name="comp",
+        kind=WorkloadComponentKind.DEPLOYMENT,
+        api_version="apps/v1",
+        workload_id=uuid4(),
+        status=JobStatus.RUNNING,
+        status_reason=None,
+        updated_at=datetime.now(UTC),
+    )
+
+    found = get_workload_component_for_status_update([non_matching, matching_component], message)
+    assert found is matching_component

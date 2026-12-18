@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 
 import { useTranslation } from 'next-i18next';
 import { useRouter } from 'next/router';
@@ -12,7 +12,6 @@ import type { FetchProjectWorkloadMetricsParams } from '@/lib/app/projects';
 import {
   aimParser,
   getMaxSupportedLoraRank,
-  getModelCapability,
   resolveAIMServiceDisplay,
 } from '@/lib/app/aims';
 import {
@@ -27,6 +26,7 @@ import {
 } from '@/lib/app/models';
 import { useProfileSpecsForServices } from '@/hooks/useProfileSpecsForServices';
 import { useCustomProfileDeployments } from '@/hooks/useCustomProfileDeployments';
+import { useServiceCapability } from '@/hooks/useServiceCapability';
 import { resolveModelDeploymentName } from '@/lib/app/modelDeploymentDisplay';
 import {
   AIMService,
@@ -49,6 +49,7 @@ import {
 import { CollectionRequestParams } from '@amdenterpriseai/types';
 
 import {
+  Alert,
   ChipDisplay,
   DateDisplay,
   NoDataDisplay,
@@ -103,6 +104,8 @@ const columns: TableColumns<NamespaceWorkloadsTableField | null> = [
   { key: 'createdAt', sortable: true },
   { key: 'createdBy', sortable: true },
 ];
+
+const NO_SERVICES: AIMService[] = [];
 
 const API_REQUEST_DEFAULTS: CollectionRequestParams<EnrichedWorkloadMetrics> = {
   page: 1,
@@ -178,11 +181,36 @@ export const NamespaceWorkloadsTable: React.FC<Props> = ({ namespace }) => {
       enabled: !!namespace,
     });
 
-  const { data: aimServices, isFetching: isAimServicesLoading } = useQuery({
+  const {
+    data: cachedAimServices,
+    isFetching: isAimServicesLoading,
+    error: aimServicesError,
+    isError: isAimServicesError,
+  } = useQuery({
     queryKey: ['namespace', namespace, 'aim-services'],
     queryFn: () => listAllInferenceDeployments(namespace),
     enabled: !!namespace,
   });
+  // A failed refetch keeps the last good list, which may be stale; treat it as
+  // unavailable so a refresh failure degrades like a first-load failure.
+  const aimServices = isAimServicesError ? undefined : cachedAimServices;
+
+  // Workload rows still render without deployments; say why their details are missing,
+  // once per outage rather than on every failed refetch (each yields a new error object).
+  const deploymentsErrorToasted = useRef(false);
+  useEffect(() => {
+    if (!isAimServicesError) {
+      deploymentsErrorToasted.current = false;
+      return;
+    }
+    if (deploymentsErrorToasted.current) return;
+    deploymentsErrorToasted.current = true;
+    toast.error(
+      workloadsT('notifications.deployments.error', {
+        error: aimServicesError?.message,
+      }),
+    );
+  }, [isAimServicesError, aimServicesError, toast, workloadsT]);
 
   // Cluster-catalog models are only needed to enrich the display for cluster-scoped AIM
   // services. Namespace-scoped AIMModel services (fine-tuned and custom-imported) aren't
@@ -206,6 +234,12 @@ export const NamespaceWorkloadsTable: React.FC<Props> = ({ namespace }) => {
     () => Array.from(clusterAimsByName.values()).map((m) => aimParser(m)),
     [clusterAimsByName],
   );
+
+  const { getServiceCapability } = useServiceCapability({
+    services: aimServices ?? NO_SERVICES,
+    project: namespace,
+    parsedAIMs,
+  });
 
   // Fine-tuned AIMModels in the project — needed so we can derive their
   // status.aimId and fetch only the namespace AIMProfiles actually
@@ -303,16 +337,16 @@ export const NamespaceWorkloadsTable: React.FC<Props> = ({ namespace }) => {
       return undefined;
     const service = aimServices.find((s) => s.id === resourceForConnect.id);
     if (!service) return undefined;
+    const capability = getServiceCapability(service);
+    if (!capability) return undefined;
     const modelName = service.status?.resolvedModel?.name ?? undefined;
     return {
       serviceId: service.id ?? undefined,
       endpoints: service.endpoints,
       modelName,
-      capability: getModelCapability(
-        resolveAIMServiceDisplay(service, parsedAIMs).tags,
-      ),
+      capability,
     };
-  }, [resourceForConnect, aimServices, parsedAIMs]);
+  }, [resourceForConnect, aimServices, getServiceCapability]);
 
   const { mutate: deleteWorkloadMutated } = useMutation({
     mutationFn: (id: string) => {
@@ -373,13 +407,20 @@ export const NamespaceWorkloadsTable: React.FC<Props> = ({ namespace }) => {
           item.resourceType === 'AIMService'
             ? aimServices?.find((s) => s.id === item.id)
             : undefined;
-        const capability = service
-          ? getModelCapability(
-              resolveAIMServiceDisplay(service, parsedAIMs).tags,
-            )
-          : 'chat';
-        // Transcription deployments have no chat surface; omit the chat action.
-        if (capability !== 'transcription') {
+        // When the deployment read failed, the row's deployment cannot be found,
+        // or a custom model's capability is still unresolved, we cannot tell
+        // what an AIM service supports (a transcription deployment has no chat
+        // surface, and Connect needs its endpoints and capability), so offer
+        // neither rather than a guess.
+        const capability =
+          item.resourceType === 'AIMService'
+            ? service && getServiceCapability(service)
+            : 'chat';
+        const isServiceUnknown =
+          item.resourceType === 'AIMService' &&
+          (isAimServicesError || !capability);
+        // Only chat deployments have a chat surface.
+        if (!isServiceUnknown && capability === 'chat') {
           actionsList.push({
             key: 'chat',
             label: t('workloads:list.actions.chat.label'),
@@ -389,7 +430,7 @@ export const NamespaceWorkloadsTable: React.FC<Props> = ({ namespace }) => {
             },
           });
         }
-        if (item.resourceType === 'AIMService') {
+        if (item.resourceType === 'AIMService' && !isServiceUnknown) {
           actionsList.push({
             key: 'connect',
             label: tModels('aimCatalog.actions.connect.label'),
@@ -444,7 +485,8 @@ export const NamespaceWorkloadsTable: React.FC<Props> = ({ namespace }) => {
       onDeleteWorkloadModalOpen,
       onConnectModalOpen,
       aimServices,
-      parsedAIMs,
+      isAimServicesError,
+      getServiceCapability,
     ],
   );
 
@@ -524,6 +566,13 @@ export const NamespaceWorkloadsTable: React.FC<Props> = ({ namespace }) => {
 
   return (
     <div>
+      {isAimServicesError && (
+        <Alert
+          status="warning"
+          data-testid="deployments-unavailable-alert"
+          description={workloadsT('notifications.deployments.unavailable')}
+        />
+      )}
       <ServerSideDataTable
         filters={[]}
         handleDataRequest={handleTableParamsChange}

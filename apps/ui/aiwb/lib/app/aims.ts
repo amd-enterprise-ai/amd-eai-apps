@@ -12,6 +12,10 @@ import {
   AutoscalingPolicyConfig,
   SOURCE_URI_ANNOTATION,
 } from '@/types/aims';
+import {
+  TRAINING_DATASETS_ANNOTATION,
+  TRAINING_HYPERPARAMETERS_ANNOTATION,
+} from '@/types/artifacts';
 import { IconCircleCaretRight } from '@tabler/icons-react';
 import { Intent, StatusBadgeVariant } from '@amdenterpriseai/types';
 import {
@@ -42,6 +46,80 @@ import { translationKeyGenerator } from './i18n';
 
 /** AIMModel/AIMClusterModel CRD resource as returned by the fine-tuning endpoints. */
 type AIMModelResource = components['schemas']['AIMModelResource'];
+type FineTuningHyperparameters =
+  components['schemas']['FinetuningHyperparameters'];
+type FineTuningDataset = { id: string; name: string };
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  !!value && typeof value === 'object' && !Array.isArray(value);
+
+const parseAnnotationJson = (annotation?: string): unknown => {
+  try {
+    return JSON.parse(annotation ?? '');
+  } catch {
+    return undefined;
+  }
+};
+
+const isFineTuningDataset = (value: unknown): value is FineTuningDataset =>
+  isRecord(value) &&
+  typeof value.id === 'string' &&
+  typeof value.name === 'string';
+
+const isNullableNumber = (value: unknown): value is number | null =>
+  value === null || (typeof value === 'number' && Number.isFinite(value));
+
+const isFineTuningHyperparameters = (
+  value: unknown,
+): value is FineTuningHyperparameters =>
+  isRecord(value) &&
+  isNullableNumber(value.batchSize) &&
+  isNullableNumber(value.epochs) &&
+  isNullableNumber(value.learningRate) &&
+  (value.lora === null ||
+    (isRecord(value.lora) &&
+      isNullableNumber(value.lora.rank) &&
+      isNullableNumber(value.lora.alpha) &&
+      isNullableNumber(value.lora.dropout)));
+
+const hasFineTuningHyperparameters = (
+  hyperparameters: FineTuningHyperparameters,
+): boolean =>
+  hyperparameters.batchSize !== null ||
+  hyperparameters.epochs !== null ||
+  hyperparameters.learningRate !== null ||
+  (hyperparameters.lora !== null &&
+    (hyperparameters.lora.rank !== null ||
+      hyperparameters.lora.alpha !== null ||
+      hyperparameters.lora.dropout !== null));
+
+export const parseFineTuningProvenance = (
+  annotations: Record<string, string> = {},
+): {
+  hyperparameters?: FineTuningHyperparameters;
+  datasets?: FineTuningDataset[];
+} => {
+  const datasets = parseAnnotationJson(
+    annotations[TRAINING_DATASETS_ANNOTATION],
+  );
+  const hyperparameters = parseAnnotationJson(
+    annotations[TRAINING_HYPERPARAMETERS_ANNOTATION],
+  );
+
+  return {
+    hyperparameters:
+      isFineTuningHyperparameters(hyperparameters) &&
+      hasFineTuningHyperparameters(hyperparameters)
+        ? hyperparameters
+        : undefined,
+    datasets:
+      Array.isArray(datasets) &&
+      datasets.length > 0 &&
+      datasets.every(isFineTuningDataset)
+        ? datasets
+        : undefined,
+  };
+};
 
 // Autoscaling constants
 export const AIM_MAX_REPLICAS = 30;
@@ -311,7 +389,7 @@ export const aimParser = (
 };
 
 /** Inference capability a deployment's Connect snippet should target. */
-export type InferenceCapability = 'chat' | 'transcription';
+export type InferenceCapability = 'chat' | 'transcription' | 'diffusion';
 
 /**
  * Catalog tag values that mark a model as speech-to-text capable. Mirrors the
@@ -326,18 +404,38 @@ const TRANSCRIPTION_TAG_VALUES: readonly string[] = [
 ];
 
 /**
+ * Catalog tag values that mark a model as a text-to-video diffusion generator.
+ * Mirrors the backend's `DIFFUSION_TAG_VALUES`
+ * (apps/api/aiwb/app/aims/constants.py). Implementation detail of
+ * `getModelCapability`.
+ */
+const DIFFUSION_TAG_VALUES: readonly string[] = ['diffusion', 'text-to-video'];
+
+const hasAnyTag = (
+  tags: string[] | undefined,
+  values: readonly string[],
+): boolean => (tags ?? []).some((tag) => values.includes(tag));
+
+/**
  * Derives the inference capability a catalog model exposes from its image
- * metadata tags. Namespace-scoped models (custom-onboarded / fine-tuned) carry
- * no catalog tags, so they fall through to chat — matching the backend, which
- * classifies them as chat by label until their source tags are read separately.
- * Tag matching is exact (case- and separator-sensitive), mirroring the backend.
+ * metadata tags. Fine-tuned models carry no tags, so they fall through to chat.
+ * Custom models carry the capability the server recorded at onboarding
+ * instead. Tag matching is exact (case- and
+ * separator-sensitive), mirroring the backend.
  */
 export const getModelCapability = (
   tags: string[] | undefined,
-): InferenceCapability =>
-  (tags ?? []).some((tag) => TRANSCRIPTION_TAG_VALUES.includes(tag))
-    ? 'transcription'
-    : 'chat';
+): InferenceCapability => {
+  if (hasAnyTag(tags, TRANSCRIPTION_TAG_VALUES)) return 'transcription';
+  if (hasAnyTag(tags, DIFFUSION_TAG_VALUES)) return 'diffusion';
+  return 'chat';
+};
+
+const INFERENCE_API_PATHS: Record<InferenceCapability, string> = {
+  chat: '/v1/chat/completions',
+  transcription: '/v1/audio/transcriptions',
+  diffusion: '/v1/videos/sync',
+};
 
 /**
  * OpenAI-compatible request path a deployment serves for the given capability.
@@ -345,9 +443,16 @@ export const getModelCapability = (
  * endpoint URL never disagrees with the generated snippet.
  */
 export const getInferenceApiPath = (capability: InferenceCapability): string =>
-  capability === 'transcription'
-    ? '/v1/audio/transcriptions'
-    : '/v1/chat/completions';
+  INFERENCE_API_PATHS[capability];
+
+/**
+ * Whether the unified AI gateway serves this capability. The gateway handles
+ * chat completions and audio transcriptions, and records per-API-key usage for
+ * both; it has no video endpoint, so diffusion stays on the per-service URL.
+ */
+export const isGatewayCapability = (
+  capability: InferenceCapability | undefined,
+): boolean => capability === 'chat' || capability === 'transcription';
 
 export const getProjectFineTunedModel = async (
   resourceName: string,

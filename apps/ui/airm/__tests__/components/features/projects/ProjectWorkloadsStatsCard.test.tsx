@@ -88,4 +88,16 @@ describe('ProjectWorkloadsStatsCard', () => {
     ).not.toBeInTheDocument();
     expect(screen.queryByText('10')).not.toBeInTheDocument();
   });
+
+  it('passes null data into stats card when data prop is null', () => {
+    const { container } = render(
+      <ProjectWorkloadsStatsCard
+        projectName={'test-project'}
+        totalWorkloads={0}
+        data={null as any}
+      />,
+    );
+    expect(container).toBeTruthy();
+    expect(screen.getByText('test-project')).toBeInTheDocument();
+  });
 });

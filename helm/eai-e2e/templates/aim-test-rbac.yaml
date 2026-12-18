@@ -18,10 +18,16 @@ metadata:
   labels:
     {{- include "eai-e2e.labels" . | nindent 4 }}
 rules:
-  # kubectl apply reads the current object, then creates or patches it.
+  # kubectl apply reads the current object, then creates or patches it. The AIM deploy wait
+  # also lists them to judge whether the AIM's model download can still complete.
   - apiGroups: ["aim.eai.amd.com"]
     resources: ["aimartifacts"]
-    verbs: ["get", "create", "patch"]
+    verbs: ["get", "list", "create", "patch"]
+  # The AIM deploy wait lists the namespace's model caches to find the one the AIM consumes and
+  # stop early when its download has failed. Read-only.
+  - apiGroups: ["aim.eai.amd.com"]
+    resources: ["aimprofilecaches"]
+    verbs: ["list"]
   # Model suites resolve profiles with `kubectl get aimprofiles -l ...`, which lists.
   - apiGroups: ["aim.eai.amd.com"]
     resources: ["aimprofiles"]
@@ -32,6 +38,17 @@ rules:
   - apiGroups: ["aim.eai.amd.com"]
     resources: ["aimclustermodels"]
     verbs: ["get", "list"]
+  # The HardwareRequirements modifier counts Ready CPU AIM profiles once at run start to decide
+  # whether CPU-serving tests apply. AIMClusterProfile is cluster-scoped; read-only.
+  - apiGroups: ["aim.eai.amd.com"]
+    resources: ["aimclusterprofiles"]
+    verbs: ["get", "list"]
+  # The third-party access control suite reads whether the install publishes workspaces and
+  # models outside the cluster from the cluster AIM runtime config, by name, to skip itself on
+  # installs that do. AIMClusterRuntimeConfig is cluster-scoped; read-only, get only.
+  - apiGroups: ["aim.eai.amd.com"]
+    resources: ["aimclusterruntimeconfigs"]
+    verbs: ["get"]
   # Model suites author AIMModel CRs with kubectl apply (get+create+patch), and the
   # custom-model copy suite deletes the source model afterwards. The precision suite also
   # lists them by source-type label, to confirm the project really is empty before the next
@@ -57,6 +74,43 @@ rules:
   - apiGroups: ["aigateway.envoyproxy.io"]
     resources: ["aigatewayroutes"]
     verbs: ["list"]
+  # The preemption suites size their cluster fill from the quota Kueue will actually admit: a
+  # project's ClusterQueue quota plus what it may borrow from its cohort. Neither number is
+  # exposed by the AIRM API — /clusters reports physical GPU capacity, which is a different
+  # quantity. ClusterQueue is cluster-scoped, so the read belongs on the ClusterRole; both are
+  # read-only.
+  - apiGroups: ["kueue.x-k8s.io"]
+    resources: ["clusterqueues"]
+    verbs: ["list"]
+  # Resolving which ClusterQueue admits a project's workloads: the namespace's LocalQueues are
+  # listed and the one AIRM named for the project selected, falling back to a sole queue. Listing
+  # rather than fetching <namespace> by name, because a namespace whose only queue carries another
+  # name is still unambiguous and a get would fail there with NotFound.
+  # LocalQueue is namespaced, so a Role would do; it is here because the test identity needs the
+  # read in whichever project namespace a suite creates, which is not known when this is rendered.
+  # Read-only.
+  - apiGroups: ["kueue.x-k8s.io"]
+    resources: ["localqueues"]
+    verbs: ["list"]
+  # The HardwareRequirements modifier decides which tests the cluster can run from its nodes'
+  # allocatable GPUs and product-name labels (`kubectl get nodes`), once at run start. Node is
+  # cluster-scoped, so the read belongs on the ClusterRole; without it an overridden or
+  # passthrough identity aborts every suite with Forbidden before a test is selected. Read-only.
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["list"]
+  # The preemption retry waits until Kueue has dropped the Workload of a challenger it deleted, so
+  # a stale quota reservation is not read as saturation. Workload is namespaced; it is here for the
+  # same reason as localqueues. Read-only.
+  - apiGroups: ["kueue.x-k8s.io"]
+    resources: ["workloads"]
+    verbs: ["list"]
+  # The cluster-access suite asks the API server what the AIWB API's ServiceAccount may do outside
+  # and inside projects. A review returns only the authorizer's decision; unlike impersonation it
+  # does not let the test identity act as that account. SubjectAccessReview is cluster-scoped.
+  - apiGroups: ["authorization.k8s.io"]
+    resources: ["subjectaccessreviews"]
+    verbs: ["create"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -77,3 +131,175 @@ subjects:
   - kind: User
     name: {{ printf "oidc:%s" (include "eai-e2e.username" .) | quote }}
     apiGroup: rbac.authorization.k8s.io
+{{- if .Values.disruptiveTests.enabled }}
+---
+# Namespaced grants for the startup-dependency-resilience suite
+# (apps/api/airm/specs/airm/startup_dependency_resilience.robot), which takes the identity
+# provider out of reach, restarts the API into that outage and watches it recover.
+#
+# OFF BY DEFAULT, and deliberately so: patching the Keycloak Service's selector makes
+# authentication unavailable for the whole cluster until it is put back. That is acceptable on
+# a cluster a run owns and nowhere else, so it is granted only where the matching suite is also
+# enabled (--variable ALLOW_DISRUPTIVE_TESTS:true). The two switches are meant to be set
+# together; enabling the suite without this one produces a Forbidden on the first patch.
+#
+# Namespaced Roles rather than ClusterRole rules: the suite names exactly two namespaces, and
+# the identity must not gain these verbs in any other. A `services: patch` that reached every
+# namespace would let a test break any service on the cluster.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  # Named for the side it grants, not for the suite: when identityProviderNamespace and
+  # apiNamespace are the same namespace — a single-namespace dev cluster — two objects called
+  # `e2e-dependency-outage` would collide, and `kubectl apply` would silently keep whichever
+  # landed last. The API side's pod grants would then quietly replace the Service grants, and
+  # the suite would fail its first patch with a Forbidden that points at nothing.
+  name: e2e-dependency-outage-provider
+  namespace: {{ .Values.disruptiveTests.identityProviderNamespace | quote }}
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+    e2e.silogen.ai/disruptive-grant: "true"
+rules:
+  # Read the Service's selector before narrowing it, and put the original back afterwards.
+  # `get` is not optional alongside `patch`: the suite refuses to run unless it has captured
+  # the exact selector to restore, so that a failed run cannot leave the cluster cut off.
+  #
+  # resourceNames confines this to the one Service the suite names. Without it the grant
+  # covers every Service in the namespace, which on a shared-namespace cluster is a much
+  # larger privilege than the suite asks for. resourceNames cannot restrict `list`/`watch`,
+  # but the suite needs neither on services, so nothing is lost here.
+  - apiGroups: [""]
+    resources: ["services"]
+    resourceNames: [{{ .Values.disruptiveTests.identityProviderService | quote }}]
+    verbs: ["get", "patch"]
+  # Confirm the cut actually took effect, and that the restore repopulated it. Read-only, and
+  # the only way to observe routing rather than assume it: a patch that was accepted but did
+  # not empty the endpoints would otherwise look like a successful outage. `list` only — the
+  # suite reads slices by label selector, never by name, and list already returns the whole
+  # objects.
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: e2e-dependency-outage-provider
+  namespace: {{ .Values.disruptiveTests.identityProviderNamespace | quote }}
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+    e2e.silogen.ai/disruptive-grant: "true"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: e2e-dependency-outage-provider
+subjects:
+  # Both spellings, for the same reason as the ClusterRoleBinding above: the cluster applies an
+  # 'oidc:' prefix, and the prefix was previously 'oidc'.
+  - kind: User
+    name: {{ printf "oidc%s" (include "eai-e2e.username" .) | quote }}
+    apiGroup: rbac.authorization.k8s.io
+  - kind: User
+    name: {{ printf "oidc:%s" (include "eai-e2e.username" .) | quote }}
+    apiGroup: rbac.authorization.k8s.io
+---
+# The API side of the same suite: restart the API into the outage and watch one named pod.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: e2e-dependency-outage-api
+  namespace: {{ .Values.disruptiveTests.apiNamespace | quote }}
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+    e2e.silogen.ai/disruptive-grant: "true"
+rules:
+  # The Deployment is read only for its selector, which is how its pods are found. No write
+  # verb: the suite deletes pods and lets the ReplicaSet replace them precisely so it never
+  # edits the workload and never leaves it altered.
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get"]
+  # list to find the pods before and after, get to read the named replacement's container
+  # state and restart count, delete to restart the API into the outage.
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "delete"]
+  # The suite waits for the API's own retry message before restoring the dependency. Without
+  # this read it cannot establish that a startup attempt was made and failed, and the scenario
+  # degrades into one that passes against an API that never contacted the dependency at all.
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: e2e-dependency-outage-api
+  namespace: {{ .Values.disruptiveTests.apiNamespace | quote }}
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+    e2e.silogen.ai/disruptive-grant: "true"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: e2e-dependency-outage-api
+subjects:
+  - kind: User
+    name: {{ printf "oidc%s" (include "eai-e2e.username" .) | quote }}
+    apiGroup: rbac.authorization.k8s.io
+  - kind: User
+    name: {{ printf "oidc:%s" (include "eai-e2e.username" .) | quote }}
+    apiGroup: rbac.authorization.k8s.io
+---
+# The AIWB API's fresh-pod startup scenario: replace its pod and watch the replacement. A
+# separate name from the AIRM grant above so the two cannot collide when both APIs share a namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: e2e-startup-aiwb-api
+  namespace: {{ .Values.disruptiveTests.aiwbApiNamespace | quote }}
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+    e2e.silogen.ai/disruptive-grant: "true"
+rules:
+  # The Deployment is read only for its selector, which is how its pods are found. No write
+  # verb: the suite deletes pods and lets the ReplicaSet replace them precisely so it never
+  # edits the workload and never leaves it altered.
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get"]
+  # list to find the pods before and after, get to read the named replacement's container
+  # state and restart count, delete to restart the API into the outage.
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "delete"]
+  # The scenario asserts the replacement pod's log shows no package download at boot.
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+  # Observe that the Service routes to the replacement, not merely that its pod is running.
+  # Read-only, by label selector, so list is the only verb needed.
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: e2e-startup-aiwb-api
+  namespace: {{ .Values.disruptiveTests.aiwbApiNamespace | quote }}
+  labels:
+    {{- include "eai-e2e.labels" . | nindent 4 }}
+    e2e.silogen.ai/disruptive-grant: "true"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: e2e-startup-aiwb-api
+subjects:
+  - kind: User
+    name: {{ printf "oidc%s" (include "eai-e2e.username" .) | quote }}
+    apiGroup: rbac.authorization.k8s.io
+  - kind: User
+    name: {{ printf "oidc:%s" (include "eai-e2e.username" .) | quote }}
+    apiGroup: rbac.authorization.k8s.io
+{{- end }}

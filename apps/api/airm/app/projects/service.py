@@ -8,6 +8,7 @@ from uuid import UUID
 
 from keycloak import KeycloakAdmin
 from loguru import logger
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api_common.exceptions import ConflictException, NotFoundException, UnhealthyException, ValidationException
@@ -391,6 +392,17 @@ async def update_project_status_from_components(
         Database exceptions propagate to router layer for transaction handling.
         Keycloak failures are handled by delete_project_if_components_deleted with compensation logic.
     """
+
+    # The caller loaded the project before this message was processed. A delete request that committed in
+    # between has already set DELETING, and writing a status derived from the stale row would silently undo
+    # it, so the project would never be removed once its namespace reports Deleted. Locking the row also makes
+    # a delete that commits afterwards wait for this write instead of racing it.
+    await session.execute(
+        select(Project)
+        .where(Project.id == project.id)
+        .with_for_update(of=Project)
+        .execution_options(populate_existing=True)
+    )
 
     namespace = await get_namespace_by_project_and_cluster(session, project.id, project.cluster_id)
 

@@ -9,6 +9,7 @@ import (
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
@@ -60,12 +61,24 @@ func RemoveFinalizer(
 
 // AddFinalizerIfNeeded adds a finalizer to an object read from the API when needed.
 // The object must carry a resourceVersion so stale-cache writes fail with a conflict.
+// It adds nothing when the object's namespace is already terminating: the grant bindings
+// that allow the finalizer to be removed are released during that teardown.
 func AddFinalizerIfNeeded(
 	ctx context.Context,
 	c client.Client,
 	obj client.Object,
 	finalizer string,
 ) error {
+	if nsName := obj.GetNamespace(); nsName != "" {
+		ns := &corev1.Namespace{}
+		err := c.Get(ctx, client.ObjectKey{Name: nsName}, ns)
+		if err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+		if err == nil && !ns.DeletionTimestamp.IsZero() {
+			return nil
+		}
+	}
 	if !controllerutil.ContainsFinalizer(obj, finalizer) {
 		// deep copy the object to avoid modifying the original object
 		// use a patch (instead of Update) so we only modify the finalizers field

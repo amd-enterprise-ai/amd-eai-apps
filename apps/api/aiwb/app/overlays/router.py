@@ -75,7 +75,7 @@ async def create_overlay_endpoint(
         description="Optional path of the chart file this overlay is registered from, relative to the chart.",
         examples=["overrides/models/meta-llama_Llama-3.1-8B.yaml"],
     ),
-    session: Session = Depends(get_session),
+    session: Session = Depends(get_session, scope="function"),
     creator: str = Depends(get_user_email),
 ) -> OverlayResponse:
     overlay_data = await parse_overlay_file(overlay_file)
@@ -140,7 +140,7 @@ async def update_overlay_endpoint(
         description="Optional path of the chart file this overlay is registered from, relative to the chart.",
         examples=["overrides/models/meta-llama_Llama-3.1-8B.yaml"],
     ),
-    session: Session = Depends(get_session),
+    session: Session = Depends(get_session, scope="function"),
     updater: str = Depends(get_user_email),
 ) -> OverlayResponse:
     overlay_data = None
@@ -186,7 +186,7 @@ async def update_overlay_endpoint(
 )
 async def list_overlays_endpoint(
     query: QueryParam[OverlayListQuery],
-    session: Session = Depends(get_session),
+    session: Session = Depends(get_session, scope="function"),
 ) -> ListResponse[OverlayResponse]:
     """
     List all model overlays.
@@ -213,7 +213,7 @@ async def list_overlays_endpoint(
 )
 async def get_overlay_endpoint(
     overlay_id: UUID,
-    session: Session = Depends(get_session),
+    session: Session = Depends(get_session, scope="function"),
 ) -> OverlayResponse:
     overlay = await get_overlay_by_id(session, overlay_id)
     return overlay
@@ -240,6 +240,6 @@ async def get_overlay_endpoint(
 async def delete_overlay_endpoint(
     overlay_id: UUID,
     _: None = Depends(ensure_platform_administrator),
-    session: Session = Depends(get_session),
+    session: Session = Depends(get_session, scope="function"),
 ) -> None:
     await delete_overlay_by_id_service(session, overlay_id)

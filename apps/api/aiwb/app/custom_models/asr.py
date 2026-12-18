@@ -19,7 +19,14 @@ from copy import deepcopy
 from typing import Any
 
 from ..cluster.utils import parse_container_image_repository_and_tag
-from .constants import AUDIO_CAPABLE_BASE_REPOSITORIES
+from ..inference.enums import InferenceCapability
+from .constants import (
+    AUDIO_CAPABLE_BASE_REPOSITORIES,
+    AUDIO_CAPABLE_BASE_REPOSITORY_PATTERN,
+    CAPABILITY_ANNOTATION,
+    SOURCE_TAGS_ANNOTATION,
+)
+from .utils import parse_source_tags
 
 # Source tags that mark a model as speech-to-text, verified against the
 # HuggingFace Hub for every model in the STT support matrix:
@@ -57,12 +64,6 @@ ASR_SOURCE_TAGS = frozenset(
     }
 )
 
-# Identity axes worth carrying over from the base profiles being derived from.
-# Leaving one unset is safe — the derivation selector stays broad and each copy
-# keeps its source profile's value — so these are only stamped when the base
-# profiles agree. `precision` additionally decides the vLLM dtype below.
-ASR_IDENTITY_AXES = ("precision", "metric", "type")
-
 # Engine args that hold for any ASR model on any accelerator. The benchmarked
 # Whisper profiles in aim-build disagree on everything else — the Radeon profile
 # sets gpu-memory-utilization / tensor-parallel-size, the EPYC one sets
@@ -90,11 +91,37 @@ def is_asr_source(tags: list[str] | None) -> bool:
     return any(tag.strip().lower() in ASR_SOURCE_TAGS for tag in tags)
 
 
+def onboard_capability(tags: list[str] | None) -> InferenceCapability:
+    """The capability onboarding gives a source, by the same rule that picks its runtime."""
+    return InferenceCapability.TRANSCRIPTION if is_asr_source(tags) else InferenceCapability.CHAT
+
+
+def stored_capability(annotations: dict[str, str]) -> InferenceCapability | None:
+    """The capability recorded on a custom model, or None when it has no valid one."""
+    try:
+        return InferenceCapability(annotations.get(CAPABILITY_ANNOTATION, ""))
+    except ValueError:
+        return None
+
+
+def recorded_capability(annotations: dict[str, str]) -> InferenceCapability:
+    """The capability a custom model was onboarded with.
+
+    Models onboarded before the capability was recorded fall back to classifying
+    their source tags, which is how they were classified until then.
+    """
+    stored = stored_capability(annotations)
+    if stored is not None:
+        return stored
+    return onboard_capability(parse_source_tags(annotations.get(SOURCE_TAGS_ANNOTATION)))
+
+
 def is_audio_capable_base_image(image_ref: str | None) -> bool:
     """Return True when the base image's repository ships the ASR audio runtime.
 
-    Unparseable references are not audio-capable: an image we cannot identify
-    must not be assumed to carry librosa / soundfile / ffmpeg.
+    The repository name either follows the audio base naming pattern or is one an
+    install configured. Unparseable references are not audio-capable: an image we
+    cannot identify must not be assumed to carry librosa / soundfile / ffmpeg.
     """
     if not image_ref:
         return False
@@ -102,7 +129,8 @@ def is_audio_capable_base_image(image_ref: str | None) -> bool:
         repository, _ = parse_container_image_repository_and_tag(image_ref)
     except ValueError:
         return False
-    return repository.rsplit("/", 1)[-1].strip().lower() in AUDIO_CAPABLE_BASE_REPOSITORIES
+    name = repository.rsplit("/", 1)[-1].strip().lower()
+    return name in AUDIO_CAPABLE_BASE_REPOSITORIES or bool(AUDIO_CAPABLE_BASE_REPOSITORY_PATTERN.fullmatch(name))
 
 
 def asr_engine_args(precision: Any = None) -> dict[str, Any]:
@@ -116,22 +144,21 @@ def asr_engine_args(precision: Any = None) -> dict[str, Any]:
 
 def apply_asr_preset(
     custom_profile: dict[str, Any] | None,
-    axis_defaults: dict[str, Any] | None = None,
+    base_precision: str | None = None,
 ) -> dict[str, Any]:
-    """Overlay the caller's ``customProfile`` on top of the ASR runtime preset.
+    """Overlay the caller's ``customProfile`` on top of the ASR runtime engine args.
 
-    Identity axes are filled from ``axis_defaults`` only where the caller left
-    them unset, and engine args merge key-by-key with caller precedence, so an
-    explicitly tuned value is never replaced. ``dtype`` follows whichever
-    precision survives that merge.
+    Engine args merge key-by-key with caller precedence, so an explicitly tuned
+    value is never replaced. The vLLM ``dtype`` follows ``base_precision``, the one
+    precision every base profile the model derives from shares: overrides apply to
+    each derived profile, so a dtype from any other precision (including the
+    caller's) would contradict the profile it runs in. Without one, vLLM chooses.
+    No identity axis is added: the derived profiles take precision, metric and type
+    from those base profiles, and the AIMModel overrides schema has no such fields.
     """
     merged: dict[str, Any] = dict(custom_profile) if custom_profile else {}
 
-    for axis, value in (axis_defaults or {}).items():
-        if value is not None:
-            merged.setdefault(axis, value)
-
-    preset_args = asr_engine_args(merged.get("precision"))
+    preset_args = asr_engine_args(base_precision)
     caller_args = merged.get("engineArgs")
     if caller_args is None:
         merged["engineArgs"] = preset_args

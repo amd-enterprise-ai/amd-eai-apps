@@ -28,6 +28,7 @@ Resource            resources/deployment.resource
 Resource            aiwb_common.resource
 Library             BuiltIn
 Library             RequestsLibrary
+Library             ApiKeyAssertions
 Library             Collections
 Library             String
 Library             DateTime
@@ -114,19 +115,46 @@ Api keys are listed for the project
     ${response}=    api_keys_api.List api keys    ${project}
     VAR    ${TEST_RESPONSE}    ${response}    scope=TEST
 
+Usage metrics are requested for the api key
+    [Documentation]    BDD wrapper: Ask for the key's usage over a window that opens before the
+    ...    key existed and closes now — the window the API key details page requests.
+    ${project}=    Get Project Namespace
+    ${end}=    Get Current Date    time_zone=UTC    result_format=%Y-%m-%dT%H:%M:%SZ
+    ${start}=    Get Current Date    time_zone=UTC    increment=-1 hour    result_format=%Y-%m-%dT%H:%M:%SZ
+    ${response}=    api_keys_api.Get api key metrics
+    ...    ${TEST_API_KEY}[id]    ${project}    ${start}    ${end}    expected_status=any
+    VAR    ${TEST_RESPONSE}    ${response}    scope=TEST
+
 # Assertion Keywords
 Api key should be created successfully
     [Documentation]    Verifies that API key was created successfully
     Should be equal as integers    ${TEST_RESPONSE.status_code}    200
+    ...    msg=API key creation failed with ${TEST_RESPONSE.status_code}: ${TEST_RESPONSE.text}
     ${key_info}=    Set variable    ${TEST_RESPONSE.json()}
     # AIWB API returns: id, fullKey, truncatedKey, namespace, etc.
     Should contain    ${key_info}    id
     Should contain    ${key_info}    fullKey
 
+Usage metrics should be reported for the api key
+    [Documentation]    Verifies the usage window comes back whole.
+    ...
+    ...    Runs against the real metric store, so a query the store rejects surfaces here.
+    ...    Only the shape is asserted. How much usage the window reports depends on when the
+    ...    collector last scraped the gateway, so the amounts can't be pinned from E2E.
+    Should be equal as integers    ${TEST_RESPONSE.status_code}    200
+    ...    msg=Usage metrics request failed with ${TEST_RESPONSE.status_code}: ${TEST_RESPONSE.text}
+    VAR    ${metrics}    ${TEST_RESPONSE.json()}
+    Should contain    ${metrics}    stats
+    VAR    ${stats}    ${metrics}[stats]
+    FOR    ${stat}    IN    totalRequests    successfulRequests    failedRequests    totalTokens
+        Should contain    ${stats}    ${stat}
+    END
+
 Key assignment should succeed
     [Documentation]    Verifies that key assignment was successful
     ...    AIWB API returns the updated API key object with group bindings
     Should be equal as integers    ${TEST_RESPONSE.status_code}    200
+    ...    msg=Binding the API key to the model failed with ${TEST_RESPONSE.status_code}: ${TEST_RESPONSE.text}
     ${response_data}=    Set variable    ${TEST_RESPONSE.json()}
     # AIWB API returns the updated API key object, not a success wrapper
     Should contain    ${response_data}    id
@@ -198,18 +226,10 @@ Api key should be created with expiration time
     [Documentation]    Verifies API key has expiration time set (AIWB API)
     Should be equal as integers    ${TEST_RESPONSE.status_code}    200
     ${key_info}=    Set variable    ${TEST_RESPONSE.json()}
-    # AIWB API returns expiresAt field
-    Should contain    ${key_info}    expiresAt
-    Should not be empty    ${key_info}[expiresAt]
-    # Verify expiresAt is a valid, parseable date
-    ${expires}=    Convert date    ${key_info}[expiresAt]    result_format=epoch
-    Should be true    ${expires} > 0
-    ...    expiresAt should be a valid date
-    # Known limitation: AIWB API currently sets expiresAt ≈ createdAt regardless of TTL.
-    # The TTL value is passed to Vault but not reflected in the API response's expiresAt field.
-    # TODO: Once the API correctly computes expiresAt = createdAt + TTL, add:
-    #     ${now}=    Get current date    result_format=epoch
-    #     Should be true    ${expires} > ${now}    Expiration time should be in the future
+    # The edit view reads the key back, so check the details response as well as the creation one.
+    ${project}=    Get Project Namespace
+    ${response}=    api_keys_api.Get api key    ${key_info}[id]    project=${project}    expected_status=200
+    Api Key Expiry Should Reflect Its TTL    ${key_info}    ${response.json()}
 
 Api key should show no active mappings
     [Documentation]    Verifies API key shows no active mappings via AIWB API

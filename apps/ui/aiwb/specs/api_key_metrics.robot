@@ -38,6 +38,19 @@ API key metrics page loads with expected elements
     And stat cards should be visible on metrics page
     And chart sections should be visible on metrics page
 
+API key metrics reports linked deployments it cannot read instead of none
+    [Documentation]    When the gateway sheds load, the metrics page must say the key's linked
+    ...                deployments could not be loaded rather than report that it has none.
+    [Tags]    ui    api-keys    metrics    errors    smoke
+
+    Given a ready project with user access exists
+    And an API key exists for the project
+    And the project's deployments cannot be read
+    And user is logged in
+    And project "${TEST_PROJECT}[name]" is selected
+    When user is on API key metrics page
+    Then linked deployments should be reported as unavailable
+
 Changing time range updates the selected tab
     [Documentation]    Verify that clicking the 7-day tab on the metrics page changes the
     ...                active selection in the time range selector.

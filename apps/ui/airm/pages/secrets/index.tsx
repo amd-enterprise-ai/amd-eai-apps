@@ -14,10 +14,6 @@ import { getStorages } from '@/services/server';
 
 import { DEFAULT_REFETCH_INTERVAL_FOR_PENDING_DATA } from '@amdenterpriseai/utils/app';
 import { doesStorageDataNeedToBeRefreshed } from '@/utils/storages';
-import {
-  DOCS_RESOURCE_MANAGER_BASE,
-  WithDocumentationLink,
-} from '@amdenterpriseai/utils/app';
 import { authOptions } from '@amdenterpriseai/utils/server';
 import {
   doesSecretDataNeedToBeRefreshed,
@@ -57,11 +53,7 @@ interface Props {
   storages: StoragesResponse;
 }
 
-const SecretsPage: React.FC<Props> & WithDocumentationLink = ({
-  projects,
-  secrets,
-  storages,
-}) => {
+const SecretsPage: React.FC<Props> = ({ projects, secrets, storages }) => {
   const { t } = useTranslation('secrets');
 
   // Additional modals for Resource Manager
@@ -219,7 +211,7 @@ const SecretsPage: React.FC<Props> & WithDocumentationLink = ({
     () =>
       projects
         .filter((project) => project.status !== ProjectStatus.READY)
-        .map((project) => project.id) ?? [],
+        .map((project) => project.id),
     [projects],
   );
 
@@ -287,8 +279,6 @@ const SecretsPage: React.FC<Props> & WithDocumentationLink = ({
     </div>
   );
 };
-
-SecretsPage.documentationLink = `${DOCS_RESOURCE_MANAGER_BASE}/secrets/overview.html`;
 
 export default SecretsPage;
 

@@ -18,6 +18,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/dynamic"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -163,6 +164,11 @@ func ParseDeleteWorkloadMessage(msg *messaging.RawMessage) (DeleteWorkloadMessag
 	}
 	if _, err := uuid.Parse(deleteMsg.WorkloadID); err != nil {
 		return DeleteWorkloadMessage{}, fmt.Errorf("invalid workload_id: %w", err)
+	}
+	if deleteMsg.Namespace != "" {
+		if errs := validation.IsDNS1123Label(deleteMsg.Namespace); len(errs) > 0 {
+			return DeleteWorkloadMessage{}, fmt.Errorf("invalid namespace %q: %s", deleteMsg.Namespace, strings.Join(errs, "; "))
+		}
 	}
 	return deleteMsg, nil
 }

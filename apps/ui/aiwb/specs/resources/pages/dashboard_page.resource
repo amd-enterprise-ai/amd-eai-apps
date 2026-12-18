@@ -16,8 +16,8 @@ ${OVERVIEW_HEADING_SELECTOR}            h3:text-is("Overview")
 ${WORKLOADS_HEADING_SELECTOR}           h3:text-is("Workloads")
 ${WORKLOADS_STATS_TITLE_SELECTOR}       text="Workloads in project"
 ${TOTAL_WORKLOADS_SELECTOR}             text="total workloads"
-${GPU_DEVICE_USAGE_SELECTOR}            text="GPU Device Usage"
-${GPU_VRAM_USAGE_SELECTOR}              text="GPU VRAM Usage"
+${GPU_DEVICE_USAGE_SELECTOR}            text="GPU device usage"
+${GPU_VRAM_USAGE_SELECTOR}              text="GPU VRAM usage"
 ${TIME_RANGE_TABLIST_SELECTOR}          [role="tablist"]
 ${WORKLOADS_GRID_SELECTOR}              [role="grid"]
 ${PROJECT_SELECTOR_BUTTON}              [data-testid="project-select"]

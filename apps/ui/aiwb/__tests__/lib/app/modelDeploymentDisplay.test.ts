@@ -122,6 +122,16 @@ describe('resolveModelDeploymentName', () => {
     expect(result).toBe('meta-llama/Llama-3.1-8B-Instruct (0.11.0)');
   });
 
+  it('keeps the version when the display name is only the canonical model name', () => {
+    const result = resolveModelDeploymentName({
+      displayName: 'openai/gpt-oss-20b',
+      resourceName: 'wb-aim-4e6428d0',
+      canonicalName: 'openai/gpt-oss-20b',
+      imageVersion: '0.11.1',
+    });
+    expect(result).toBe('openai/gpt-oss-20b (0.11.1)');
+  });
+
   it('falls back to canonical name without version when version is absent', () => {
     const result = resolveModelDeploymentName({
       displayName: 'svc-llama-8b',

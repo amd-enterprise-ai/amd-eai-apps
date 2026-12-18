@@ -27,7 +27,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** PSF-2.0
 **Copyright:** J. Nick Koston
 
-### aiohttp 3.14.3
+### aiohttp 3.14.5
 
 **License:** Apache-2.0 AND MIT
 **Copyright:** See project repository
@@ -52,7 +52,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** Adrian Garcia Badaracco, Samuel Colvin, Zac Hatfield-Dodds
 
-### anyio 4.15.1
+### anyio 4.16.0
 
 **License:** MIT
 **Copyright:** Alex Grönholm
@@ -92,7 +92,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** Jeff Quast, Erik Rose, Avram Lubkin
 
-### certifi 2026.1.4
+### certifi 2026.10.23
 
 **License:** MPL-2.0
 **Copyright:** Kenneth Reitz
@@ -152,7 +152,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** Apache-2.0
 **Copyright:** Brian Curtin
 
-### distlib 0.4.0
+### distlib 0.4.4
 
 **License:** PSF-2.0
 **Copyright:** Vinay Sajip
@@ -187,7 +187,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** Tadata Inc.
 
-### filelock 3.32.6
+### filelock 4.2.10
 
 **License:** MIT
 **Copyright:** Bernát Gábor and contributors
@@ -202,7 +202,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** Apache-2.0
 **Copyright:** Nikolay Kim and Andrew Svetlov
 
-### fsspec 2026.4.0
+### fsspec 2026.9.0
 
 **License:** BSD-3-Clause
 **Copyright:** Martin Durant
@@ -212,7 +212,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** BSD-3-Clause
 **Copyright:** Sebastian Thiel
 
-### GitPython 3.1.62
+### GitPython 3.2.1
 
 **License:** BSD-3-Clause
 **Copyright:** Sebastian Thiel, Michael Trier
@@ -242,7 +242,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** BSD-3-Clause
 **Copyright:** Tom Christie
 
-### httpcore2 2.12.0
+### httpcore2 2.16.0
 
 **License:** BSD-3-Clause
 **Copyright:** Tom Christie
@@ -262,7 +262,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** Florimond Manca
 
-### httpx2 2.12.0
+### httpx2 2.16.0
 
 **License:** BSD-3-Clause
 **Copyright:** Tom Christie
@@ -277,7 +277,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** Chris Kuehl
 
-### idna 3.19
+### idna 3.20
 
 **License:** BSD-3-Clause
 **Copyright:** Kim Davies
@@ -342,7 +342,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** PSF-2.0
 **Copyright:** John D. Hunter, Michael Droettboom
 
-### mcp 1.28.1
+### mcp 1.30.0
 
 **License:** MIT
 **Copyright:** Anthropic, PBC.
@@ -357,7 +357,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** Apache-2.0
 **Copyright:** MinIO, Inc.
 
-### multidict 6.7.1
+### multidict 6.9.1
 
 **License:** Apache-2.0
 **Copyright:** Andrew Svetlov
@@ -372,14 +372,14 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** BSD-3-Clause
 **Copyright:** Travis E. Oliphant et al.
 
-### oauthlib 3.3.1
+### oauthlib 4.0.1
 
 **License:** BSD-3-Clause
 **Copyright:** The OAuthlib Community
 
-### packaging 25.0
+### packaging 26.3
 
-**License:** Apache-2.0 AND BSD-3-Clause
+**License:** Apache-2.0 OR BSD-2-Clause
 **Copyright:** Donald Stufft
 
 ### pamqp 3.3.0
@@ -397,7 +397,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** BSD-3-Clause
 **Copyright:** Tony Garnock-Jones, Gavin M. Roy, Pivotal Software, Inc and others.
 
-### pillow 12.3.0
+### pillow 13.0.0
 
 **License:** MIT
 **Copyright:** Jeffrey 'Alex' Clark
@@ -472,7 +472,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** BSD-2-Clause
 **Copyright:** Georg Brandl
 
-### PyJWT 2.14.0
+### PyJWT 2.15.1
 
 **License:** MIT
 **Copyright:** Jose Padilla
@@ -527,7 +527,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** Apache-2.0 AND BSD-3-Clause
 **Copyright:** Gustavo Niemeyer
 
-### python-discovery 1.2.0
+### python-discovery 1.9.5
 
 **License:** MIT
 **Copyright:** See project repository
@@ -652,7 +652,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** BSD-3-Clause
 **Copyright:** sysid
 
-### starlette 1.6.0
+### starlette 1.10.0
 
 **License:** BSD-3-Clause
 **Copyright:** Tom Christie
@@ -677,7 +677,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MPL-2.0 AND MIT
 **Copyright:** noamraph
 
-### truststore 0.10.4
+### truststore 0.10.5
 
 **License:** MIT
 **Copyright:** Seth Michael Larson, David Glick
@@ -722,7 +722,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** Lennart Regebro
 
-### urllib3 2.7.0
+### urllib3 2.8.0
 
 **License:** MIT
 **Copyright:** Andrey Petrov
@@ -737,7 +737,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** Apache-2.0 AND MIT
 **Copyright:** Yury Selivanov
 
-### virtualenv 21.2.0
+### virtualenv 21.15.6
 
 **License:** MIT
 **Copyright:** The virtualenv developers
@@ -767,7 +767,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** Tom Ritchford
 
-### yarl 1.22.0
+### yarl 1.25.1
 
 **License:** Apache-2.0
 **Copyright:** Andrew Svetlov
@@ -782,7 +782,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** TJ Holowaychuk
 
-### @adobe/react-spectrum 3.47.1
+### @adobe/react-spectrum 3.47.5
 
 **License:** Apache-2.0
 **Copyright:** Adobe
@@ -807,7 +807,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** asamuzaK
 
-### @babel/code-frame 7.28.6
+### @babel/code-frame 7.29.7
 
 **License:** MIT
 **Copyright:** The Babel Team
@@ -822,7 +822,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** The Babel Team
 
-### @babel/generator 7.28.6
+### @babel/generator 7.29.13
 
 **License:** MIT
 **Copyright:** The Babel Team
@@ -850,9 +850,9 @@ This software incorporates code or materials from third parties. AMD makes certa
 ### @babel/helper-define-polyfill-provider 0.6.5
 
 **License:** MIT
-**Copyright:** present Nicolò Ribaudo and other contributors
+**Copyright:** Nicolò Ribaudo and other contributors
 
-### @babel/helper-globals 7.28.0
+### @babel/helper-globals 7.29.7
 
 **License:** MIT
 **Copyright:** The Babel Team
@@ -862,12 +862,12 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** The Babel Team
 
-### @babel/helper-module-imports 7.28.6
+### @babel/helper-module-imports 7.29.7
 
 **License:** MIT
 **Copyright:** The Babel Team
 
-### @babel/helper-module-transforms 7.28.6
+### @babel/helper-module-transforms 7.29.13
 
 **License:** MIT
 **Copyright:** The Babel Team
@@ -877,7 +877,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** The Babel Team
 
-### @babel/helper-plugin-utils 7.28.6
+### @babel/helper-plugin-utils 7.29.7
 
 **License:** MIT
 **Copyright:** The Babel Team
@@ -897,12 +897,12 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** The Babel Team
 
-### @babel/helper-string-parser 7.27.1
+### @babel/helper-string-parser 7.29.13
 
 **License:** MIT
 **Copyright:** The Babel Team
 
-### @babel/helper-validator-identifier 7.28.5
+### @babel/helper-validator-identifier 7.29.7
 
 **License:** MIT
 **Copyright:** The Babel Team
@@ -922,7 +922,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** The Babel Team
 
-### @babel/parser 7.28.6
+### @babel/parser 7.29.13
 
 **License:** MIT
 **Copyright:** The Babel Team
@@ -1107,7 +1107,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** The Babel Team
 
-### @babel/plugin-transform-modules-systemjs 7.28.5
+### @babel/plugin-transform-modules-systemjs 7.29.8
 
 **License:** MIT
 **Copyright:** The Babel Team
@@ -1297,22 +1297,22 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** The Babel Team
 
-### @babel/runtime 7.28.6
+### @babel/runtime 7.29.7
 
 **License:** MIT
 **Copyright:** The Babel Team
 
-### @babel/template 7.28.6
+### @babel/template 7.29.7
 
 **License:** MIT
 **Copyright:** The Babel Team
 
-### @babel/traverse 7.28.6
+### @babel/traverse 7.29.13
 
 **License:** MIT
 **Copyright:** The Babel Team
 
-### @babel/types 7.28.6
+### @babel/types 7.29.11
 
 **License:** MIT
 **Copyright:** The Babel Team
@@ -1332,10 +1332,10 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT OR Apache-2.0
 **Copyright:** See project repository
 
-### @biomejs/cli-linux-x64-musl 2.5.10
+### @blazediff/core 1.9.1
 
-**License:** MIT OR Apache-2.0
-**Copyright:** See project repository
+**License:** MIT
+**Copyright:** Teimur Gasanov
 
 ### @colors/colors 1.6.0
 
@@ -1422,22 +1422,12 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** Heather Arthur
 
-### @img/sharp-libvips-linux-x64 1.3.3
+### @img/sharp-libvips-linux-x64 1.3.4
 
 **License:** LGPL-3.0-or-later
 **Copyright:** Lovell Fuller
 
-### @img/sharp-libvips-linuxmusl-x64 1.3.3
-
-**License:** LGPL-3.0-or-later
-**Copyright:** Lovell Fuller
-
-### @img/sharp-linux-x64 0.35.4
-
-**License:** Apache-2.0
-**Copyright:** Lovell Fuller
-
-### @img/sharp-linuxmusl-x64 0.35.4
+### @img/sharp-linux-x64 0.35.5
 
 **License:** Apache-2.0
 **Copyright:** Lovell Fuller
@@ -1467,7 +1457,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** Simon Boudrias
 
-### @internationalized/date 3.12.2
+### @internationalized/date 3.12.4
 
 **License:** Apache-2.0
 **Copyright:** Adobe
@@ -1477,12 +1467,12 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** Apache-2.0
 **Copyright:** Adobe
 
-### @internationalized/number 3.6.7
+### @internationalized/number 3.6.8
 
 **License:** Apache-2.0
 **Copyright:** Adobe
 
-### @internationalized/string 3.2.9
+### @internationalized/string 3.2.10
 
 **License:** Apache-2.0
 **Copyright:** Adobe
@@ -1537,17 +1527,12 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** Artem Zakharchenko
 
-### @next/env 16.3.5
+### @next/env 16.4.5
 
 **License:** MIT
 **Copyright:** Next.js Team
 
-### @next/swc-linux-x64-gnu 16.3.5
-
-**License:** MIT
-**Copyright:** Vercel, Inc.
-
-### @next/swc-linux-x64-musl 16.3.5
+### @next/swc-linux-x64-gnu 16.4.5
 
 **License:** MIT
 **Copyright:** Vercel, Inc.
@@ -1677,7 +1662,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** Apache-2.0
 **Copyright:** Adobe
 
-### @react-types/shared 3.35.0
+### @react-types/shared 3.36.1
 
 **License:** Apache-2.0
 **Copyright:** Adobe
@@ -1692,7 +1677,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** Redocly Inc.
 
-### @redocly/openapi-core 1.34.17
+### @redocly/openapi-core 1.34.24
 
 **License:** MIT
 **Copyright:** Roman Hotsiy
@@ -1700,14 +1685,9 @@ This software incorporates code or materials from third parties. AMD makes certa
 ### @rolldown/pluginutils 1.0.0-beta.27
 
 **License:** MIT
-**Copyright:** present VoidZero Inc. & Contributors
+**Copyright:** VoidZero Inc. & Contributors
 
 ### @rollup/rollup-linux-x64-gnu 4.60.1
-
-**License:** MIT
-**Copyright:** Lukas Taegert-Atkinson
-
-### @rollup/rollup-linux-x64-musl 4.60.1
 
 **License:** MIT
 **Copyright:** Lukas Taegert-Atkinson
@@ -1722,12 +1702,12 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** Arnout Kazemier
 
-### @spectrum-icons/ui 3.7.1
+### @spectrum-icons/ui 3.7.2
 
 **License:** Apache-2.0
 **Copyright:** Adobe
 
-### @spectrum-icons/workflow 4.3.1
+### @spectrum-icons/workflow 4.3.2
 
 **License:** Apache-2.0
 **Copyright:** Adobe
@@ -1822,11 +1802,6 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** Apache-2.0 AND MIT
 **Copyright:** 강동윤
 
-### @swc/core-linux-x64-musl 1.15.8
-
-**License:** Apache-2.0 AND MIT
-**Copyright:** 강동윤
-
 ### @swc/counter 0.1.3
 
 **License:** Apache-2.0
@@ -1863,11 +1838,6 @@ This software incorporates code or materials from third parties. AMD makes certa
 **Copyright:** Tailwind Labs, Inc.
 
 ### @tailwindcss/oxide-linux-x64-gnu 4.1.18
-
-**License:** MIT
-**Copyright:** Tailwind Labs, Inc.
-
-### @tailwindcss/oxide-linux-x64-musl 4.1.18
 
 **License:** MIT
 **Copyright:** Tailwind Labs, Inc.
@@ -2122,60 +2092,60 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** Arnaud Barré
 
-### @vitest/browser 4.0.17
+### @vitest/browser 4.1.12
 
 **License:** MIT
-**Copyright:** Present VoidZero Inc. and Vitest contributors
+**Copyright:** VoidZero Inc. and Vitest contributors
 
-### @vitest/coverage-v8 4.0.17
+### @vitest/coverage-v8 4.1.12
 
 **License:** MIT
 **Copyright:** Anthony Fu
 
-### @vitest/expect 4.0.17
+### @vitest/expect 4.1.12
 
 **License:** MIT
-**Copyright:** Present VoidZero Inc. and Vitest contributors
+**Copyright:** VoidZero Inc. and Vitest contributors
 
-### @vitest/mocker 4.0.17
-
-**License:** MIT
-**Copyright:** Present VoidZero Inc. and Vitest contributors
-
-### @vitest/pretty-format 4.0.17
+### @vitest/mocker 4.1.12
 
 **License:** MIT
-**Copyright:** Present VoidZero Inc. and Vitest contributors
+**Copyright:** VoidZero Inc. and Vitest contributors
 
-### @vitest/runner 4.0.17
-
-**License:** MIT
-**Copyright:** Present VoidZero Inc. and Vitest contributors
-
-### @vitest/snapshot 4.0.17
+### @vitest/pretty-format 4.1.12
 
 **License:** MIT
-**Copyright:** Present VoidZero Inc. and Vitest contributors
+**Copyright:** VoidZero Inc. and Vitest contributors
 
-### @vitest/spy 4.0.17
-
-**License:** MIT
-**Copyright:** Present VoidZero Inc. and Vitest contributors
-
-### @vitest/ui 4.0.17
+### @vitest/runner 4.1.12
 
 **License:** MIT
-**Copyright:** Present VoidZero Inc. and Vitest contributors
+**Copyright:** VoidZero Inc. and Vitest contributors
 
-### @vitest/utils 4.0.17
-
-**License:** MIT
-**Copyright:** Present VoidZero Inc. and Vitest contributors
-
-### @xmldom/xmldom 0.9.10
+### @vitest/snapshot 4.1.12
 
 **License:** MIT
-**Copyright:** present Christopher J. Brody and other contributors, as listed in: https://github.com/xmldom/xmldom/graphs/contributors
+**Copyright:** VoidZero Inc. and Vitest contributors
+
+### @vitest/spy 4.1.12
+
+**License:** MIT
+**Copyright:** VoidZero Inc. and Vitest contributors
+
+### @vitest/ui 4.1.12
+
+**License:** MIT
+**Copyright:** VoidZero Inc. and Vitest contributors
+
+### @vitest/utils 4.1.12
+
+**License:** MIT
+**Copyright:** VoidZero Inc. and Vitest contributors
+
+### @xmldom/xmldom 0.9.12
+
+**License:** MIT
+**Copyright:** Christopher J. Brody and other contributors, as listed in: https://github.com/xmldom/xmldom/graphs/contributors
 
 ### accepts 1.3.8
 
@@ -2212,12 +2182,12 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** Brian Woodward
 
-### ansi-regex 5.0.1
+### ansi-regex 6.2.2
 
 **License:** MIT
 **Copyright:** Sindre Sorhus
 
-### ansi-styles 5.2.0
+### ansi-styles 6.2.3
 
 **License:** MIT
 **Copyright:** Sindre Sorhus
@@ -2252,7 +2222,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** Jake Luer
 
-### ast-v8-to-istanbul 0.3.10
+### ast-v8-to-istanbul 1.0.8
 
 **License:** MIT
 **Copyright:** Ari Perkkiö
@@ -2285,17 +2255,17 @@ This software incorporates code or materials from third parties. AMD makes certa
 ### babel-plugin-polyfill-corejs2 0.4.14
 
 **License:** MIT
-**Copyright:** present Nicolò Ribaudo and other contributors
+**Copyright:** Nicolò Ribaudo and other contributors
 
 ### babel-plugin-polyfill-corejs3 0.13.0
 
 **License:** MIT
-**Copyright:** present Nicolò Ribaudo and other contributors
+**Copyright:** Nicolò Ribaudo and other contributors
 
 ### babel-plugin-polyfill-regenerator 0.6.5
 
 **License:** MIT
-**Copyright:** present Nicolò Ribaudo and other contributors
+**Copyright:** Nicolò Ribaudo and other contributors
 
 ### bail 2.0.2
 
@@ -2307,7 +2277,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** Julian Gruber
 
-### baseline-browser-mapping 2.11.23
+### baseline-browser-mapping 2.11.35
 
 **License:** Apache-2.0
 **Copyright:** See project repository
@@ -2332,7 +2302,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** Sindre Sorhus
 
-### brace-expansion 2.1.2
+### brace-expansion 2.1.7
 
 **License:** MIT
 **Copyright:** Julian Gruber
@@ -2342,7 +2312,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** Jon Schlinkert
 
-### browserslist 4.28.1
+### browserslist 4.29.5
 
 **License:** MIT
 **Copyright:** Andrey Sitnik
@@ -2377,12 +2347,12 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** Sindre Sorhus
 
-### camelcase 6.3.0
+### camelcase 8.0.0
 
 **License:** MIT
 **Copyright:** Sindre Sorhus
 
-### caniuse-lite 1.0.30001764
+### caniuse-lite 1.0.30001823
 
 **License:** CC-BY-4.0
 **Copyright:** Ben Briggs
@@ -2507,7 +2477,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** Titus Wormer
 
-### commander 12.1.0
+### commander 13.1.0
 
 **License:** MIT
 **Copyright:** TJ Holowaychuk
@@ -2527,7 +2497,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** Thorsten Lorenz
 
-### cookie 0.7.2
+### cookie 1.1.1
 
 **License:** MIT
 **Copyright:** Roman Shtylman
@@ -2557,7 +2527,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** Kent C. Dodds
 
-### cross-spawn 7.0.6
+### cross-spawn 7.1.2
 
 **License:** MIT
 **Copyright:** André Cruz
@@ -2692,7 +2662,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** Titus Wormer
 
-### decode-uri-component 0.4.1
+### decode-uri-component 0.5.1
 
 **License:** MIT
 **Copyright:** Sam Verschueren
@@ -2817,7 +2787,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** Jonathan Ong
 
-### electron-to-chromium 1.5.267
+### electron-to-chromium 1.5.479
 
 **License:** ISC
 **Copyright:** Kilian Valkhof
@@ -2862,7 +2832,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** Jordan Harband
 
-### es-module-lexer 1.7.0
+### es-module-lexer 2.3.2
 
 **License:** MIT
 **Copyright:** Guy Bedford
@@ -3032,7 +3002,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** Arnout Kazemier
 
-### form-data 4.0.5
+### form-data 4.0.6
 
 **License:** MIT
 **Copyright:** Felix Geisendörfer
@@ -3142,7 +3112,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** Jordan Harband
 
-### hasown 2.0.2
+### hasown 2.0.4
 
 **License:** MIT
 **Copyright:** Jordan Harband
@@ -3270,7 +3240,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 ### http-assert 1.5.0
 
 **License:** MIT
-**Copyright:** 2014
+**Copyright:** See project repository
 
 ### http-errors 1.8.1
 
@@ -3292,10 +3262,10 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** Jan Mühlemann
 
-### i18next-fs-backend 2.6.5
+### i18next-fs-backend 2.6.11
 
 **License:** MIT
-**Copyright:** present i18next
+**Copyright:** i18next
 
 ### iconv-lite 0.6.3
 
@@ -3482,12 +3452,12 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** Gustaf Andersson
 
-### js-tokens 4.0.0
+### js-tokens 10.0.0
 
 **License:** MIT
 **Copyright:** Simon Lydell
 
-### js-yaml 4.2.0
+### js-yaml 4.3.2
 
 **License:** MIT
 **Copyright:** Vladimir Zapparov
@@ -3577,11 +3547,6 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MPL-2.0
 **Copyright:** See project repository
 
-### lightningcss-linux-x64-musl 1.30.2
-
-**License:** MPL-2.0
-**Copyright:** See project repository
-
 ### lilconfig 3.1.3
 
 **License:** MIT
@@ -3667,7 +3632,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** Titus Wormer
 
-### lru-cache 6.0.0
+### lru-cache 10.4.3
 
 **License:** ISC
 **Copyright:** Isaac Z. Schlueter
@@ -3682,7 +3647,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** Rich Harris
 
-### magicast 0.5.1
+### magicast 0.5.5
 
 **License:** MIT
 **Copyright:** Pooya Parsa <pooya@pi0.io> and Anthony Fu <https://github.com/antfu>
@@ -4047,7 +4012,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** ISC
 **Copyright:** GitHub Inc.
 
-### nanoid 3.3.12
+### nanoid 3.3.20
 
 **License:** MIT
 **Copyright:** Andrey Sitnik
@@ -4057,7 +4022,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** Federico Romero
 
-### next 16.3.5
+### next 16.4.5
 
 **License:** MIT
 **Copyright:** Vercel, Inc.
@@ -4082,7 +4047,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** Blake Embrey
 
-### node-releases 2.0.27
+### node-releases 2.0.63
 
 **License:** MIT
 **Copyright:** Sergey Rubanov
@@ -4237,11 +4202,6 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** Sindre Sorhus
 
-### pixelmatch 7.1.0
-
-**License:** ISC
-**Copyright:** Volodymyr Agafonkin
-
 ### pluralize 8.0.0
 
 **License:** MIT
@@ -4252,7 +4212,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** Alexandre Paré
 
-### postcss 8.5.13
+### postcss 8.5.32
 
 **License:** MIT
 **Copyright:** Andrey Sitnik
@@ -4282,10 +4242,10 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** Bogdan Chadkin
 
-### preact 10.28.2
+### preact 10.29.8
 
 **License:** MIT
-**Copyright:** present Jason Miller
+**Copyright:** Jason Miller
 
 ### preact-render-to-string 5.2.6
 
@@ -4315,7 +4275,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 ### prop-types 15.8.1
 
 **License:** MIT
-**Copyright:** present, Facebook, Inc.
+**Copyright:** Facebook, Inc.
 
 ### property-information 7.1.0
 
@@ -4327,7 +4287,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** Mathias Bynens
 
-### query-string 9.3.1
+### query-string 9.5.1
 
 **License:** MIT
 **Copyright:** Sindre Sorhus
@@ -4342,12 +4302,12 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** Meta Platforms, Inc. and affiliates.
 
-### react-aria 3.49.0
+### react-aria 3.52.1
 
 **License:** Apache-2.0
 **Copyright:** Adobe
 
-### react-aria-components 1.18.0
+### react-aria-components 1.21.1
 
 **License:** Apache-2.0
 **Copyright:** Adobe
@@ -4397,7 +4357,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** JasonHzq
 
-### react-stately 3.47.0
+### react-stately 3.50.0
 
 **License:** Apache-2.0
 **Copyright:** Adobe
@@ -4422,7 +4382,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** See project repository
 
-### readdirp 3.6.0
+### readdirp 4.1.2
 
 **License:** MIT
 **Copyright:** Thorsten Lorenz
@@ -4577,7 +4537,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** Rich Harris
 
-### rrweb-cssom 0.7.1
+### rrweb-cssom 0.8.0
 
 **License:** MIT
 **Copyright:** Nikita Vasilyev
@@ -4627,7 +4587,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** Meta Platforms, Inc. and affiliates.
 
-### semver 7.7.3
+### semver 7.8.5
 
 **License:** ISC
 **Copyright:** GitHub Inc.
@@ -4637,7 +4597,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** ISC
 **Copyright:** Wes Todd
 
-### sharp 0.35.4
+### sharp 0.35.5
 
 **License:** Apache-2.0
 **Copyright:** Lovell Fuller
@@ -4682,7 +4642,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** BSD-3-Clause
 **Copyright:** Nick Fitzgerald
 
-### source-map-js 1.2.1
+### source-map-js 1.2.2
 
 **License:** BSD-3-Clause
 **Copyright:** Valentin 7rulnik Semirulnik
@@ -4712,12 +4672,12 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** Roman Shtylman
 
-### statuses 1.5.0
+### statuses 2.0.2
 
 **License:** MIT
 **Copyright:** Jonathan Ong <me@jongleberry.com>
 
-### std-env 3.10.0
+### std-env 4.3.0
 
 **License:** MIT
 **Copyright:** Pooya Parsa <pooya@pi0.io>
@@ -4742,7 +4702,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** Titus Wormer
 
-### strip-ansi 6.0.1
+### strip-ansi 7.1.2
 
 **License:** MIT
 **Copyright:** Sindre Sorhus
@@ -4765,7 +4725,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 ### styled-jsx 5.1.6
 
 **License:** MIT
-**Copyright:** present Vercel, Inc.
+**Copyright:** Vercel, Inc.
 
 ### supports-color 10.2.2
 
@@ -4782,7 +4742,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** Rich Harris
 
-### svgo 3.3.3
+### svgo 3.3.5
 
 **License:** MIT
 **Copyright:** Kir Belevich
@@ -4842,22 +4802,22 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** James Garbutt
 
-### tinyglobby 0.2.15
+### tinyglobby 0.2.16
 
 **License:** MIT
 **Copyright:** Superchupu
 
-### tinyrainbow 3.0.3
+### tinyrainbow 3.2.0
 
 **License:** MIT
 **Copyright:** Tinylibs
 
-### tldts 6.1.86
+### tldts 7.0.19
 
 **License:** MIT
 **Copyright:** Rémi Berson
 
-### tldts-core 6.1.86
+### tldts-core 7.0.19
 
 **License:** MIT
 **Copyright:** Rémi Berson
@@ -4877,7 +4837,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** Luke Edwards
 
-### tough-cookie 5.1.2
+### tough-cookie 6.0.0
 
 **License:** BSD-3-Clause
 **Copyright:** Jeremy Stashewsky
@@ -4927,7 +4887,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** Luca Bosin
 
-### type-fest 4.41.0
+### type-fest 5.4.0
 
 **License:** MIT OR CC0-1.0
 **Copyright:** Sindre Sorhus
@@ -5027,7 +4987,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** Artem Zakharchenko
 
-### update-browserslist-db 1.2.3
+### update-browserslist-db 1.3.4
 
 **License:** MIT
 **Copyright:** Andrey Sitnik
@@ -5037,7 +4997,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** https://github.com/andreinwald
 
-### use-sync-external-store 1.6.0
+### use-sync-external-store 1.7.0
 
 **License:** MIT
 **Copyright:** Meta Platforms, Inc. and affiliates.
@@ -5077,7 +5037,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT AND ISC
 **Copyright:** Formidable
 
-### vite 6.4.2
+### vite 6.4.6
 
 **License:** MIT
 **Copyright:** Evan You
@@ -5087,7 +5047,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** aleclarson
 
-### vitest 4.0.17
+### vitest 4.1.12
 
 **License:** MIT
 **Copyright:** Anthony Fu
@@ -5162,7 +5122,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** Sindre Sorhus
 
-### ws 8.19.0
+### ws 8.23.1
 
 **License:** MIT
 **Copyright:** Einar Otto Stangvik
@@ -5222,7 +5182,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 **License:** MIT
 **Copyright:** Sindre Sorhus
 
-### zod 3.25.76
+### zod 4.6.7
 
 **License:** MIT
 **Copyright:** Colin McDonnell
@@ -5280,7 +5240,7 @@ This software incorporates code or materials from third parties. AMD makes certa
 ### github.com/fxamacker/cbor/v2
 
 **License:** MIT
-**Copyright:** present Faye Amacker
+**Copyright:** Faye Amacker
 
 ### github.com/go-logr/logr
 

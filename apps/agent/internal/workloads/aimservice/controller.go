@@ -7,7 +7,7 @@ package aimservice
 import (
 	"context"
 
-	aimv1alpha1 "github.com/amd-enterprise-ai/aim-engine/api/v1alpha1"
+	aimv1alpha2 "github.com/amd-enterprise-ai/aim-engine/api/v1alpha2"
 	agent "github.com/silogen/agent/internal/common"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -17,14 +17,6 @@ import (
 )
 
 // Reconciler reconciles AIMService objects for workload tracking.
-//
-// The reconciler watches and writes via the v1alpha1 typed client even though
-// v1alpha2 is the storage version. The agent is an observer — it only mutates
-// metadata.finalizers and reads Status (shared type between versions), never
-// touches spec. The v1alpha1 CRD schema is the more permissive served version
-// and accepts legacy spec.template, which v1alpha2 CEL rejects. Using v1alpha1
-// for writes keeps finalizer removal succeeding on objects stored before the
-// v1alpha2 schema tightened.
 type Reconciler struct {
 	client.Client
 	Publisher messaging.MessagePublisher
@@ -34,7 +26,7 @@ type Reconciler struct {
 func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := ctrl.LoggerFrom(ctx)
 
-	var aimService aimv1alpha1.AIMService
+	var aimService aimv1alpha2.AIMService
 	if err := r.Get(ctx, req.NamespacedName, &aimService); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
@@ -107,7 +99,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 // SetupWithManager sets up the controller with the Manager.
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&aimv1alpha1.AIMService{}).
+		For(&aimv1alpha2.AIMService{}).
 		WithEventFilter(agent.ManagedNamespaceEventFilter(r.Client)).
 		Complete(r)
 }

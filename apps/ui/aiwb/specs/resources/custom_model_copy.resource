@@ -24,6 +24,9 @@ A copyable custom model exists in the selected project
     ...                and onboarding a public repository, then records the model
     ...                resource name for later copy/delete actions.
 
+    # The unresolved default tag pins the shared namespace's base-model family to an image the
+    # cluster does not publish, and every later onboard in CI is then refused with a 409.
+    Custom model onboard image is resolved for this cluster
     A custom model preview is requested for "${CUSTOM_MODELS_PUBLIC_REPO}"
     Custom model preview response status should be "200"
     The previewed custom model is onboarded with image "${CUSTOM_MODELS_ONBOARD_IMAGE}"
@@ -31,6 +34,8 @@ A copyable custom model exists in the selected project
     Custom AIMModel for source "${CUSTOM_MODELS_PUBLIC_REPO}" should exist in the namespace
     ${model_name}=    Get From Dictionary    ${CUSTOM_MODEL_AIM_CR}[metadata]    name
     VAR    ${TEST_COPY_SOURCE_MODEL_NAME}    ${model_name}    scope=TEST
+    ${namespace}=    Get Project Namespace
+    Track Custom Model For Cleanup    ${namespace}    ${model_name}
 
 User triggers make copy from the first custom model card
     [Documentation]    Captures the current card count, opens the card actions menu,

@@ -2,9 +2,15 @@
 //
 // SPDX-License-Identifier: MIT
 
-type CachedAccess = {
-  expiresAt: number;
+import type { InferenceCapability } from '@/lib/app/aims';
+
+export type DeploymentAccess = {
   internalUrl: string;
+  capability: InferenceCapability;
+};
+
+type CachedAccess = DeploymentAccess & {
+  expiresAt: number;
 };
 
 export const DEFAULT_AUTHZ_CACHE_TTL_MS = 60_000;
@@ -43,7 +49,7 @@ export function getCachedAccess({
 }: {
   userId: string;
   deploymentId: string;
-}): { internalUrl: string } | undefined {
+}): DeploymentAccess | undefined {
   const key = cacheKey(userId, deploymentId);
   const entry = cache.get(key);
   const now = Date.now();
@@ -53,18 +59,18 @@ export function getCachedAccess({
     }
     return undefined;
   }
-  return { internalUrl: entry.internalUrl };
+  return { internalUrl: entry.internalUrl, capability: entry.capability };
 }
 
 export function setCachedAccess({
   userId,
   deploymentId,
   internalUrl,
+  capability,
   ttlMs,
-}: {
+}: DeploymentAccess & {
   userId: string;
   deploymentId: string;
-  internalUrl: string;
   ttlMs?: number;
 }): void {
   const now = Date.now();
@@ -72,6 +78,7 @@ export function setCachedAccess({
   const effectiveTtl = ttlMs ?? resolveTtlMs();
   cache.set(cacheKey(userId, deploymentId), {
     internalUrl,
+    capability,
     expiresAt: now + effectiveTtl,
   });
 }

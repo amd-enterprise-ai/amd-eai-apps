@@ -556,6 +556,61 @@ describe('AIMConnectModal', () => {
       expect(screen.queryByTestId('switch')).not.toBeInTheDocument();
     });
 
+    it('uses the internal URL in the snippet and hides the external field and switch when there is no external URL', () => {
+      mockProject.aiGatewayEnabled = false;
+
+      render(
+        <AIMConnectModal
+          {...defaultProps}
+          endpoints={{ internal: 'http://internal.example.com' }}
+        />,
+      );
+
+      expect(
+        screen.queryByText('actions.connect.modal.externalUrl'),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByText('actions.connect.modal.inferenceUrl'),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.getByText('actions.connect.modal.internalUrl'),
+      ).toBeInTheDocument();
+      expect(screen.queryByTestId('switch')).not.toBeInTheDocument();
+
+      const codeSnippet = screen.getByTestId('connect-code-snippet');
+      expect(codeSnippet).toHaveTextContent(
+        'http://internal.example.com/v1/chat/completions',
+      );
+      expect(codeSnippet).not.toHaveTextContent('x-ai-eg-backend');
+    });
+
+    it('moves the snippet to the internal URL when the switch is turned on and only the gateway is external', async () => {
+      mockProject.aiGatewayEnabled = true;
+      mockProject.aiGatewayUrl = 'https://gateway.example.com';
+
+      render(
+        <AIMConnectModal
+          {...defaultProps}
+          endpoints={{ internal: 'http://internal.example.com' }}
+        />,
+      );
+
+      const codeSnippet = screen.getByTestId('connect-code-snippet');
+      expect(codeSnippet).toHaveTextContent(
+        'https://gateway.example.com/v1/chat/completions',
+      );
+      expect(codeSnippet).toHaveTextContent('x-ai-eg-backend');
+
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('switch-input'));
+      });
+
+      expect(codeSnippet).toHaveTextContent(
+        'http://internal.example.com/v1/chat/completions',
+      );
+      expect(codeSnippet).not.toHaveTextContent('x-ai-eg-backend');
+    });
+
     it('hides the internal URL switch when there is no internal URL', () => {
       // Without an internal endpoint the toggle would let the user select an
       // empty URL, so it must not render.
@@ -941,7 +996,7 @@ describe('AIMConnectModal', () => {
       expect(screen.getByText('actions.close.title')).toBeInTheDocument();
     });
 
-    it('does not route transcription through the unified gateway', () => {
+    it('routes transcription through the unified gateway so API-key usage is metered', () => {
       mockProject.aiGatewayEnabled = true;
       mockProject.aiGatewayUrl = 'https://ai.example.com';
 
@@ -954,17 +1009,231 @@ describe('AIMConnectModal', () => {
       );
 
       const snippets = screen.getAllByTestId('code-snippet');
+      const gatewayAudio = snippets.find((snippet) =>
+        snippet.textContent?.includes(
+          'https://ai.example.com/v1/audio/transcriptions',
+        ),
+      );
+      expect(gatewayAudio).toBeInTheDocument();
+      const codeSnippet = screen.getByTestId('connect-code-snippet');
+      expect(codeSnippet).toHaveTextContent(
+        `-H "x-ai-eg-backend: ${mockService.id}"`,
+      );
+      expect(codeSnippet).toHaveTextContent(
+        `-H "x-ai-eg-model: ${mockServedModelName}"`,
+      );
+    });
+
+    it('sends the gateway routing headers in the python and javascript examples', async () => {
+      mockProject.aiGatewayEnabled = true;
+      mockProject.aiGatewayUrl = 'https://ai.example.com';
+
+      render(
+        <AIMConnectModal
+          {...defaultProps}
+          capability="transcription"
+          endpoints={endpoints}
+        />,
+      );
+
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('tab-python'));
+      });
+      const codeSnippet = screen.getByTestId('connect-code-snippet');
+      expect(codeSnippet).toHaveTextContent(
+        `"x-ai-eg-backend": "${mockService.id}"`,
+      );
+      expect(codeSnippet).toHaveTextContent(
+        `"x-ai-eg-model": "${mockServedModelName}"`,
+      );
+
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('tab-javascript'));
+      });
+      expect(screen.getByTestId('connect-code-snippet')).toHaveTextContent(
+        `'x-ai-eg-backend': '${mockService.id}'`,
+      );
+    });
+
+    it('omits the routing headers when targeting the per-service URL', () => {
+      mockProject.aiGatewayEnabled = false;
+
+      render(
+        <AIMConnectModal
+          {...defaultProps}
+          capability="transcription"
+          endpoints={endpoints}
+        />,
+      );
+
+      expect(screen.getByTestId('connect-code-snippet')).not.toHaveTextContent(
+        'x-ai-eg-backend',
+      );
+    });
+  });
+
+  describe('Diffusion capability', () => {
+    const endpoints = {
+      external: 'https://api.example.com',
+      internal: 'http://test-internal.example.com',
+    };
+
+    it('targets the video generation endpoint, not chat completions', () => {
+      render(
+        <AIMConnectModal
+          {...defaultProps}
+          capability="diffusion"
+          endpoints={endpoints}
+        />,
+      );
+
+      const snippets = screen.getAllByTestId('code-snippet');
+      const videoSnippet = snippets.find((snippet) =>
+        snippet.textContent?.includes('https://api.example.com/v1/videos/sync'),
+      );
+      expect(videoSnippet).toBeInTheDocument();
+
+      const chatSnippet = snippets.find((snippet) =>
+        snippet.textContent?.includes('/v1/chat/completions'),
+      );
+      expect(chatSnippet).toBeUndefined();
+    });
+
+    it('renders a multipart curl request that saves the video', () => {
+      render(
+        <AIMConnectModal
+          {...defaultProps}
+          capability="diffusion"
+          endpoints={endpoints}
+        />,
+      );
+
+      const codeSnippet = screen.getByTestId('connect-code-snippet');
+      expect(codeSnippet).toHaveTextContent('-F "prompt=');
+      expect(codeSnippet).toHaveTextContent(
+        `-F "model=${mockServedModelName}"`,
+      );
+      expect(codeSnippet).toHaveTextContent('-o video.mp4');
+      expect(codeSnippet).not.toHaveTextContent('"messages"');
+    });
+
+    it.each([
+      {
+        tab: 'curl',
+        expected: [
+          '-F "size=832x480"',
+          '-F "seconds=3"',
+          '-F "fps=16"',
+          '-F "num_inference_steps=18"',
+        ],
+      },
+      {
+        tab: 'python',
+        expected: [
+          '"size": (None, "832x480")',
+          '"seconds": (None, "3")',
+          '"fps": (None, "16")',
+          '"num_inference_steps": (None, "18")',
+        ],
+      },
+      {
+        tab: 'javascript',
+        expected: [
+          "form.append('size', '832x480')",
+          "form.append('seconds', '3')",
+          "form.append('fps', '16')",
+          "form.append('num_inference_steps', '18')",
+        ],
+      },
+    ])(
+      'requests a short 480p clip in the $tab example',
+      async ({ tab, expected }) => {
+        render(
+          <AIMConnectModal
+            {...defaultProps}
+            capability="diffusion"
+            endpoints={endpoints}
+          />,
+        );
+
+        await act(async () => {
+          fireEvent.click(screen.getByTestId(`tab-${tab}`));
+        });
+
+        const codeSnippet = screen.getByTestId('connect-code-snippet');
+        for (const fragment of expected) {
+          expect(codeSnippet).toHaveTextContent(fragment);
+        }
+      },
+    );
+
+    it('writes the response body to a file in the python example', async () => {
+      render(
+        <AIMConnectModal
+          {...defaultProps}
+          capability="diffusion"
+          endpoints={endpoints}
+        />,
+      );
+
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('tab-python'));
+      });
+
+      const codeSnippet = screen.getByTestId('connect-code-snippet');
+      expect(codeSnippet).toHaveTextContent('response.content');
+      expect(codeSnippet).not.toHaveTextContent('choices');
+    });
+
+    it('reads the response as a blob in the javascript example', async () => {
+      render(
+        <AIMConnectModal
+          {...defaultProps}
+          capability="diffusion"
+          endpoints={endpoints}
+        />,
+      );
+
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('tab-javascript'));
+      });
+
+      const codeSnippet = screen.getByTestId('connect-code-snippet');
+      expect(codeSnippet).toHaveTextContent('new FormData()');
+      expect(codeSnippet).toHaveTextContent('response.blob()');
+    });
+
+    it('hides the Open chat action for diffusion deployments', () => {
+      render(
+        <AIMConnectModal
+          {...defaultProps}
+          capability="diffusion"
+          endpoints={endpoints}
+        />,
+      );
+
+      expect(
+        screen.queryByText('actions.connect.modal.openChat'),
+      ).not.toBeInTheDocument();
+    });
+
+    it('does not route diffusion through the unified gateway', () => {
+      mockProject.aiGatewayEnabled = true;
+      mockProject.aiGatewayUrl = 'https://ai.example.com';
+
+      render(
+        <AIMConnectModal
+          {...defaultProps}
+          capability="diffusion"
+          endpoints={endpoints}
+        />,
+      );
+
+      const snippets = screen.getAllByTestId('code-snippet');
       const gatewaySnippet = snippets.find((snippet) =>
         snippet.textContent?.includes('https://ai.example.com'),
       );
       expect(gatewaySnippet).toBeUndefined();
-
-      const perServiceAudio = snippets.find((snippet) =>
-        snippet.textContent?.includes(
-          'https://api.example.com/v1/audio/transcriptions',
-        ),
-      );
-      expect(perServiceAudio).toBeInTheDocument();
     });
   });
 });

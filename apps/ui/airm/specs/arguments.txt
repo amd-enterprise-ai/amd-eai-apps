@@ -7,7 +7,12 @@
 # Usage:
 #   uv run --project .. robot --argumentfile arguments.txt .
 #   uv run --project .. robot --argumentfile arguments.txt --include smoke .
-#   uv run --project .. robot --argumentfile arguments.txt --exclude gpu .
+#   uv run --project .. robot --argumentfile arguments.txt --exclude "requires-gpu*" .   # CPU-only subset
+#
+# The two invitation scenarios depend on whether the cluster has SMTP enabled and assert opposite
+# things, so a local run must pick one side (CI does this from the run_smtp_tests input):
+#   SMTP disabled cluster: robot --argumentfile arguments.txt --exclude smtp .
+#   SMTP enabled cluster:  robot --argumentfile arguments.txt --exclude no-smtp .
 #
 # Override any argument by specifying it AFTER --argumentfile:
 #   robot --argumentfile arguments.txt --loglevel TRACE .
@@ -31,6 +36,21 @@
 ../../../../testing
 --pythonpath
 ../../../../testing/libraries
+
+# Install adopted-project cleanup on the actual execution root, including single-file runs.
+--prerunmodifier
+AdoptedProjectCleanupModifier.AdoptedProjectCleanupModifier
+
+# Tests declare the hardware they need as requires-gpu / requires-gpu-model:<model> tags; a cluster
+# without it does not run them and reports them as not applicable (results/not-applicable.json).
+--prerunmodifier
+HardwareRequirements.HardwareRequirements
+--listener
+HardwareRequirements.HardwareRequirementsFilter
+
+# A cluster may leave a selection with nothing applicable (one GPU test on a CPU cluster). That is
+# a successful run that reports everything as not applicable, not a Robot error.
+--runemptysuite
 
 # Output directory for test results
 --outputdir

@@ -65,6 +65,10 @@ export const AIM_CANONICAL_NAME_ANNOTATION =
  */
 export const AIM_DISPLAY_NAME_ANNOTATION = 'aiwb.apps.eai.amd.com/display-name';
 
+/** Stamped on a deployment made from an uploaded profile YAML. */
+export const AIM_CUSTOM_PROFILE_ANNOTATION =
+  'aiwb.apps.eai.amd.com/custom-profile';
+
 export const SOURCE_URI_ANNOTATION = 'airm.silogen.ai/source-uri' as const;
 
 /**
@@ -245,6 +249,15 @@ export type AggregatedAIM = {
      * Absent for stock AIM catalog models.
      */
     onboardPhase?: OnboardPhase;
+    /**
+     * What a user-imported (BYOM) custom model serves, recorded by the server
+     * when onboarding chose its runtime; tag edits do not change it. A model
+     * without a valid recorded value (onboarded before it was recorded, or
+     * hand-edited) is classified by the server from its current source tags,
+     * so for those it follows tag edits. Absent for stock AIM catalog models,
+     * which are classified from their catalog tags.
+     */
+    capability?: components['schemas']['InferenceCapability'];
     /**
      * Onboard-chosen runtime precision for user-imported (BYOM) custom models,
      * used to seed the deploy drawer's precision default. Absent for stock AIM

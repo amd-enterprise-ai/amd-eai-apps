@@ -28,7 +28,7 @@ Clean Up Workload Metrics Test Resources
 Workload VRAM utilization returns valid GPU device response
     [Documentation]    Verify the workload VRAM utilization endpoint returns 200
     ...    with per-GPU device data and time range.
-    [Tags]    metrics    workloads    gpu
+    [Tags]    metrics    workloads    requires-gpu
 
     Given a workload exists for metrics testing
 
@@ -43,7 +43,7 @@ Workload VRAM utilization returns valid GPU device response
 Workload GPU utilization returns valid GPU device response
     [Documentation]    Verify the workload GPU utilization endpoint returns 200
     ...    with per-GPU device data and time range.
-    [Tags]    metrics    workloads    gpu
+    [Tags]    metrics    workloads    requires-gpu
 
     Given a workload exists for metrics testing
 

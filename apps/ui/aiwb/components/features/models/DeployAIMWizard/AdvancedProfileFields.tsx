@@ -3,24 +3,31 @@
 // SPDX-License-Identifier: MIT
 
 import {
+  ActionButton,
   FormRadioGroup,
   Radio,
   Select,
   SelectItem,
   SortableColumnHeader,
   Table,
+  Tooltip,
   cn,
   type Selection,
   type SortDescriptor,
 } from '@amdenterpriseai/components';
-import { IconAlertTriangle } from '@tabler/icons-react';
-import { useState } from 'react';
+import { IconAlertTriangle, IconDownload } from '@tabler/icons-react';
+import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'next-i18next';
 import type { UseFormReturn } from 'react-hook-form';
 
+import { FilePickerButton } from '@/components/shared/FilePickerButton';
+import { useDownloadProfile } from '@/hooks/useDownloadProfile';
 import { getMetricTranslationKey } from '@/lib/app/aims';
+import { translationKeyGenerator } from '@/lib/app/i18n';
+import { getInferenceProfileYaml } from '@/lib/app/inference';
 import {
   ADVANCED_PARAM_AUTOMATIC,
+  ADVANCED_PROFILE_CUSTOM,
   formatAccelerator,
   formatClass,
 } from '@/lib/app/aims/filterProfilesByAdvancedParams';
@@ -39,12 +46,50 @@ type AdvancedProfileFieldsProps = {
   noProfileMatches: boolean;
 };
 
+// The backend refuses a profile YAML larger than this, so a bigger file is rejected before it is read.
+const MAX_PROFILE_YAML_BYTES = 64 * 1024;
+
+type ProfileYamlError =
+  | 'customProfileEmpty'
+  | 'customProfileTooLarge'
+  | 'customProfileUnreadable';
+
+const PROFILE_YAML_ERROR_KEYS = {
+  customProfileEmpty:
+    'deployAIM.fields.advancedProfileParams.customProfileEmpty',
+  customProfileTooLarge:
+    'deployAIM.fields.advancedProfileParams.customProfileTooLarge',
+  customProfileUnreadable:
+    'deployAIM.fields.advancedProfileParams.customProfileUnreadable',
+} as const satisfies Record<ProfileYamlError, string>;
+
+const getProfileYamlErrorTranslationKey = translationKeyGenerator(
+  PROFILE_YAML_ERROR_KEYS,
+  'customProfileUnreadable',
+);
+
+type ProfileYamlReadResult = { text: string } | { error: ProfileYamlError };
+
 type ProfileSortColumn = 'accelerator' | 'precision' | 'metric' | 'class';
 type AdvancedParamName =
   | 'optimizationClass'
   | 'gpuModel'
   | 'precision'
   | 'gpuCount';
+
+const readProfileYaml = async (file: File): Promise<ProfileYamlReadResult> => {
+  if (file.size === 0) return { error: 'customProfileEmpty' };
+  if (file.size > MAX_PROFILE_YAML_BYTES) {
+    return { error: 'customProfileTooLarge' };
+  }
+  try {
+    const text = await file.text();
+    return text.trim() === '' ? { error: 'customProfileEmpty' } : { text };
+  } catch {
+    // A file removed or locked after it was picked rejects the read; the user can pick it again.
+    return { error: 'customProfileUnreadable' };
+  }
+};
 
 const selectionToString = (keys: Selection): string =>
   String(Array.from(keys)[0] ?? ADVANCED_PARAM_AUTOMATIC);
@@ -74,6 +119,7 @@ export function AdvancedProfileFields({
   noProfileMatches,
 }: AdvancedProfileFieldsProps) {
   const { t } = useTranslation('models');
+  const downloadProfile = useDownloadProfile();
   const [sortDescriptor, setSortDescriptor] = useState<SortDescriptor>({
     column: 'accelerator',
     direction: 'ascending',
@@ -111,6 +157,7 @@ export function AdvancedProfileFields({
   };
 
   const profileTableLabel = t('deployAIM.fields.advancedProfileParams.profile');
+  const downloadLabel = t('deployAIM.fields.advancedProfileParams.download');
   const advancedParams: Array<{
     name: AdvancedParamName;
     label: string;
@@ -163,6 +210,49 @@ export function AdvancedProfileFields({
     },
   ];
 
+  const [profileName, profileYamlFileName] = form.watch([
+    'profileName',
+    'profileYamlFileName',
+  ]);
+  const isCustomSelected = profileName === ADVANCED_PROFILE_CUSTOM;
+  const [profileYamlError, setProfileYamlError] = useState<
+    ProfileYamlError | undefined
+  >();
+  // The alert belongs to the file picked on the custom row; leaving the row discards it, so it
+  // cannot reappear later beside a file that is no longer there. It also covers a read that
+  // finishes after the user has already left the row.
+  useEffect(() => {
+    if (!isCustomSelected && profileYamlError) setProfileYamlError(undefined);
+  }, [isCustomSelected, profileYamlError]);
+  // Only the latest selection may update the form: a slower earlier read, or one finishing after
+  // unmount, would otherwise restore a file the user no longer means.
+  const selectionGeneration = useRef(0);
+  useEffect(
+    () => () => {
+      selectionGeneration.current += 1;
+    },
+    [],
+  );
+  const setProfileYaml = async (file: File | undefined) => {
+    selectionGeneration.current += 1;
+    const generation = selectionGeneration.current;
+    // The previous file must not stay deployable while its replacement is being read.
+    form.setValue('profileYaml', undefined, { shouldDirty: true });
+    form.setValue('profileYamlFileName', undefined, { shouldDirty: true });
+    const result = file ? await readProfileYaml(file) : undefined;
+    if (generation !== selectionGeneration.current) return;
+    const accepted = result && 'text' in result;
+    setProfileYamlError(result && 'error' in result ? result.error : undefined);
+    form.setValue('profileYaml', accepted ? result.text : undefined, {
+      shouldDirty: true,
+    });
+    form.setValue('profileYamlFileName', accepted ? file?.name : undefined, {
+      shouldDirty: true,
+    });
+  };
+  const customProfileLabel = t(
+    'deployAIM.fields.advancedProfileParams.customProfile',
+  );
   const selectProfile = (profileName: string) => {
     form.setValue('profileName', profileName, {
       shouldDirty: true,
@@ -247,6 +337,9 @@ export function AdvancedProfileFields({
                       )}
                     </Table.Column>
                   ))}
+                  <Table.Column id="download" className="w-10 pl-0">
+                    <span className="sr-only">{downloadLabel}</span>
+                  </Table.Column>
                 </Table.Header>
                 <Table.Body>
                   <Table.Row
@@ -259,7 +352,7 @@ export function AdvancedProfileFields({
                         aria-label={profileAutomaticLabel}
                       />
                     </Table.Cell>
-                    <Table.Cell colSpan={4}>
+                    <Table.Cell colSpan={5}>
                       <span className="inline-flex items-center gap-2 text-sm">
                         {noProfileMatches ? (
                           <IconAlertTriangle
@@ -275,6 +368,52 @@ export function AdvancedProfileFields({
                           {profileSelectPlaceholder}
                         </span>
                       </span>
+                    </Table.Cell>
+                  </Table.Row>
+                  <Table.Row
+                    id={ADVANCED_PROFILE_CUSTOM}
+                    className="cursor-pointer"
+                  >
+                    <Table.Cell className="pr-0">
+                      <Radio
+                        value={ADVANCED_PROFILE_CUSTOM}
+                        aria-label={customProfileLabel}
+                      />
+                    </Table.Cell>
+                    <Table.Cell colSpan={5}>
+                      {/* Fixed to one text line: the buttons are taller and centered on it, so selecting the row never makes it taller than the others. */}
+                      <div className="flex h-5 items-center justify-between gap-4 text-sm">
+                        <span className="inline-flex items-center gap-2">
+                          <span className="font-medium">
+                            {customProfileLabel}
+                          </span>
+                          <span className="text-muted">
+                            {t(
+                              'deployAIM.fields.advancedProfileParams.customProfileDescription',
+                            )}
+                          </span>
+                        </span>
+                        {isCustomSelected ? (
+                          <FilePickerButton
+                            accept=".yaml,.yml"
+                            fileName={profileYamlFileName}
+                            chooseLabel={t(
+                              'deployAIM.fields.advancedProfileParams.customProfileChoose',
+                            )}
+                            clearLabel={t(
+                              'deployAIM.fields.advancedProfileParams.customProfileClear',
+                            )}
+                            inputLabel={customProfileLabel}
+                            inputTestId="deployAimProfileYaml"
+                            fileNameTestId="deployAimProfileYamlFileName"
+                            onSelect={(file) => {
+                              selectProfile(ADVANCED_PROFILE_CUSTOM);
+                              void setProfileYaml(file);
+                            }}
+                            onClear={() => setProfileYaml(undefined)}
+                          />
+                        ) : null}
+                      </div>
                     </Table.Cell>
                   </Table.Row>
                   {sortedProfiles.map((profile) => {
@@ -309,6 +448,26 @@ export function AdvancedProfileFields({
                             {!isOptimized ? <UnoptimizedProfileBadge /> : null}
                           </span>
                         </Table.Cell>
+                        <Table.Cell className="pl-0">
+                          {/* Pressing the button must not also select the row. */}
+                          <Tooltip content={downloadLabel}>
+                            <ActionButton
+                              tertiary
+                              size="sm"
+                              type="button"
+                              aria-label={downloadLabel}
+                              data-testid={`deployAimProfileDownload-${profile.metadata.name}`}
+                              icon={<IconDownload size={16} />}
+                              onPress={() =>
+                                void downloadProfile(() =>
+                                  getInferenceProfileYaml(
+                                    profile.metadata.name,
+                                  ),
+                                )
+                              }
+                            />
+                          </Tooltip>
+                        </Table.Cell>
                       </Table.Row>
                     );
                   })}
@@ -317,6 +476,15 @@ export function AdvancedProfileFields({
             </Table.ScrollContainer>
           </Table.Root>
         </FormRadioGroup>
+        {isCustomSelected && profileYamlError ? (
+          <p
+            role="alert"
+            className="text-sm text-danger"
+            data-testid="deployAimProfileYamlError"
+          >
+            {t(getProfileYamlErrorTranslationKey(profileYamlError))}
+          </p>
+        ) : null}
       </div>
     </div>
   );

@@ -85,6 +85,7 @@ User advances from the information step
     [Documentation]    Clicks the information step's "Next" button to move to the runtime
     ...                profile step. Expects the wizard to already be on step 2.
 
+    Record the display name the import wizard will submit
     Click import wizard next on information step
 
 User submits the import wizard
@@ -147,7 +148,9 @@ User creates an S3 configuration named "${name}" backed by secret "${secret_labe
     Fill S3 configuration dialog    ${name}    ${AIWB_E2E_S3_BUCKET_URL}    us-east-1
     Select S3 configuration dialog secret labeled    ${secret_label}
     Submit S3 configuration create dialog
-    ${k8s_name}=    Resolve S3 storage Kubernetes name    ${TEST_PROJECT}[name]    ${name}
+    # Saving is asynchronous: the ConfigMap appears a moment after the dialog's Submit click.
+    ${k8s_name}=    Wait Until Keyword Succeeds    60s    2s
+    ...    Resolve S3 storage Kubernetes name    ${TEST_PROJECT}[name]    ${name}
     Set Test Variable    ${TEST_S3_STORAGE_K8S_NAME}    ${k8s_name}
 
 User cancels the import wizard
@@ -165,8 +168,17 @@ User advances to the runtime profile step
     [Documentation]    From the information step, advances the wizard to the runtime profile
     ...                step and waits for it to render.
 
+    Record the display name the import wizard will submit
     Click import wizard next on information step
     Wait for runtime profile step
+
+Record the display name the import wizard will submit
+    [Documentation]    Remembers the information step's display name, which tells this test's
+    ...                model apart from another suite's model of the same source in the shared
+    ...                namespace. Sets: CUSTOM_MODEL_ONBOARDED_DISPLAY_NAME
+
+    ${display_name}=    Get import wizard display name
+    VAR    ${CUSTOM_MODEL_ONBOARDED_DISPLAY_NAME}    ${display_name}    scope=TEST
 
 User sets runtime profile engine settings to "${engine_args_yaml}" and "${env_vars_yaml}"
     [Documentation]    Fills the runtime step's engine-arguments and environment-variables
@@ -175,12 +187,18 @@ User sets runtime profile engine settings to "${engine_args_yaml}" and "${env_va
     Fill runtime profile engine arguments    ${engine_args_yaml}
     Fill runtime profile environment variables    ${env_vars_yaml}
 
-User selects runtime profile precision "${precision}"
-    [Documentation]    Chooses a precision in the runtime step's precision select. The
-    ...                selection must survive onboarding even though the AIMModel CRD
-    ...                prunes it from spec.profiles.overrides.
+User selects a non-default runtime profile precision the wizard offers
+    [Documentation]    Chooses a precision other than the default from the runtime step's
+    ...                precision select and remembers it for the later persistence check. The
+    ...                select lists only what the base template supports, so the choice is
+    ...                never a precision the cluster's template lacks.
 
-    Select runtime profile precision    ${precision}
+    ${offered}=    Open runtime profile precision select
+    Should Be True    len($offered) > 1
+    ...    msg=The precision select offers ${offered}; a non-default precision needs at least two
+    VAR    ${precision}    ${offered}[-1]
+    Choose runtime profile precision    ${precision}
+    VAR    ${TEST_ONBOARD_CHOSEN_PRECISION}    ${precision}    scope=TEST
 
 User selects runtime profile container image family "${family_label}"
     [Documentation]    Chooses a container-image family in the runtime profile step.
@@ -398,7 +416,7 @@ Onboarded model overrides should carry engine argument
     [Documentation]    Single-poll helper: the onboarded model's ``engineArgs`` override carries
     ...                the supplied key and value.
     [Arguments]    ${arg_key}    ${arg_value}
-    ${overrides}=    Get onboarded model overrides
+    ${overrides}=    Get onboarded model overrides    ${CUSTOM_MODEL_IMPORT_PREVIEW_SOURCE}
     ${args}=    Get From Dictionary    ${overrides}    engineArgs    default=&{EMPTY}
     Should Be Equal As Strings    ${args}[${arg_key}]    ${arg_value}
     ...    msg=Wizard runtime profile engine argument '${arg_key}' was not persisted on the model
@@ -412,29 +430,17 @@ The onboarded model should carry environment variable "${var_name}" set to "${va
     ...    Onboarded model overrides should carry environment variable    ${var_name}    ${var_value}
 
 Onboarded model overrides should carry environment variable
-    [Documentation]    Single-poll helper: searches the onboarded model's ``engineEnv`` list for
-    ...                an entry with the given name and asserts its value matches.
+    [Documentation]    Single-poll helper: asserts the onboarded model's ``engineEnv`` maps the
+    ...                given name to the given value.
     [Arguments]    ${var_name}    ${var_value}
-    ${overrides}=    Get onboarded model overrides
-    ${env_list}=    Get From Dictionary    ${overrides}    engineEnv    default=@{EMPTY}
-    FOR    ${entry}    IN    @{env_list}
-        IF    '${entry}[name]' == '${var_name}'
-            Should Be Equal As Strings    ${entry}[value]    ${var_value}
-            ...    msg=Wizard runtime profile env var '${var_name}' is '${entry}[value]', expected '${var_value}'
-            RETURN
-        END
+    ${overrides}=    Get onboarded model overrides    ${CUSTOM_MODEL_IMPORT_PREVIEW_SOURCE}
+    ${env}=    Get From Dictionary    ${overrides}    engineEnv    default=&{EMPTY}
+    IF    $var_name in $env
+        Should Be Equal As Strings    ${env}[${var_name}]    ${var_value}
+        ...    msg=Wizard runtime profile env var '${var_name}' is '${env}[${var_name}]', expected '${var_value}'
+        RETURN
     END
     Fail    Environment variable '${var_name}' not found in onboarded model overrides engineEnv
-
-The onboarded model should use precision "${precision}"
-    [Documentation]    Reads the onboarded AIMModel's precision annotation via the API to prove the
-    ...                wizard's precision selection reached the backend. Precision is pruned from
-    ...                spec.profiles.overrides by the CRD, so it is persisted (and read back) on the
-    ...                ``aiwb.apps.eai.amd.com/precision`` annotation. Polled because onboarding
-    ...                writes the CR asynchronously after submit.
-
-    Wait Until Keyword Succeeds    90 sec    5 sec
-    ...    Onboarded model annotation should carry precision    ${precision}
 
 The onboarded model should use the chosen precision
     [Documentation]    Confirms the onboarded model runs on the precision the wizard offered and the
@@ -446,7 +452,7 @@ The onboarded model should use the chosen precision
 Onboarded model annotation should carry precision
     [Documentation]    Single-poll helper: the onboarded model's precision annotation matches.
     [Arguments]    ${precision}
-    ${annotations}=    Get onboarded model annotations
+    ${annotations}=    Get onboarded model annotations    ${CUSTOM_MODEL_IMPORT_PREVIEW_SOURCE}
     ${actual}=    Get From Dictionary    ${annotations}    aiwb.apps.eai.amd.com/precision    default=${EMPTY}
     Should Be Equal As Strings    ${actual}    ${precision}
     ...    msg=Wizard precision selection was not persisted on the onboarded model annotation

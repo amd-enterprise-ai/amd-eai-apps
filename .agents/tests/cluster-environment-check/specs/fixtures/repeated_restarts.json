@@ -1,0 +1,7 @@
+{
+  "get pods -n airm -o json": [
+    0,
+    "{\"items\": [{\"metadata\": {\"name\": \"airm-agent-flapping\"}, \"status\": {\"phase\": \"Running\", \"containerStatuses\": [{\"name\": \"agent\", \"ready\": true, \"restartCount\": 7, \"state\": {\"running\": {}}, \"lastState\": {\"terminated\": {\"reason\": \"Error\", \"exitCode\": 1, \"finishedAt\": \"__TWO_HOURS_AGO__\"}}}]}}, {\"metadata\": {\"name\": \"airm-agent-recovered\"}, \"status\": {\"phase\": \"Running\", \"containerStatuses\": [{\"name\": \"agent\", \"ready\": true, \"restartCount\": 7, \"state\": {\"running\": {}}, \"lastState\": {\"terminated\": {\"reason\": \"Error\", \"exitCode\": 1, \"finishedAt\": \"__A_DAY_AGO__\"}}}]}}]}",
+    ""
+  ]
+}

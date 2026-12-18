@@ -29,7 +29,7 @@ ${TEST_VALID_S3_SPEC}            ${None}
 # URL including the /<bucket> path: the S3 Jobs take the bucket name from that path. For another
 # install, set AIRM_SPECS_S3_BUCKET_URL, or pass --variable AIRM_E2E_S3_BUCKET_URL:<url>. The two
 # names differ deliberately, matching the AIWB pair in aiwb_storages.resource.
-${AIRM_E2E_S3_BUCKET_URL}    %{AIRM_SPECS_S3_BUCKET_URL=http://filer-s3.seaweedfs-instance.svc.cluster.local:80/default-bucket}
+${AIRM_E2E_S3_BUCKET_URL}    ${{ os.environ.get('AIRM_SPECS_S3_BUCKET_URL') or 'http://filer-s3.seaweedfs-instance.svc.cluster.local:80/default-bucket' }}
 
 
 *** Keywords ***
@@ -589,7 +589,7 @@ Get storage bucket URL
 
 Test data "${data}" is written to S3 bucket
     [Documentation]    Writes test data to the S3 bucket using a Kubernetes Job
-    ...    Submits an S3 writer Job that actually writes data to S3 using boto3
+    ...    Submits an S3 writer Job that actually writes data to S3 using the AWS CLI
     ...    Requires storage to be assigned to project (ConfigMap exists)
     ...    For local development, creates ConfigMap and Secret manually since Agent doesn't run
 

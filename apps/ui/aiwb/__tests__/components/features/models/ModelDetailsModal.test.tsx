@@ -7,6 +7,10 @@ import { render, screen } from '@testing-library/react';
 import type { components } from '@/types/api';
 
 import ModelDetailsModal from '@/components/features/models/ModelDetailsModal';
+import {
+  TRAINING_DATASETS_ANNOTATION,
+  TRAINING_HYPERPARAMETERS_ANNOTATION,
+} from '@/types/artifacts';
 
 import { describe, expect, it, vi } from 'vitest';
 
@@ -135,6 +139,92 @@ describe('ModelDetailsModal', () => {
 
     expect(
       screen.queryByText('list.actions.details.modal.fields.description'),
+    ).not.toBeInTheDocument();
+  });
+
+  it('displays training provenance from annotations', () => {
+    const modelWithProvenance: components['schemas']['AIMModelResource'] = {
+      ...mockModel,
+      metadata: {
+        ...mockModel.metadata,
+        annotations: {
+          [TRAINING_HYPERPARAMETERS_ANNOTATION]:
+            '{"batchSize":2,"epochs":3,"learningRate":1,"lora":null}',
+          [TRAINING_DATASETS_ANNOTATION]:
+            '[{"id":"dataset-1","name":"Training dataset"}]',
+        },
+      },
+    };
+
+    render(
+      <ModelDetailsModal
+        isOpen
+        onOpenChange={onOpenChangeMock}
+        model={modelWithProvenance}
+      />,
+    );
+
+    expect(
+      screen.getByText('list.actions.details.modal.fields.hyperparameters'),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Training dataset/)).toBeInTheDocument();
+  });
+
+  it('hides malformed training provenance', () => {
+    const modelWithMalformedProvenance: components['schemas']['AIMModelResource'] =
+      {
+        ...mockModel,
+        metadata: {
+          ...mockModel.metadata,
+          annotations: {
+            [TRAINING_HYPERPARAMETERS_ANNOTATION]: 'not-json',
+            [TRAINING_DATASETS_ANNOTATION]: 'not-json',
+          },
+        },
+      };
+
+    render(
+      <ModelDetailsModal
+        isOpen
+        onOpenChange={onOpenChangeMock}
+        model={modelWithMalformedProvenance}
+      />,
+    );
+
+    expect(
+      screen.queryByText('list.actions.details.modal.fields.hyperparameters'),
+    ).not.toBeInTheDocument();
+  });
+
+  it('omits unset training hyperparameters', () => {
+    const modelWithPartialProvenance: components['schemas']['AIMModelResource'] =
+      {
+        ...mockModel,
+        metadata: {
+          ...mockModel.metadata,
+          annotations: {
+            [TRAINING_HYPERPARAMETERS_ANNOTATION]:
+              '{"batchSize":null,"epochs":3,"learningRate":null,"lora":null}',
+          },
+        },
+      };
+
+    render(
+      <ModelDetailsModal
+        isOpen
+        onOpenChange={onOpenChangeMock}
+        model={modelWithPartialProvenance}
+      />,
+    );
+
+    expect(
+      screen.getByText('list.actions.details.modal.fields.epochs: 3'),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText(/list.actions.details.modal.fields.batchSize/),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(/list.actions.details.modal.fields.learningRate/),
     ).not.toBeInTheDocument();
   });
 

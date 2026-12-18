@@ -184,6 +184,20 @@ describe('DeployCustomAIMDrawer', () => {
     expect(screen.getByText(sourceUri)).toBeInTheDocument();
   });
 
+  it('tells the user a speech-to-text model serves transcription, not chat', () => {
+    renderDrawer({ capability: 'transcription' });
+    expect(
+      screen.getByText('deployCustomAIMDrawer.header.transcription'),
+    ).toBeInTheDocument();
+  });
+
+  it('shows no capability note for a chat model', () => {
+    renderDrawer();
+    expect(
+      screen.queryByTestId('deploy-custom-aim-capability'),
+    ).not.toBeInTheDocument();
+  });
+
   it('renders the display-name input', () => {
     renderDrawer();
     expect(

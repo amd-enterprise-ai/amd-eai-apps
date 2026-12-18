@@ -8,7 +8,10 @@ import {
   TimeSeriesData,
 } from '@amdenterpriseai/types';
 import { apiClient, getApiClientErrorMessage } from '@/lib/api-client';
-import { WorkspaceDeploymentPayload } from '@/types/workspaces';
+import {
+  WorkspaceCatalogItem,
+  WorkspaceDeploymentPayload,
+} from '@/types/workspaces';
 import type { components, operations } from '@/types/api';
 import { APIRequestError } from '@amdenterpriseai/utils/app';
 
@@ -78,8 +81,8 @@ export const listWorkloadsPage = async (
  * list (e.g., joining workloads against AIM services or models).
  *
  * Errors propagate to the caller so React Query can surface them; see
- * `listAllInferenceDeployments` / `listAllProjectFineTunedModels` for
- * the alternative silent-degrade pattern used in join paths.
+ * `listAllProjectFineTunedModels` for the alternative silent-degrade
+ * pattern used in join paths.
  */
 export const listAllWorkloads = async (
   projectId: string,
@@ -267,6 +270,29 @@ export const getTickGap = (
     ? 36
     : undefined;
 };
+
+const WORKSPACE_CARD_STATUSES: components['schemas']['WorkloadStatus'][] = [
+  'Running',
+  'Pending',
+  'Failed',
+];
+
+/**
+ * The workloads a workspace catalog card reports: the running, pending or failed
+ * workloads deployed from the catalog item, limited to the user's own for per-user
+ * workspaces. Matched by id because workload names differ from the catalog item name.
+ */
+export const workloadsForCatalogItem = (
+  item: Pick<WorkspaceCatalogItem, 'id' | 'usageScope'>,
+  workloads: WorkloadResponse[],
+  userEmail: string | null | undefined,
+): WorkloadResponse[] =>
+  workloads.filter(
+    (workload) =>
+      workload.chartId === item.id &&
+      WORKSPACE_CARD_STATUSES.includes(workload.status) &&
+      (workload.createdBy === userEmail || item.usageScope !== 'user'),
+  );
 
 export const deployWorkspace = async (
   projectId: string,

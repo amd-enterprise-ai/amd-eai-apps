@@ -58,14 +58,22 @@ func getNodeStatus(node *corev1.Node) (string, bool) {
 }
 
 func getGPUInfo(node *corev1.Node) *GPUInformation {
-	gpuCapacity, exists := node.Status.Capacity[GPUCapacityKey]
-	if !exists {
+	gpuCapacity, hasCapacity := node.Status.Capacity[GPUCapacityKey]
+	gpuAllocatable, hasAllocatable := node.Status.Allocatable[GPUCapacityKey]
+	if (!hasCapacity || gpuCapacity.Value() == 0) && (!hasAllocatable || gpuAllocatable.Value() == 0) {
 		return nil
 	}
 
-	gpuCount := gpuCapacity.Value()
-	if gpuCount == 0 {
-		return nil
+	// The count comes from Allocatable, not Capacity: the device plugin drops unhealthy GPUs from
+	// Allocatable only, and quotas sized from Capacity would admit workloads the scheduler can never
+	// place. A GPU node whose GPUs are all unhealthy still reports a count of 0 rather than omitting
+	// GPU information, because an omitted section leaves the previously reported count in place.
+	// Only a wholly unpopulated Allocatable falls back to Capacity, matching the Kubernetes rule that
+	// Allocatable defaults to Capacity. A populated Allocatable without a GPU entry means the
+	// scheduler places no GPU workloads on the node, so the count is 0.
+	gpuCount := gpuAllocatable.Value()
+	if len(node.Status.Allocatable) == 0 {
+		gpuCount = gpuCapacity.Value()
 	}
 
 	labels := node.Labels

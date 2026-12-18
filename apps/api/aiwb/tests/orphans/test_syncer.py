@@ -43,6 +43,7 @@ async def test_enabled_reclaims_orphaned_data() -> None:
     session = session_holding_the_lock()
 
     with (
+        patch("app.orphans.syncer.API_KEYS_MANAGEMENT_ENABLED", True),
         patch("app.orphans.syncer._minio_client", MagicMock(spec=MinioClient)),
         patch("app.orphans.syncer._openbao_client", MagicMock()),
         patch("app.orphans.syncer.get_namespaces", AsyncMock(return_value=[MagicMock()])),
@@ -51,6 +52,7 @@ async def test_enabled_reclaims_orphaned_data() -> None:
         await reclaim_orphaned_data(session, MagicMock())
 
     assert len(reclaim.await_args_list[0].args) == 5
+    assert reclaim.await_args_list[0].kwargs["reclaim_keys"] is True
     assert "pg_try_advisory_xact_lock" in str(session.scalar.await_args.args[0])
 
 
@@ -101,6 +103,21 @@ async def test_without_credential_store_nothing_is_attempted() -> None:
 
     reclaim.assert_not_called()
     session.scalar.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_without_key_management_reclamation_needs_no_credential_store(db_session: AsyncSession) -> None:
+    with (
+        patch("app.orphans.syncer.API_KEYS_MANAGEMENT_ENABLED", False),
+        patch("app.orphans.syncer._minio_client", MagicMock(spec=MinioClient)),
+        patch("app.orphans.syncer._openbao_client", None),
+        patch("app.orphans.syncer.get_namespaces", AsyncMock(return_value=[MagicMock()])),
+        patch("app.orphans.syncer.reclaim", AsyncMock()) as reclaim,
+    ):
+        await reclaim_orphaned_data(db_session, MagicMock())
+
+    assert reclaim.await_args is not None
+    assert reclaim.await_args.kwargs["reclaim_keys"] is False
 
 
 @pytest.mark.asyncio

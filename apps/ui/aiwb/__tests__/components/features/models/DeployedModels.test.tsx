@@ -16,6 +16,7 @@ import { mockModels } from '@/__mocks__/services/app/models.data';
 import { listAllProjectFineTunedModels } from '@/lib/app/models';
 import { listAllWorkloads } from '@/lib/app/workloads';
 import { resolveAIMServiceDisplay } from '@/lib/app/aims';
+import { listCustomModels } from '@/lib/app/custom-models';
 import {
   deleteInferenceDeployment,
   getInferenceModel,
@@ -26,11 +27,25 @@ import type { Workload } from '@/types/workloads';
 import {
   AIM_DISPLAY_NAME_ANNOTATION,
   NAMESPACE_AIM_MODEL_LABEL,
+  type AggregatedAIM,
 } from '@/types/aims';
 
 import DeployedModels from '@/components/features/models/DeployedModels';
 
 import wrapper from '@/__tests__/ProviderWrapper';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+
+// A client whose cache already holds data for `queryKey`, so the component's
+// first read is a refetch over cached data rather than a first load.
+const cachedClientWrapper = (queryKey: unknown[], data: unknown) => {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  queryClient.setQueryData(queryKey, data);
+  return ({ children }: { children: React.ReactNode }) => (
+    <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+  );
+};
 import { Mock, vi } from 'vitest';
 
 /** next-i18next key resolved to the row overflow menu trigger (ThreeDotActionsDropdown aria-label). */
@@ -79,6 +94,11 @@ vi.mock('@/lib/app/aims', async (importOriginal) => ({
   // tests that exercise profile rendering override via mockResolvedValue.
   getAimClusterProfilesByAimIds: vi.fn().mockResolvedValue([]),
   getProjectAimProfilesByAimIds: vi.fn().mockResolvedValue([]),
+}));
+
+vi.mock('@/lib/app/custom-models', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/app/custom-models')>()),
+  listCustomModels: vi.fn().mockResolvedValue([]),
 }));
 
 vi.mock('@/lib/app/inference', () => ({
@@ -541,6 +561,57 @@ describe('DeployedModels', () => {
     });
   });
 
+  it('shows a load error, not an empty table, when deployments cannot be read', async () => {
+    mockGetAimServices.mockRejectedValue(new Error('Bad Gateway'));
+
+    await act(async () => {
+      render(<DeployedModels />, { wrapper });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('error.fetchFailed.title')).toBeInTheDocument();
+    });
+    expect(screen.queryByText('Llama 7B Inference')).not.toBeInTheDocument();
+  });
+
+  it('shows a load error instead of stale deployments when a refresh fails', async () => {
+    mockGetAimServices.mockRejectedValue(new Error('Bad Gateway'));
+
+    await act(async () => {
+      render(<DeployedModels />, {
+        wrapper: cachedClientWrapper(
+          ['project', 'test-project', 'aim-services'],
+          [],
+        ),
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('error.fetchFailed.title')).toBeInTheDocument();
+    });
+    expect(screen.queryByText('Llama 7B Inference')).not.toBeInTheDocument();
+  });
+
+  it('shows deployments again when the user retries after a load error', async () => {
+    mockGetAimServices.mockRejectedValueOnce(new Error('Bad Gateway'));
+
+    await act(async () => {
+      render(<DeployedModels />, { wrapper });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('error.fetchFailed.title')).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByText('error.refreshActionLabel'));
+
+    await waitFor(() => {
+      expect(screen.getByText('Llama 7B Inference')).toBeInTheDocument();
+    });
+    expect(
+      screen.queryByText('error.fetchFailed.title'),
+    ).not.toBeInTheDocument();
+  });
+
   it('displays correct workload status badges', async () => {
     await act(async () => {
       render(<DeployedModels />, { wrapper });
@@ -598,6 +669,30 @@ describe('DeployedModels', () => {
       );
       expect(dateCells.length).toBeGreaterThan(0);
     });
+  });
+
+  it('offers no chat or connect for an AIM row whose deployment cannot be found', async () => {
+    // The row names an AIM, but no deployment backs it, so what it serves is
+    // unknown; it must not fall back to chat.
+    mockListWorkloads.mockResolvedValue([
+      { ...mockWorkloads[0], aimId: 'missing-aim' },
+    ]);
+
+    await act(async () => {
+      render(<DeployedModels />, { wrapper });
+    });
+    await waitFor(() => {
+      expect(screen.getByText('Llama 7B Inference')).toBeInTheDocument();
+    });
+
+    await act(async () => {
+      fireEvent.click(
+        screen.getAllByRole('button', { name: ROW_OVERFLOW_MENU_KEY })[0],
+      );
+    });
+    await screen.findByTestId('details');
+    expect(screen.queryByTestId('chat')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('connect')).not.toBeInTheDocument();
   });
 
   it('shows correct row actions based on workload status and type', async () => {
@@ -1073,6 +1168,196 @@ describe('DeployedModels', () => {
     expect(
       screen.queryByText('actions.connect.modal.openChat'),
     ).not.toBeInTheDocument();
+  });
+
+  it('withholds chat and connect for a custom deployment it cannot classify, and retries on refresh', async () => {
+    // A custom deployment may be speech-to-text; until its model's tags are
+    // known, guessing chat would offer a chat surface it cannot serve.
+    const customService = createMockAimService(
+      'workload-32',
+      'unclassified-custom',
+      {
+        metadata: {
+          name: 'wb-aim-unclassified',
+          namespace: 'test-project',
+          uid: 'uid-workload-32',
+          labels: { [NAMESPACE_AIM_MODEL_LABEL]: 'true' },
+          annotations: {},
+          creationTimestamp: '2023-01-11T00:00:00Z',
+          ownerReferences: [],
+        },
+      },
+    );
+    mockGetAimServices.mockResolvedValue([customService]);
+    mockListWorkloads.mockResolvedValue([]);
+    vi.mocked(listCustomModels).mockRejectedValue(new Error('unavailable'));
+    mockResolveAIMServiceDisplay.mockReturnValue({
+      canonicalName: 'unclassified-custom',
+      imageVersion: '',
+      metric: 'default',
+      title: 'Custom',
+      name: 'wb-aim-unclassified',
+      tags: [],
+    });
+
+    await act(async () => {
+      render(<DeployedModels />, { wrapper });
+    });
+    await waitFor(() => {
+      expect(listCustomModels).toHaveBeenCalled();
+      expect(
+        screen.getAllByRole('button', { name: ROW_OVERFLOW_MENU_KEY }).length,
+      ).toBeGreaterThan(0);
+    });
+
+    vi.mocked(listCustomModels).mockClear();
+    fireEvent.click(screen.getByRole('button', { name: /refresh/i }));
+    await waitFor(() => {
+      expect(listCustomModels).toHaveBeenCalled();
+    });
+
+    await act(async () => {
+      fireEvent.click(
+        screen.getAllByRole('button', { name: ROW_OVERFLOW_MENU_KEY })[0],
+      );
+    });
+    await screen.findByTestId('details');
+    expect(screen.queryByTestId('chat')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('connect')).not.toBeInTheDocument();
+  });
+
+  it('suppresses chat and uses the transcription snippet for a custom speech-to-text deployment', async () => {
+    // The inference API classifies every custom model as chat, and the cluster
+    // catalog has no entry for it; the capability comes from the custom model's
+    // own source tags.
+    const customService = createMockAimService(
+      'workload-31',
+      'whisper-custom',
+      {
+        metadata: {
+          name: 'wb-aim-whisper',
+          namespace: 'test-project',
+          uid: 'uid-workload-31',
+          labels: { [NAMESPACE_AIM_MODEL_LABEL]: 'true' },
+          annotations: {},
+          creationTimestamp: '2023-01-11T00:00:00Z',
+          ownerReferences: [],
+        },
+      },
+    );
+    mockGetAimServices.mockResolvedValue([customService]);
+    mockListWorkloads.mockResolvedValue([]);
+    vi.mocked(listCustomModels).mockResolvedValue([
+      {
+        repository: 'whisper-custom',
+        // Tags edited to look like chat; the recorded capability decides.
+        aggregated: { tags: ['text-generation'], capability: 'transcription' },
+      } as unknown as AggregatedAIM,
+    ]);
+    mockResolveAIMServiceDisplay.mockReturnValue({
+      canonicalName: 'whisper-custom',
+      imageVersion: '',
+      metric: 'default',
+      title: 'Whisper',
+      name: 'wb-aim-whisper',
+      tags: [],
+    });
+
+    await act(async () => {
+      render(<DeployedModels />, { wrapper });
+    });
+
+    await waitFor(() => {
+      expect(listCustomModels).toHaveBeenCalled();
+      expect(
+        screen.getAllByRole('button', { name: ROW_OVERFLOW_MENU_KEY }).length,
+      ).toBeGreaterThan(0);
+    });
+
+    await act(async () => {
+      fireEvent.click(
+        screen.getAllByRole('button', { name: ROW_OVERFLOW_MENU_KEY })[0],
+      );
+    });
+
+    const connectAction = await screen.findByTestId('connect');
+    expect(screen.queryByTestId('chat')).not.toBeInTheDocument();
+
+    await act(async () => {
+      fireEvent.click(connectAction);
+    });
+
+    await waitFor(() => {
+      expect(document.body).toHaveTextContent('/v1/audio/transcriptions');
+    });
+  });
+
+  it('keeps chat and the chat snippet for a custom chat deployment', async () => {
+    // The inference API classifies every custom model as chat, and the cluster
+    // catalog has no entry for it; the capability comes from the custom model's
+    // own source tags.
+    const customService = createMockAimService(
+      'workload-31',
+      'whisper-custom',
+      {
+        metadata: {
+          name: 'wb-aim-whisper',
+          namespace: 'test-project',
+          uid: 'uid-workload-31',
+          labels: { [NAMESPACE_AIM_MODEL_LABEL]: 'true' },
+          annotations: {},
+          creationTimestamp: '2023-01-11T00:00:00Z',
+          ownerReferences: [],
+        },
+      },
+    );
+    mockGetAimServices.mockResolvedValue([customService]);
+    mockListWorkloads.mockResolvedValue([]);
+    vi.mocked(listCustomModels).mockResolvedValue([
+      {
+        repository: 'whisper-custom',
+        aggregated: { capability: 'chat' },
+      } as unknown as AggregatedAIM,
+    ]);
+    mockResolveAIMServiceDisplay.mockReturnValue({
+      canonicalName: 'whisper-custom',
+      imageVersion: '',
+      metric: 'default',
+      title: 'Whisper',
+      name: 'wb-aim-whisper',
+      tags: [],
+    });
+
+    await act(async () => {
+      render(<DeployedModels />, { wrapper });
+    });
+
+    await waitFor(() => {
+      expect(listCustomModels).toHaveBeenCalled();
+      expect(
+        screen.getAllByRole('button', { name: ROW_OVERFLOW_MENU_KEY }).length,
+      ).toBeGreaterThan(0);
+    });
+
+    await act(async () => {
+      fireEvent.click(
+        screen.getAllByRole('button', { name: ROW_OVERFLOW_MENU_KEY })[0],
+      );
+    });
+
+    // The other half of the policy: a custom model classified as chat keeps the
+    // chat action and the chat-completions snippet.
+    const connectAction = await screen.findByTestId('connect');
+    expect(screen.getByTestId('chat')).toBeInTheDocument();
+
+    await act(async () => {
+      fireEvent.click(connectAction);
+    });
+
+    await waitFor(() => {
+      expect(document.body).toHaveTextContent('/v1/chat/completions');
+    });
+    expect(document.body).not.toHaveTextContent('/v1/audio/transcriptions');
   });
 
   it('displays no data indicator for workload without AIM or Model', async () => {

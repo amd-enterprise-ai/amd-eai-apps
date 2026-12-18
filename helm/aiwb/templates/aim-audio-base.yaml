@@ -1,0 +1,31 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+#
+# SPDX-License-Identifier: MIT
+
+{{- if .Values.aim.audioBase.enabled }}
+{{- $image := required "aim.audioBase.image is required when aim.audioBase.enabled is true" .Values.aim.audioBase.image }}
+{{- $pathComponent := "[a-z0-9]+(([._]|__|-+)[a-z0-9]+)*" }}
+{{- $domainComponent := "[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?" }}
+{{- $registry := printf "(%s(\\.%s)*|\\[[a-fA-F0-9:]+\\])(:[0-9]+)?" $domainComponent $domainComponent }}
+{{- $taggedImage := printf "^(%s/)?%s(/%s)*:[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$" $registry $pathComponent $pathComponent }}
+{{- if not (regexMatch $taggedImage $image) }}
+{{- fail "aim.audioBase.image must be a valid container repository with an explicit tag and no digest when aim.audioBase.enabled is true; onboarding selections do not support digest references" }}
+{{- end }}
+{{- $repositoryTail := $image | splitList "/" | last | splitList ":" | first }}
+{{- $nameLabel := "[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?" }}
+{{- if or (gt (len $repositoryTail) 253) (not (regexMatch (printf "^%s(\\.%s)*$" $nameLabel $nameLabel) $repositoryTail)) }}
+{{- fail "aim.audioBase.image repository tail must be a Kubernetes DNS subdomain with labels of at most 63 characters and a total length of at most 253 characters; onboarding uses it as the base model name" }}
+{{- end }}
+apiVersion: aim.eai.amd.com/v1alpha2
+kind: AIMClusterModel
+metadata:
+  name: {{ include "aiwb.fullname" . }}-audio-base
+  labels:
+    {{- include "aiwb.labels" . | nindent 4 }}
+spec:
+  image: {{ $image | quote }}
+  {{- with .Values.aim.audioBase.imagePullSecrets }}
+  imagePullSecrets:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+{{- end }}

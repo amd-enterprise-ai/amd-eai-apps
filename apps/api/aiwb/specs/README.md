@@ -46,11 +46,11 @@ uv run --project .. robot --argumentfile arguments.txt .
 # Run everything except the AIM catalog — the usual choice, see "AIM Catalog Tests" below
 uv run --project .. robot --argumentfile arguments.txt --exclude aim-catalog .
 
-# Run smoke tests (quick validation)
+# Run the smoke tests applicable to the current cluster
 uv run --project .. robot --argumentfile arguments.txt --include smoke .
 
-# Exclude GPU-intensive tests
-uv run --project .. robot --argumentfile arguments.txt --exclude gpu .
+# Exclude GPU-tagged tests (without this, a GPU cluster runs them and a CPU cluster reports them not applicable)
+uv run --project .. robot --argumentfile arguments.txt --exclude "requires-gpu*" .
 
 # Run a single test suite
 uv run --project .. robot --argumentfile arguments.txt aims.robot
@@ -68,22 +68,33 @@ uv run --project .. robot --argumentfile arguments.txt --rerunfailed results/out
 **Common tag filtering patterns:**
 
 ```bash
-# Quick smoke test (no GPU required)
-uv run --project .. robot --argumentfile arguments.txt --include smoke --exclude gpu .
+# Quick smoke test with no GPU-tagged tests
+uv run --project .. robot --argumentfile arguments.txt --include smoke --exclude "requires-gpu*" .
 
-# Run all tests except GPU-intensive ones
-uv run --project .. robot --argumentfile arguments.txt --exclude gpu .
+# Run every test applicable to the current cluster, minus GPU-tagged ones
+uv run --project .. robot --argumentfile arguments.txt --exclude "requires-gpu*" .
 
 # Run against a cluster that publishes no AIM image catalog (Custom Models and adapter
 # serving cannot pick a model there). A device and a catalog are separate things, so this
-# exclusion is separate from --exclude gpu and each is dropped on its own.
-uv run --project .. robot --argumentfile arguments.txt --exclude gpu --exclude needs-aim-images .
+# exclusion is separate from the GPU-tagged tests (`requires-gpu*`) and each is dropped on its own.
+uv run --project .. robot --argumentfile arguments.txt --exclude needs-aim-images .
 
 # Run only AIM-related tests
 uv run --project .. robot --argumentfile arguments.txt --include aims .
 
 # Run only dataset tests
 uv run --project .. robot --argumentfile arguments.txt --include datasets .
+```
+
+**Installations that leave access control to a third party:** `third_party_access_control.robot`
+(tag `third-party-access-control`) covers installs made without API key management
+(`apiKeysManagement.enabled=false`) and without external publishing (`aim.routing.enabled=false`).
+Those are install-time choices, so each scenario checks the choice it is about and is skipped on any
+other installation. A default installation therefore reports them as skipped, and they need no
+exclusion; run them against an installation made that way:
+
+```bash
+uv run --project .. robot --argumentfile arguments.txt --include third-party-access-control .
 ```
 
 ## Test Suites

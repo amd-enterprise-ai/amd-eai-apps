@@ -88,17 +88,56 @@ class FinetuneRecipeSelector:
     """Keyword library for selecting fine-tuning recipes by serving capability."""
 
     @staticmethod
+    def lora_offer_check_keyword(offered):
+        """Return the name of the wizard check matching whether LoRA output should be offered."""
+        if offered:
+            return "LoRA fine-tuning should stay on offer"
+        return "LoRA fine-tuning should be withheld and explained"
+
+    @staticmethod
+    def find_lora_recipe_and_expected_adapter_offer(finetunable_models, cluster_profiles):
+        """Return a non-gated LoRA recipe and whether the wizard should offer LoRA output.
+
+        Prefers a base model whose published profiles withhold adapter serving, because that
+        is the case where the wizard has to act; on a cluster where every such base model can
+        serve adapters it falls back to one that can, where LoRA must stay on offer. Either
+        way the wizard's behaviour is checked against what this cluster's catalog publishes,
+        so the scenario never needs to skip.
+
+        Returns:
+            A two-item list ``[canonicalName, offered]``, or ``["", False]`` when the cluster
+            has no non-gated LoRA recipe at all.
+        """
+        without = _first_non_gated_lora_recipe(
+            finetunable_models, cluster_profiles, want_adapter_support=False
+        )
+        if without:
+            return [without, False]
+        with_support = _first_non_gated_lora_recipe(
+            finetunable_models, cluster_profiles, want_adapter_support=True
+        )
+        if with_support:
+            return [with_support, True]
+        # A base model the catalog is silent about keeps the option offered.
+        for model in finetunable_models or []:
+            if model.get("trainingType") == "lora" and model.get("hfTokenRequired") is False:
+                if model.get("canonicalName"):
+                    return [model["canonicalName"], True]
+        return ["", False]
+
+    @staticmethod
     def find_lora_recipe_with_adapter_support(finetunable_models, cluster_profiles):
         """Return the canonicalName of a LoRA recipe whose base model can serve adapters.
 
-        The positive counterpart of ``find_lora_recipe_without_adapter_support``, and the
-        only safe pick for a scenario that goes on to choose LoRA output: taking the
+        The only safe pick for a scenario that goes on to choose LoRA output: taking the
         alphabetically first LoRA recipe instead would silently land on a base model whose
         adapters cannot be served, where the wizard now withholds the option and the
         scenario would wait for a radio that never becomes selectable.
 
-        Takes the same two listings, joined the same way. Namespace-scoped profiles must
-        not be passed in — see ``find_lora_recipe_without_adapter_support``.
+        Takes the finetunable-models listing and the CLUSTER-scoped profiles listing,
+        joined on ``canonicalName`` == ``spec.aimId``. Namespace-scoped profiles must not be
+        passed in: they publish an empty ``spec.features``, so every base model would look
+        adapter-incapable.
 
         Returns:
             The canonicalName of the first matching recipe, or "" when no LoRA-capable base
@@ -109,40 +148,4 @@ class FinetuneRecipeSelector:
             finetunable_models,
             cluster_profiles,
             want_adapter_support=True,
-        )
-
-    @staticmethod
-    def find_lora_recipe_without_adapter_support(finetunable_models, cluster_profiles):
-        """Return the canonicalName of a LoRA recipe whose base model cannot serve adapters.
-
-        Args:
-            finetunable_models: the ``data`` list of GET /v1/fine-tuning/models — recipe
-                entries carrying ``canonicalName``, ``trainingType`` and ``hfTokenRequired``.
-            cluster_profiles: the ``data`` list of GET /v1/inference/profiles, i.e.
-                CLUSTER-scoped AIMClusterProfile resources. Namespace-scoped profiles must
-                not be passed in: they currently publish an empty ``spec.features`` for
-                unrelated engine-side reasons, so every base model would look
-                adapter-incapable and the scenario would assert on a false positive.
-
-        A base model counts as adapter-capable when at least one cluster profile for its
-        aimId is Ready *and* declares ``adapters`` in ``spec.features``.
-
-        The recipe list is joined to the profile list on ``canonicalName`` == ``spec.aimId``.
-        These are separate fields — the recipe overlay's ``canonicalName`` and its
-        ``aimManifest.aimId`` — that mirror each other in every published overlay; the
-        fine-tuning listing does not expose the aimId, so this is the only join available to
-        a caller. Comparison is case-insensitive so a catalog that differs only in the casing
-        of a Hugging Face repository id still joins.
-
-        Returns:
-            The canonicalName of the first matching recipe, or "" when no LoRA-capable base
-            model on this cluster publishes a profile that withholds adapter serving — letting
-            the caller skip rather than fail, since the restriction cannot be provoked at all
-            on such a cluster. A base model with no published profile at all does not count:
-            the wizard treats catalog silence as unknown and keeps the option offered.
-        """
-        return _first_non_gated_lora_recipe(
-            finetunable_models,
-            cluster_profiles,
-            want_adapter_support=False,
         )

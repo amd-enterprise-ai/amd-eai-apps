@@ -154,7 +154,8 @@ spec:
         decodingStrategy: None
         metadataPolicy: None
       secretKey: minio-secret-key
-  refreshInterval: 1h
+  # Poll promptly so a missed initial secret-store sync recovers before workloads time out.
+  refreshInterval: 15s
   secretStoreRef:
     kind: ClusterSecretStore
     name: openbao-secret-store
@@ -192,13 +193,27 @@ EOF
         SECRET_STATUS=$(echo $SECRET_RESP | jq -r '.data[] | select(.name=="'"$SECRET_NAME"'") | .status')
         SECRET_ID=$(echo $SECRET_RESP | jq -r '.data[] | select(.name=="'"$SECRET_NAME"'") | .id')
 
-        if [ "$SECRET_STATUS" == "Synced" ] || [ "$SECRET_STATUS" == "Unassigned" ]; then
+        if [ "$SECRET_STATUS" == "Synced" ]; then
             echo "Secret is ready!"
             break
         fi
         echo "Secret status: $SECRET_STATUS.  Waiting $SLEEP_INTERVAL seconds... ($i/$TIMEOUT seconds elapsed)"
         sleep $SLEEP_INTERVAL
     done
+
+    # A credential that is merely late is handled by the poll above. One that is wrong — a bad
+    # remote key, a missing store policy — never syncs at all, and without this check the loop
+    # would fall through and build storage around an unusable or empty secret id. Unassigned is
+    # not ready either: with no project assignment no credentials reach the project namespace.
+    if [ "$SECRET_STATUS" != "Synced" ]; then
+        echo "ERROR: Secret '$SECRET_NAME' did not sync within $TIMEOUT seconds (last status: $SECRET_STATUS)."
+        exit 1
+    fi
+
+    if [ -z "$SECRET_ID" ] || [ "$SECRET_ID" == "null" ]; then
+        echo "ERROR: Secret '$SECRET_NAME' reported status $SECRET_STATUS but carries no id."
+        exit 1
+    fi
 
     STORAGE_IN_PROJECT=$(curl -X 'GET' \
     "${AIRM_API_URL}/v1/projects/${PROJECT_ID}/storages" \

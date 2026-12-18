@@ -19,9 +19,7 @@ import { getPageTranslations } from '@/utils/i18n';
 import {
   displayFixedNumber,
   displayHumanReadableBytes,
-  DOCS_RESOURCE_MANAGER_BASE,
   getCurrentTimeRange,
-  WithDocumentationLink,
 } from '@amdenterpriseai/utils/app';
 import { authOptions } from '@amdenterpriseai/utils/server';
 
@@ -44,7 +42,7 @@ interface Props {
 
 const translationKeySet = ['clusters', 'common', 'workloads'] as const;
 
-const NodeDetailPage: React.FC<Props> & WithDocumentationLink = ({ node }) => {
+const NodeDetailPage: React.FC<Props> = ({ node }) => {
   const { t } = useTranslation(translationKeySet);
   const router = useRouter();
   const { isAdministrator } = useAccessControl();
@@ -158,8 +156,6 @@ const NodeDetailPage: React.FC<Props> & WithDocumentationLink = ({ node }) => {
     </div>
   );
 };
-
-NodeDetailPage.documentationLink = `${DOCS_RESOURCE_MANAGER_BASE}/clusters/node-metrics.html`;
 
 export default NodeDetailPage;
 

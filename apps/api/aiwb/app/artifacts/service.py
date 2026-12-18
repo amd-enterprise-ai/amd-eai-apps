@@ -6,17 +6,28 @@
 
 import asyncio
 import datetime
+import hashlib
+import threading
+import weakref
+import zipfile
 from collections import defaultdict
+from collections.abc import AsyncGenerator, Generator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, Literal, NamedTuple
 from urllib.parse import urlparse
 from uuid import UUID, uuid4
 
+import pydantic
 from loguru import logger
 from minio.error import S3Error
+from starlette.concurrency import iterate_in_threadpool
+from starlette.responses import StreamingResponse
+from starlette.types import Receive, Scope, Send
 
 from api_common.collections import PaginationMetadata, paginate_list
 from api_common.exceptions import (
+    BaseApiException,
     ConflictException,
     DeletionConflictException,
     ExternalServiceError,
@@ -42,21 +53,36 @@ from ..aims.utils import ServedWeights, adapter_serves
 from ..config import AIWB_METADATA_PREFIX, SUBMITTER_ANNOTATION
 from ..dispatch.kube_client import KubernetesClient
 from ..minio import MinioClient
-from ..minio.client import map_s3_error_to_domain_exception
+from ..minio.client import handle_s3_operation, map_s3_error_to_domain_exception
 from ..minio.config import MINIO_BUCKET
 from ..minio.credentials import minio_credentials_env, verify_minio_credentials_secret
+from ..models.schemas import FinetuningHyperparameters
 from ..models.utils import (
     delete_from_s3,
     delete_object_from_s3,
     get_adapter_artifact_prefix,
     get_adapter_artifacts_root,
 )
-from ..workloads.constants import DESCRIPTION_ANNOTATION, DISPLAY_NAME_ANNOTATION
-from .manifest import ADAPTER_MANIFEST_FILENAME, AdapterManifest, read_adapter_manifest, write_adapter_manifest
+from ..workloads.constants import (
+    DESCRIPTION_ANNOTATION,
+    DISPLAY_NAME_ANNOTATION,
+    TRAINING_DATASETS_ANNOTATION,
+    TRAINING_HYPERPARAMETERS_ANNOTATION,
+)
+from .config import MAX_EXPORT_BYTES, MAX_EXPORT_SIZE_MB
+from .manifest import (
+    ADAPTER_MANIFEST_FILENAME,
+    AdapterManifest,
+    TrainingDatasetRef,
+    read_adapter_manifest,
+    serialize_adapter_manifest,
+    write_adapter_manifest,
+)
 from .readiness import OBJECT_MISSING_CODE, READINESS_ADAPTER_CONCURRENCY, split_s3_uri, stat_readiness
 from .schemas import (
     MAX_ARTIFACT_FILES,
     MAX_ARTIFACT_LISTING_ENTRIES,
+    MULTIPART_PART_SIZE_BYTES,
     REQUIRED_PEFT_FILENAMES,
     ArtifactDownloadResponse,
     ArtifactResponse,
@@ -64,16 +90,102 @@ from .schemas import (
     ArtifactsList,
     ArtifactStorage,
     ArtifactType,
+    CompleteMultipartUploadRequest,
     CreateArtifactRequest,
     CreateArtifactResponse,
     DownloadInstruction,
     ListArtifactsQuery,
+    MultipartUploadPartInstruction,
     ReadinessState,
+    SignMultipartPartsRequest,
+    SignMultipartPartsResponse,
+    StartMultipartUploadRequest,
+    StartMultipartUploadResponse,
     UploadInstruction,
+    check_hyperparameter_bounds,
     path_escapes_prefix,
 )
 
 _PRESIGNED_URL_EXPIRY = datetime.timedelta(minutes=15)
+
+# Deflate level for an export. Adapter weights compress well (a 926 MiB rank-64 adapter measured
+# 21 MiB at level 1 against 17 MiB at level 6), but level 6 took about twice as long, and the
+# compression runs on the API pod. Level 1 gets nearly all of the saving for half the CPU.
+EXPORT_COMPRESSION_LEVEL = 1
+
+# Larger than the default read size so a multi-GB weights file is not pulled eight kilobytes at a time.
+_EXPORT_CHUNK_BYTES = 1024 * 1024
+_MIB = 1024 * 1024
+
+# Longest slug an export filename carries. The name is echoed into a response header, and a display
+# name has no length limit of its own, so an unbounded slug could overrun a gateway's header limit or
+# the 255 bytes most filesystems allow a name once ".zip" is added.
+EXPORT_FILENAME_SLUG_MAX_LENGTH = 100
+
+# Exports compress on the API pod's CPU, so how many run at once is bounded per pod. A request over
+# the cap is refused with a retry hint rather than queued, because a queued request holds its client's
+# connection open for a wait nobody can estimate.
+#
+# A slot is taken before the response is returned, because a refusal can only become a 429 until the
+# first byte is sent; a slot taken inside the body generator would turn into a broken download after
+# the 200 went out. The slot is therefore released by the response itself, not only by the generator:
+# a generator that was never iterated never runs its `finally`, which is what a client leaving before
+# the first chunk produces. Between the handler returning the response and the server awaiting it
+# nothing of ours runs, so a request cancelled in that gap is covered by the response's finalizer.
+MAX_CONCURRENT_EXPORTS = 2
+# Roughly how long an export takes to finish, so a refused client is told when a slot is likely free.
+EXPORT_RETRY_AFTER_SECONDS = 30
+_export_slots = threading.BoundedSemaphore(MAX_CONCURRENT_EXPORTS)
+
+
+class ExportBusyException(BaseApiException):
+    """Raised when this pod is already serving as many exports as it allows."""
+
+
+class _ExportSlot:
+    """One held place under the export cap, which gives itself back at most once.
+
+    The body generator, the response and the response's finalizer all release it, whichever comes
+    first, and a ``BoundedSemaphore`` raises on a release beyond what it was acquired for.
+    """
+
+    def __init__(self) -> None:
+        if not _export_slots.acquire(blocking=False):
+            raise ExportBusyException(
+                f"This server is already preparing {MAX_CONCURRENT_EXPORTS} exports. Retry shortly."
+            )
+        # A release can only return to the semaphore that granted the slot, even if the module's is replaced.
+        self._semaphore: threading.BoundedSemaphore | None = _export_slots
+
+    def release(self) -> None:
+        semaphore, self._semaphore = self._semaphore, None
+        if semaphore is not None:
+            semaphore.release()
+
+
+class _ExportResponse(StreamingResponse):
+    """A streaming response that gives its export slot back however the response ends."""
+
+    def __init__(self, content: AsyncGenerator[bytes], slot: _ExportSlot, **kwargs: Any) -> None:
+        super().__init__(content, **kwargs)
+        self._content = content
+        self._slot = slot
+        # Backstop for a response that is dropped without ever being awaited, which leaves ``__call__``
+        # and the body generator's cleanup unrun. Only the slot's method is registered: naming the
+        # response would keep it alive and the finalizer would never fire.
+        weakref.finalize(self, slot.release)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            try:
+                # A body generator suspended at a yield (the client left mid-stream) only runs its own
+                # cleanup when closed, which would otherwise wait for garbage collection.
+                await self._content.aclose()
+            finally:
+                self._slot.release()
+
 
 MANAGED_BY_LABEL = "app.kubernetes.io/managed-by"
 MANAGED_BY_VALUE = "aiwb"
@@ -88,6 +200,23 @@ MANAGED_BY_VALUE = "aiwb"
 # the upload path mints the name and names the prefix after it. A future path that allocated a
 # prefix named after something else would have to relax that equality check, not this annotation.
 MANAGED_STORAGE_URI_ANNOTATION = f"{AIWB_METADATA_PREFIX}/managed-storage-uri"
+
+# Digests of the file paths an upload artifact declared at create. A multipart start is honoured only
+# for a declared path, which is what bounds both which keys and how many a caller can put under the
+# prefix: without it a direct API caller could push an artifact past MAX_ARTIFACT_FILES, after which
+# every download of it is refused. Digests rather than the paths themselves because 256 paths of up
+# to MULTIPART_PATH_MAX_BYTES would overrun the 256KB a Kubernetes annotation map is capped at.
+UPLOAD_FILE_DIGESTS_ANNOTATION = f"{AIWB_METADATA_PREFIX}/upload-file-digests"
+
+# Hex characters kept of each digest. Only membership is tested, and the caller who chose the
+# declared paths gains nothing by colliding with one of its own, so 64 bits is ample.
+_UPLOAD_FILE_DIGEST_LENGTH = 16
+
+
+def digest_upload_path(path: str) -> str:
+    """Short, stable fingerprint of a declared upload path, as recorded in the digests annotation."""
+    return hashlib.sha256(path.encode()).hexdigest()[:_UPLOAD_FILE_DIGEST_LENGTH]
+
 
 # The only artifact type this API exposes; other types share the CRD but are out of its scope.
 ADAPTER_ARTIFACT_TYPE = ArtifactType.ADAPTER.value
@@ -187,14 +316,22 @@ def _build_manifest(
     display_name: str | None,
     description: str | None,
     managed_storage_uri: str | None,
+    upload_files: list[str] | None = None,
 ) -> dict[str, Any]:
     annotations: dict[str, str] = {SUBMITTER_ANNOTATION: submitter}
+    if upload_files is not None:
+        annotations[UPLOAD_FILE_DIGESTS_ANNOTATION] = ",".join(sorted({digest_upload_path(f) for f in upload_files}))
     if display_name is not None:
         annotations[DISPLAY_NAME_ANNOTATION] = display_name
     if description is not None:
         annotations[DESCRIPTION_ANNOTATION] = description
     if managed_storage_uri is not None:
         annotations[MANAGED_STORAGE_URI_ANNOTATION] = managed_storage_uri
+    if request.hyperparameters is not None:
+        # Fine-tuning already writes this annotation on the adapters it produces, so an uploaded
+        # adapter sharing it is what lets LoraDetailsModal / TrainingProvenanceFields display one
+        # with no code of their own: both read the same annotation, regardless of how it was onboarded.
+        annotations[TRAINING_HYPERPARAMETERS_ANNOTATION] = request.hyperparameters.model_dump_json(by_alias=True)
 
     # Composed through the CR model rather than hand-written camelCase so the writer and the reader
     # cannot drift apart. model_id, rank, display_name and description are passed in because an
@@ -255,6 +392,20 @@ def _new_artifact_response(
     )
 
 
+def _require_externally_addressable(minio_external_client: MinioClient, url_kind: str, advice: str = "") -> None:
+    """Refuse to sign URLs for a storage endpoint callers outside the cluster cannot reach.
+
+    SigV4 covers the Host header, so a URL signed against an unreachable host cannot be repaired by
+    the caller. ``advice`` is appended for callers that have an alternative to offer.
+    """
+    if not minio_external_client.is_externally_addressable():
+        raise UnhealthyException(
+            f"Object storage endpoint '{minio_external_client.host}' is not reachable from outside the cluster, "
+            f"so no usable {url_kind} URL can be issued. Contact your platform administrator to set "
+            f"'minio.externalUrl' to the address clients reach object storage on.{advice}"
+        )
+
+
 def _batch_signing_instant() -> datetime.datetime:
     """The instant a batch of presigned URLs is stamped with, so they share one true deadline.
 
@@ -286,13 +437,11 @@ async def _create_with_upload(
     logs, or the resource status to say so. Refusing before the name is minted also means the
     rejection leaves no artifact behind.
     """
-    if not minio_external_client.is_externally_addressable():
-        raise UnhealthyException(
-            f"Object storage endpoint '{minio_external_client.host}' is not reachable from outside the cluster, "
-            "so no usable upload URL can be issued. Contact your platform administrator to set "
-            "'minio.externalUrl' to the address clients reach object storage on. Adapters whose weights are "
-            "already in object storage can still be registered with an 's3' source."
-        )
+    _require_externally_addressable(
+        minio_external_client,
+        "upload",
+        " Adapters whose weights are already in object storage can still be registered with an 's3' source.",
+    )
 
     resource_name = f"adapter-{uuid4().hex[:8]}"
     prefix = get_adapter_artifact_prefix(namespace, resource_name)
@@ -333,6 +482,7 @@ async def _create_with_upload(
         # AIWB allocated this prefix and is about to write to it, so deleting the artifact is what
         # reclaims it.
         managed_storage_uri=source_uri,
+        upload_files=upload_files,
     )
     artifact = await create_aim_artifact(kube_client, namespace, manifest)
 
@@ -397,9 +547,40 @@ async def _create_from_s3_source(
         rank = existing.rank if existing.rank is not None else request.rank
         display_name = existing.display_name or request.display_name
         description = existing.description or request.description
+        # An exported adapter carries the hyperparameters the Workbench recorded for it, so onboarding
+        # it back restores them unless the caller states their own. They are provenance, which must
+        # never fail an onboard on a field the caller never wrote, so a block that does not hold up
+        # is left behind rather than rejected.
+        recorded = existing.hyperparameters
+        if request.hyperparameters is None and recorded is not None:
+            recorded_lora = recorded.lora
+            recorded_rank = recorded_lora.rank if recorded_lora else None
+            problem = check_hyperparameter_bounds(recorded)
+            if problem is not None:
+                logger.warning(f"Not restoring the hyperparameters recorded at {source_uri}: {problem}.")
+            elif recorded_rank is not None and rank is not None and recorded_rank != rank:
+                logger.warning(
+                    f"Not restoring the hyperparameters recorded at {source_uri}: their LoRA rank "
+                    f"({recorded_rank}) differs from the adapter's rank ({rank})."
+                )
+            else:
+                # Same precedence as the request schema: a rank stated only as a hyperparameter is
+                # the adapter's canonical rank, since consumers never read the provenance annotation.
+                if rank is None:
+                    rank = recorded_rank
+                request = request.model_copy(update={"hyperparameters": recorded})
     else:
         model_id, rank = request.model_id, request.rank
         display_name, description = request.display_name, request.description
+
+    # The schema only agrees the request's two rank fields with each other; the manifest can still
+    # replace the rank afterwards, and provenance must not report a rank the spec does not carry.
+    submitted_lora = request.hyperparameters.lora if request.hyperparameters else None
+    if submitted_lora is not None and submitted_lora.rank is not None and submitted_lora.rank != rank:
+        raise ValidationException(
+            f"hyperparameters.lora.rank ({submitted_lora.rank}) does not match the adapter's rank ({rank}) "
+            f"recorded at {source_uri}"
+        )
 
     resource_name = f"adapter-{uuid4().hex[:8]}"
     manifest = _build_manifest(
@@ -459,6 +640,131 @@ async def create_adapter_artifact(
     if isinstance(request.source, ArtifactS3Source):
         return await _create_from_s3_source(kube_client, minio_client, namespace, request, submitter)
     return await _create_with_upload(kube_client, minio_client, minio_external_client, namespace, request, submitter)
+
+
+async def _require_upload_target(
+    kube_client: KubernetesClient, namespace: str, name: str, declared_path: str | None = None
+) -> str:
+    """Confirm an artifact is one AIWB allocated for upload and return its storage prefix.
+
+    Multipart upload only ever targets the prefix the upload path itself allocated and recorded in
+    `MANAGED_STORAGE_URI_ANNOTATION` at create time — never a fine-tuning run folder or a prefix
+    onboarded from storage the caller already owned, neither of which this API ever handed out
+    upload URLs for. When `declared_path` is given it must also be one of the files the artifact
+    declared at create.
+    """
+    artifact = await get_aim_artifact(kube_client, namespace, name)
+    if artifact is None or not is_platform_managed(artifact):
+        raise NotFoundException(f"Artifact '{name}' not found in namespace '{namespace}'")
+    if artifact.metadata.labels.get(MANAGED_BY_LABEL) != MANAGED_BY_VALUE:
+        raise ValidationException(f"Artifact '{name}' was not created for upload and has no multipart target.")
+    uri = artifact.metadata.annotations.get(MANAGED_STORAGE_URI_ANNOTATION)
+    prefix = get_adapter_artifact_prefix(namespace, name)
+    if not uri or split_s3_uri(uri) != (MINIO_BUCKET, prefix):
+        raise ValidationException(f"Artifact '{name}' has no object storage prefix allocated for upload.")
+    if declared_path is not None:
+        digests = artifact.metadata.annotations.get(UPLOAD_FILE_DIGESTS_ANNOTATION, "").split(",")
+        if digest_upload_path(declared_path) not in digests:
+            raise ValidationException(
+                f"'{declared_path}' is not one of the files artifact '{name}' declared at create."
+            )
+    return prefix
+
+
+# Storage codes that say AIWB's own credentials or bucket are wrong. The caller did nothing to cause
+# them and cannot fix them, so a multipart route reports them as an upstream failure (502) rather
+# than as the 403/404 `handle_s3_operation` would pick, which would tell the user they lack access.
+_AIWB_STORAGE_FAULT_CODES = frozenset({"AccessDenied", "InvalidAccessKeyId", "SignatureDoesNotMatch", "NoSuchBucket"})
+
+
+@contextmanager
+def _multipart_storage_call(operation: str, object_name: str) -> Generator[None]:
+    """Map every storage failure of a multipart call to a domain exception.
+
+    `handle_s3_operation` only maps `S3Error` and `S3SyncError`, so a transport failure (a reset
+    connection, a DNS error, or the bucket-location lookup the first presign makes) would reach the
+    caller as an unmapped 500 although the routes document object-storage failure as 502.
+    """
+    uri = f"s3://{MINIO_BUCKET}/{object_name}"
+    try:
+        with handle_s3_operation(operation, uri):
+            try:
+                yield
+            except S3Error as exc:
+                if exc.code in _AIWB_STORAGE_FAULT_CODES:
+                    raise ExternalServiceError(message=f"Failed {operation} at {uri}.", detail=str(exc)) from exc
+                raise
+    except BaseApiException:
+        raise
+    except Exception as exc:
+        raise ExternalServiceError(message=f"Failed {operation} at {uri}.", detail=str(exc)) from exc
+
+
+async def start_adapter_multipart_upload(
+    kube_client: KubernetesClient,
+    minio_client: MinioClient,
+    namespace: str,
+    name: str,
+    request: StartMultipartUploadRequest,
+) -> StartMultipartUploadResponse:
+    """Start a multipart upload for one of the files an upload-allocated artifact declared at create."""
+    prefix = await _require_upload_target(kube_client, namespace, name, declared_path=request.path)
+    object_name = f"{prefix}{request.path}"
+    with _multipart_storage_call("starting multipart upload", object_name):
+        upload_id = await asyncio.to_thread(minio_client.create_multipart_upload, MINIO_BUCKET, object_name)
+    return StartMultipartUploadResponse(upload_id=upload_id, part_size_bytes=MULTIPART_PART_SIZE_BYTES)
+
+
+async def sign_adapter_multipart_parts(
+    kube_client: KubernetesClient,
+    minio_external_client: MinioClient,
+    namespace: str,
+    name: str,
+    request: SignMultipartPartsRequest,
+) -> SignMultipartPartsResponse:
+    """Sign PUT URLs for one batch of parts of an already-started multipart upload.
+
+    Refused up front when the presigning endpoint is not externally addressable, for the same reason
+    the single-file upload path is: a URL signed against an unreachable host cannot be repaired by
+    the caller.
+    """
+    _require_externally_addressable(minio_external_client, "upload")
+    prefix = await _require_upload_target(kube_client, namespace, name)
+    object_name = f"{prefix}{request.path}"
+    signed_at = _batch_signing_instant()
+    expires_at = signed_at + _PRESIGNED_URL_EXPIRY
+
+    def _sign(part_number: int) -> MultipartUploadPartInstruction:
+        url = minio_external_client.generate_presigned_multipart_part_url(
+            bucket=MINIO_BUCKET,
+            object_name=object_name,
+            upload_id=request.upload_id,
+            part_number=part_number,
+            expires=_PRESIGNED_URL_EXPIRY,
+            request_date=signed_at,
+        )
+        return MultipartUploadPartInstruction(part_number=part_number, url=url, expires_at=expires_at)
+
+    with _multipart_storage_call("signing multipart part URLs", object_name):
+        parts = await asyncio.to_thread(lambda: [_sign(number) for number in request.part_numbers])
+    return SignMultipartPartsResponse(parts=parts)
+
+
+async def complete_adapter_multipart_upload(
+    kube_client: KubernetesClient,
+    minio_client: MinioClient,
+    namespace: str,
+    name: str,
+    request: CompleteMultipartUploadRequest,
+) -> None:
+    """Assemble a multipart upload's parts into the file they belong to."""
+    prefix = await _require_upload_target(kube_client, namespace, name)
+    object_name = f"{prefix}{request.path}"
+    parts = [(part.number, part.etag) for part in sorted(request.parts, key=lambda part: part.number)]
+    with _multipart_storage_call("completing multipart upload", object_name):
+        await asyncio.to_thread(
+            minio_client.complete_multipart_upload, MINIO_BUCKET, object_name, request.upload_id, parts
+        )
 
 
 def _readiness_from_filenames(filenames: frozenset[str]) -> ReadinessState:
@@ -739,42 +1045,45 @@ def _download_location(source_uri: str | None, namespace: str, name: str) -> tup
     return location
 
 
-async def download_project_artifact(
+class _StoredFile(NamedTuple):
+    """A file under an artifact's prefix: its path relative to the prefix, its size, and when it was last written."""
+
+    path: str
+    size: int | None
+    modified: datetime.datetime | None = None
+
+
+@dataclass(frozen=True)
+class _ArtifactFiles:
+    """An artifact's resolved storage location and the files stored under it, relative to the prefix."""
+
+    artifact: AIMArtifactResource
+    bucket: str
+    prefix: str
+    contents: list[_StoredFile]
+
+
+async def _resolve_artifact_files(
     kube_client: KubernetesClient,
     minio_client: MinioClient,
-    minio_external_client: MinioClient,
     namespace: str,
     name: str,
-) -> ArtifactDownloadResponse:
-    """Hand back one time-limited direct link per file under the artifact's storage prefix.
+    action: Literal["downloaded", "exported"],
+) -> _ArtifactFiles:
+    """Look the artifact up and list the files it may hand out, refusing what cannot be handed out.
 
-    The bytes never pass through this API. Links are signed against the external endpoint so the
-    transfer runs between the caller and object storage; the in-cluster client only lists the prefix.
-
-    Dataset download streams through the API instead, and the difference is the shape of the thing:
-    a dataset is one file the caller asked for by id, while an artifact is a directory that can run
-    to several gigabytes. Proxying that through the API pod is what the links avoid.
-
-    Refused up front when the presigning endpoint is not externally addressable, for the same reason
-    upload is: SigV4 covers the Host header, so a link signed against an unreachable host cannot be
-    repaired by the caller, and a 200 carrying such links reports a success nobody can act on. The
-    check precedes the lookup and the listing because no artifact in the project can be handed out
-    on such an install — the verdict is about the install, not about this name.
+    Shared by download and export so both refuse exactly the same artifacts: unknown or foreign
+    names, storage outside the project, oversized or path-escaping prefixes, and adapters whose
+    weights are missing. Nothing is signed or read beyond the listing. ``action`` is how the caller
+    puts what was asked for, so a refusal names the operation the reader actually requested.
     """
-    if not minio_external_client.is_externally_addressable():
-        raise UnhealthyException(
-            f"Object storage endpoint '{minio_external_client.host}' is not reachable from outside the cluster, "
-            "so no usable download URL can be issued. Contact your platform administrator to set "
-            "'minio.externalUrl' to the address clients reach object storage on."
-        )
-
     artifact = await get_aim_artifact(kube_client, namespace, name)
     if artifact is None or not is_platform_managed(artifact):
         raise NotFoundException(f"Artifact '{name}' not found in namespace '{namespace}'")
 
     bucket, prefix = _download_location(artifact.spec.source_uri, namespace, name)
 
-    def _list_contents() -> tuple[list[tuple[str, int | None]], str | None]:
+    def _list_contents() -> tuple[list[_StoredFile], str | None]:
         """The prefix's files, or nothing and the reason the artifact cannot be handed out.
 
         Recursive, so a download hands back exactly what an upload may register: onboarding permits
@@ -787,7 +1096,7 @@ async def download_project_artifact(
         bounds are therefore applied as it is read: the entry the file cap refuses on, and the
         marker-heavy prefix the entry bound refuses on, each settle the verdict where they are met.
         """
-        contents: list[tuple[str, int | None]] = []
+        contents: list[_StoredFile] = []
         files = 0
         entries = 0
         for obj in minio_client.client.list_objects(bucket, prefix=prefix, recursive=True):
@@ -817,6 +1126,19 @@ async def download_project_artifact(
                         f"its files cannot be handed out."
                     )
                 continue
+            # A NUL ends a name for anything that reads it as a C string, and zipfile does exactly
+            # that to an entry name: "adapter_model.safetensors\x00extra" would be written as a
+            # second "adapter_model.safetensors", and the archive's reader or extractor takes the
+            # later entry over the real weights. A download hands the same path to the caller to
+            # write at, so both refuse it here, where they share a verdict, rather than each
+            # sanitising it differently or one of them starting a response that cannot be trusted.
+            # Upload refuses a NUL too, so this is for a key that reached storage some other way; it
+            # sits ahead of the escape check below so the refusal names the NUL.
+            if "\x00" in path:
+                return [], (
+                    f"Artifact '{name}' holds an object at s3://{bucket}/{prefix}{path.replace(chr(0), '<NUL>')} "
+                    f"whose path contains a NUL character, so its files cannot be handed out."
+                )
             # What is left claims to be a file, and the response tells the caller to write it at its
             # own path, so a traversing or resolving-away segment would write outside the directory
             # being rebuilt or somewhere other than where the listing said. Onboarding rejects the
@@ -840,7 +1162,7 @@ async def download_project_artifact(
                         f"Artifact '{name}' holds more than the {MAX_ARTIFACT_FILES} files one "
                         f"download covers at s3://{bucket}/{prefix}."
                     )
-            contents.append((path, obj.size))
+            contents.append(_StoredFile(path, obj.size, obj.last_modified))
         return contents, None
 
     # The iterator fetches as it is consumed, so the storage calls happen inside the thread rather
@@ -862,12 +1184,42 @@ async def download_project_artifact(
     if artifact.spec.type == ADAPTER_ARTIFACT_TYPE:
         # aim-engine and the readiness stats read the PEFT files at the top of the prefix, so a
         # nested copy of one does not make the adapter usable and must not satisfy the check.
-        root_filenames = frozenset(path for path, _ in contents if "/" not in path)
+        root_filenames = frozenset(file.path for file in contents if "/" not in file.path)
         if _readiness_from_filenames(root_filenames) is not ReadinessState.READY:
             raise ConflictException(
-                f"Artifact '{name}' cannot be downloaded: its weights are not present at "
+                f"Artifact '{name}' cannot be {action}: its weights are not present at "
                 f"s3://{bucket}/{prefix}. A complete adapter holds {', '.join(REQUIRED_PEFT_FILENAMES)}."
             )
+
+    return _ArtifactFiles(artifact=artifact, bucket=bucket, prefix=prefix, contents=contents)
+
+
+async def download_project_artifact(
+    kube_client: KubernetesClient,
+    minio_client: MinioClient,
+    minio_external_client: MinioClient,
+    namespace: str,
+    name: str,
+) -> ArtifactDownloadResponse:
+    """Hand back one time-limited direct link per file under the artifact's storage prefix.
+
+    The bytes never pass through this API. Links are signed against the external endpoint so the
+    transfer runs between the caller and object storage; the in-cluster client only lists the prefix.
+
+    Dataset download streams through the API instead, and the difference is the shape of the thing:
+    a dataset is one file the caller asked for by id, while an artifact is a directory that can run
+    to several gigabytes. Proxying that through the API pod is what the links avoid.
+
+    Refused up front when the presigning endpoint is not externally addressable, for the same reason
+    upload is: SigV4 covers the Host header, so a link signed against an unreachable host cannot be
+    repaired by the caller, and a 200 carrying such links reports a success nobody can act on. The
+    check precedes the lookup and the listing because no artifact in the project can be handed out
+    on such an install — the verdict is about the install, not about this name.
+    """
+    _require_externally_addressable(minio_external_client, "download")
+
+    resolved = await _resolve_artifact_files(kube_client, minio_client, namespace, name, "downloaded")
+    bucket, prefix, contents = resolved.bucket, resolved.prefix, resolved.contents
 
     signed_at = _batch_signing_instant()
     expires_at = signed_at + _PRESIGNED_URL_EXPIRY
@@ -885,7 +1237,7 @@ async def download_project_artifact(
     # resolves the bucket's location over the network on its first presign against it. That call
     # reaches the same storage the listing above does and is reported the same way.
     try:
-        files = await asyncio.to_thread(lambda: [_make_download(path, size) for path, size in contents])
+        files = await asyncio.to_thread(lambda: [_make_download(file.path, file.size) for file in contents])
     except Exception as exc:
         raise ExternalServiceError(
             message=f"Failed to sign download links for artifact '{name}' at s3://{bucket}/{prefix}.",
@@ -893,6 +1245,214 @@ async def download_project_artifact(
         ) from exc
 
     return ArtifactDownloadResponse(files=files, expires_at=expires_at)
+
+
+class _ChunkSink:
+    """Unseekable write target for ``zipfile``, drained after each write so the archive streams.
+
+    Without ``seek`` and ``tell`` the zip writer records each entry's sizes in a trailing data
+    descriptor instead of rewinding to patch the header, which is what lets an archive of unknown
+    final size be produced in one forward pass.
+    """
+
+    def __init__(self) -> None:
+        self._chunks: list[bytes] = []
+
+    def write(self, data: bytes, /) -> int:
+        self._chunks.append(bytes(data))
+        return len(data)
+
+    def flush(self) -> None:
+        """Nothing is buffered beyond what ``drain`` hands out."""
+
+    def close(self) -> None:
+        """Required by ``zipfile``'s writable protocol; the sink holds no resource to release."""
+
+    def drain(self) -> bytes:
+        data = b"".join(self._chunks)
+        self._chunks.clear()
+        return data
+
+
+def _parse_annotation[T](artifact: AIMArtifactResource, annotation: str, adapter: pydantic.TypeAdapter[T]) -> T | None:
+    """An annotation's JSON value, or None when absent or unreadable.
+
+    Unreadable provenance is left out of an export rather than failing it: the weights are what the
+    caller asked for, and the annotation is a record the engine or an earlier onboard wrote.
+    """
+    raw = artifact.metadata.annotations.get(annotation)
+    if raw is None:
+        return None
+    try:
+        return adapter.validate_json(raw)
+    except pydantic.ValidationError as exc:
+        logger.warning(f"Ignoring unreadable '{annotation}' on artifact '{artifact.metadata.name}': {exc}")
+        return None
+
+
+def _export_manifest(artifact: AIMArtifactResource) -> AdapterManifest | None:
+    """The manifest an export carries: what the Workbench holds for the adapter, from its resource.
+
+    None when the resource records no model id. A manifest requires one, and inventing a value would
+    describe an adapter the platform never named, so such an export keeps whatever manifest is stored.
+    """
+    if artifact.spec.model_id is None:
+        return None
+    annotations = artifact.metadata.annotations
+    return AdapterManifest(
+        model_id=artifact.spec.model_id,
+        compatible_with=artifact.spec.compatible_with,
+        rank=artifact.spec.rank,
+        display_name=annotations.get(DISPLAY_NAME_ANNOTATION),
+        description=annotations.get(DESCRIPTION_ANNOTATION),
+        hyperparameters=_parse_annotation(
+            artifact, TRAINING_HYPERPARAMETERS_ANNOTATION, pydantic.TypeAdapter(FinetuningHyperparameters)
+        ),
+        training_datasets=_parse_annotation(
+            artifact, TRAINING_DATASETS_ANNOTATION, pydantic.TypeAdapter(list[TrainingDatasetRef])
+        ),
+    )
+
+
+def _export_filename(artifact: AIMArtifactResource) -> str:
+    """Download name for the archive: the display name when it makes a plain ASCII slug, else the resource name.
+
+    The slug keeps ASCII letters, digits, underscores and hyphens, lowercased, and is cut to a bounded length.
+    """
+    display_name = artifact.metadata.annotations.get(DISPLAY_NAME_ANNOTATION)
+    slug = slugify(display_name) if display_name else ""
+    # Header values travel as latin-1, so a slug in another script would be mangled in transit.
+    if not slug.isascii():
+        slug = ""
+    # Cutting can leave a trailing hyphen, which the slug rules do not allow.
+    slug = slug[:EXPORT_FILENAME_SLUG_MAX_LENGTH].rstrip("-")
+    return f"{slug or artifact.metadata.name}.zip"
+
+
+def _zip_entry(name: str, modified: datetime.datetime | None) -> zipfile.ZipInfo:
+    """A deflated entry header stamped with ``modified``, or with the export time when none is known.
+
+    Opening an entry by bare name would stamp it 1980-01-01, the zip format's earliest date, so the
+    header is built here. A zip stores wall-clock time with no zone, so the time is written in UTC,
+    to two-second precision. A date before 1980 cannot be stored and is raised to it.
+    """
+    instant = _as_utc(modified) or datetime.datetime.now(tz=datetime.UTC)
+    stamp = instant.astimezone(datetime.UTC).timetuple()[:6]
+    info = zipfile.ZipInfo(name, date_time=max(stamp, (1980, 1, 1, 0, 0, 0)))
+    # A header passed in whole carries its own compression, and the default is to store uncompressed.
+    info.compress_type = zipfile.ZIP_DEFLATED
+    info.compress_level = EXPORT_COMPRESSION_LEVEL
+    return info
+
+
+def _zip_chunks(
+    minio_client: MinioClient,
+    bucket: str,
+    prefix: str,
+    root: str,
+    contents: list[_StoredFile],
+    manifest: AdapterManifest | None,
+    manifest_modified: datetime.datetime | None,
+) -> Generator[bytes]:
+    """Yield a zip of the files, each under ``root/``, as it is produced.
+
+    Each entry carries the time its file was last written to storage, so extracting the archive does
+    not stamp everything with the zip format's earliest date. The generated manifest carries
+    ``manifest_modified`` instead, since no stored file stands behind it.
+
+    The central directory is written only after every file was read to the end. After any exception,
+    including the generator being closed, nothing more is yielded, so the central directory never
+    reaches the client. Readers that start from it (``unzip``, Python's ``zipfile``, the desktop
+    extractors) refuse a truncated archive rather than opening it with files missing. Streaming
+    extractors such as ``bsdtar`` do not need it and still extract every entry that finished before
+    the cut, so a download that ended early has to be discarded, not used.
+    """
+    sink = _ChunkSink()
+    archive = zipfile.ZipFile(sink, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=EXPORT_COMPRESSION_LEVEL)
+    if manifest is not None:
+        with archive.open(_zip_entry(f"{root}/{ADAPTER_MANIFEST_FILENAME}", manifest_modified), "w") as entry:
+            entry.write(serialize_adapter_manifest(manifest))
+        yield sink.drain()
+    for file in contents:
+        if manifest is not None and file.path == ADAPTER_MANIFEST_FILENAME:
+            continue
+        # force_zip64: the size is not known up front on this path and a weights file can pass 4 GiB.
+        with archive.open(_zip_entry(f"{root}/{file.path}", file.modified), "w", force_zip64=True) as entry:
+            for chunk in minio_client.stream_object(bucket, f"{prefix}{file.path}", chunk_size=_EXPORT_CHUNK_BYTES):
+                entry.write(chunk)
+                data = sink.drain()
+                if data:
+                    yield data
+    archive.close()
+    yield sink.drain()
+
+
+async def export_project_artifact(
+    kube_client: KubernetesClient,
+    minio_client: MinioClient,
+    namespace: str,
+    name: str,
+) -> StreamingResponse:
+    """Stream the artifact's files as one zip, with a manifest describing the artifact as the Workbench holds it.
+
+    Unlike download this carries the bytes through the API, compressed: an adapter is far smaller
+    zipped than stored, and the caller gets one file instead of one link per file. Every refusal
+    download makes is made here, before the first byte, so it reaches the caller as a status and
+    never as a broken archive.
+
+    The archive holds one folder named for the artifact, so extracting it yields a directory that
+    both PEFT tooling and folder onboarding accept as it is. When the resource names a model, the
+    manifest in it is generated from the resource and replaces any stored one.
+    """
+    resolved = await _resolve_artifact_files(kube_client, minio_client, namespace, name, "exported")
+    # A file whose size storage did not report counts as nothing: the cap is a guard against a prefix
+    # far past what finishes in time, not an exact account, and /download is not bound by it.
+    total_bytes = sum(file.size or 0 for file in resolved.contents)
+    if total_bytes > MAX_EXPORT_BYTES:
+        raise ConflictException(
+            f"Artifact '{name}' is too large to export: its files hold {total_bytes // _MIB} MB and an export "
+            f"carries at most {MAX_EXPORT_SIZE_MB} MB. Fetch its files with /download instead."
+        )
+    manifest = _export_manifest(resolved.artifact)
+    headers = {
+        "Content-Disposition": f'attachment; filename="{_export_filename(resolved.artifact)}"',
+        # The archive is the adapter's weights; nothing between here and the caller should keep a copy.
+        "Cache-Control": "no-store",
+    }
+
+    # Taken after every refusal that does not depend on load, so an unknown or unusable artifact is
+    # reported as such even when the server is busy.
+    slot = _ExportSlot()
+
+    async def _stream() -> AsyncGenerator[bytes]:
+        # Lazy: nothing runs, and nothing is opened in storage, until the first chunk is requested.
+        chunks = _zip_chunks(
+            minio_client,
+            resolved.bucket,
+            resolved.prefix,
+            name,
+            resolved.contents,
+            manifest,
+            resolved.artifact.metadata.creation_timestamp,
+        )
+        try:
+            async for chunk in iterate_in_threadpool(chunks):
+                yield chunk
+        finally:
+            # Closing here stops the generator, and with it the open storage stream, now rather than
+            # whenever it is garbage collected. The worker thread is never inside it at this point:
+            # a thread started for the next chunk finishes before cancellation reaches this frame.
+            try:
+                chunks.close()
+            finally:
+                # Frees the slot as soon as the stream ends, rather than after the response has finished sending.
+                slot.release()
+
+    try:
+        return _ExportResponse(_stream(), slot, media_type="application/zip", headers=headers)
+    except BaseException:
+        slot.release()
+        raise
 
 
 def _fine_tuned_run_prefix(namespace: str, source_uri: str | None) -> str | None:
@@ -964,6 +1524,21 @@ def _owned_storage_prefix(namespace: str, name: str, artifact: AIMArtifactResour
     return prefix
 
 
+def _abort_all_multipart_uploads(minio_client: MinioClient, prefix: str) -> None:
+    """Abort every multipart upload still open under a prefix before its objects are swept.
+
+    Storage raises `NoSuchUpload` for an upload that finished or was aborted between the listing and
+    this call — a race with a client completing or cancelling the same upload — which is the delete
+    already in progress, not a failure of it.
+    """
+    for object_name, upload_id in minio_client.list_multipart_uploads(MINIO_BUCKET, prefix):
+        try:
+            minio_client.abort_multipart_upload(MINIO_BUCKET, object_name, upload_id)
+        except S3Error as exc:
+            if exc.code != "NoSuchUpload":
+                raise
+
+
 async def _reclaim_managed_storage(
     kube_client: KubernetesClient,
     minio_client: MinioClient | None,
@@ -1011,6 +1586,10 @@ async def _reclaim_managed_storage(
         return
 
     try:
+        # remove_objects (inside delete_from_s3) only removes objects that finished uploading. A
+        # multipart upload left open has no object yet, so its parts would otherwise outlive the CR
+        # that was the only record of them, consuming storage nothing can ever reach again.
+        await asyncio.to_thread(_abort_all_multipart_uploads, minio_client, prefix)
         await delete_from_s3(prefix, minio_client, name, operation="deleting adapter weights")
         # Some stores keep a zero-byte directory marker at the prefix key itself, which the
         # recursive delete does not remove, leaving an empty folder visible in the bucket.

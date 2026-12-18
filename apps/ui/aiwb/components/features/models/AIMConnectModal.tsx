@@ -15,7 +15,11 @@ import { useState } from 'react';
 import { useTranslation } from 'next-i18next';
 
 import { useProject } from '@/contexts/ProjectContext';
-import { getInferenceApiPath, type InferenceCapability } from '@/lib/app/aims';
+import {
+  getInferenceApiPath,
+  isGatewayCapability,
+  type InferenceCapability,
+} from '@/lib/app/aims';
 
 interface Props {
   onOpenChange: (isOpen: boolean) => void;
@@ -32,23 +36,50 @@ interface Props {
   capability: InferenceCapability;
 }
 
-// Speech-to-text is a multipart file upload that returns a `text` field, so it
-// cannot reuse the JSON chat body/response parsing.
-const getTranscriptionExamples = (
+/** Builds the snippet per language tab (curl, python, javascript). */
+type ExampleBuilder = (
   url: string,
   modelName?: string,
-): Record<string, string> => {
+  backend?: string,
+) => Record<string, string>;
+
+/**
+ * Precise backend routing through the unified gateway: send the deployment UUID
+ * and the model name as the x-ai-eg-backend / x-ai-eg-model headers so the
+ * gateway's 3-condition route (host + x-ai-eg-backend + x-ai-eg-model) matches
+ * at routing time and wins over the model-name fallback — which otherwise routes
+ * by model name alone and can hit a different deployment when the same model is
+ * deployed in another project. The header route also skips the body-buffering
+ * auth the fallback applies, which caps request bodies at a few MiB. Only
+ * emitted when routing through the gateway.
+ */
+const getRoutingHeaders = (
+  model: string,
+  backend?: string,
+): Record<string, string> =>
+  backend
+    ? {
+        curl: `  -H "x-ai-eg-backend: ${backend}" \\\n  -H "x-ai-eg-model: ${model}" \\\n`,
+        python: `    "x-ai-eg-backend": "${backend}",\n    "x-ai-eg-model": "${model}",\n`,
+        javascript: `  'x-ai-eg-backend': '${backend}',\n  'x-ai-eg-model': '${model}',\n`,
+      }
+    : { curl: '', python: '', javascript: '' };
+
+// Speech-to-text is a multipart file upload that returns a `text` field, so it
+// cannot reuse the JSON chat body/response parsing.
+const getTranscriptionExamples: ExampleBuilder = (url, modelName, backend) => {
   const model = modelName ?? '';
+  const routing = getRoutingHeaders(model, backend);
   return {
     curl: `curl -X POST "${url}" \\
   -H "Authorization: Bearer UPDATE_YOUR_API_KEY_HERE" \\
-  -F "file=@audio.wav" \\
+${routing.curl}  -F "file=@audio.wav" \\
   -F "model=${model}"`,
     python: `import requests
 
 url = "${url}"
 headers = {
-    "Authorization": "Bearer UPDATE_YOUR_API_KEY_HERE"
+${routing.python}    "Authorization": "Bearer UPDATE_YOUR_API_KEY_HERE"
 }
 data = {"model": "${model}"}
 
@@ -67,11 +98,13 @@ const form = new FormData();
 form.append('file', audioFile);
 form.append('model', '${model}');
 
+const headers = {
+${routing.javascript}  'Authorization': 'Bearer UPDATE_YOUR_API_KEY_HERE'
+};
+
 fetch(url, {
   method: 'POST',
-  headers: {
-    'Authorization': 'Bearer UPDATE_YOUR_API_KEY_HERE'
-  },
+  headers,
   body: form
 })
   .then(response => response.json())
@@ -80,32 +113,78 @@ fetch(url, {
   };
 };
 
-const getChatExamples = (
-  url: string,
-  modelName?: string,
-  backend?: string,
-): Record<string, string> => {
+// Left to the server's defaults, a request yields a clip under a second long.
+// These request a short 480p clip that finishes within the route timeout.
+const DIFFUSION_PARAMS: ReadonlyArray<[string, string]> = [
+  ['size', '832x480'],
+  ['seconds', '3'],
+  ['fps', '16'],
+  ['num_inference_steps', '18'],
+];
+
+// Text-to-video is a multipart form that responds with the MP4 itself, so the
+// examples save the response body instead of parsing JSON.
+const getDiffusionExamples: ExampleBuilder = (url, modelName) => {
   const model = modelName ?? '';
-  // Precise backend routing through the unified gateway: send the deployment UUID
-  // and the model name as the x-ai-eg-backend / x-ai-eg-model headers so the
-  // gateway's 3-condition route (host + x-ai-eg-backend + x-ai-eg-model) matches
-  // at routing time and wins over the model-name fallback — which otherwise routes
-  // by model name alone and can hit a different deployment when the same model is
-  // deployed in another project. Only emitted when routing through the gateway.
-  const curlRoutingHeaders = backend
-    ? `  -H "x-ai-eg-backend: ${backend}" \\\n  -H "x-ai-eg-model: ${model}" \\\n`
-    : '';
-  const pythonRoutingHeaders = backend
-    ? `    "x-ai-eg-backend": "${backend}",\n    "x-ai-eg-model": "${model}",\n`
-    : '';
-  const jsRoutingHeaders = backend
-    ? `  'x-ai-eg-backend': '${backend}',\n  'x-ai-eg-model': '${model}',\n`
-    : '';
+  const prompt = 'A red fox walking through a snowy forest at sunrise';
+  const curlParams = DIFFUSION_PARAMS.map(
+    ([name, value]) => `  -F "${name}=${value}" \\\n`,
+  ).join('');
+  const pythonParams = DIFFUSION_PARAMS.map(
+    ([name, value]) => `    "${name}": (None, "${value}"),\n`,
+  ).join('');
+  const jsParams = DIFFUSION_PARAMS.map(
+    ([name, value]) => `form.append('${name}', '${value}');\n`,
+  ).join('');
+  return {
+    curl: `curl -X POST "${url}" \\
+  -H "Authorization: Bearer UPDATE_YOUR_API_KEY_HERE" \\
+  -F "prompt=${prompt}" \\
+  -F "model=${model}" \\
+${curlParams}  -o video.mp4`,
+    python: `import requests
+
+url = "${url}"
+headers = {
+    "Authorization": "Bearer UPDATE_YOUR_API_KEY_HERE"
+}
+# Each field is sent as a multipart form part, matching curl -F.
+files = {
+    "prompt": (None, "${prompt}"),
+    "model": (None, "${model}"),
+${pythonParams}}
+
+response = requests.post(url, headers=headers, files=files)
+response.raise_for_status()
+with open("video.mp4", "wb") as video:
+    video.write(response.content)`,
+    javascript: `const url = '${url}';
+
+const form = new FormData();
+form.append('prompt', '${prompt}');
+form.append('model', '${model}');
+${jsParams}
+fetch(url, {
+  method: 'POST',
+  headers: {
+    'Authorization': 'Bearer UPDATE_YOUR_API_KEY_HERE'
+  },
+  body: form
+})
+  .then(response => response.blob())
+  .then(video => console.log(URL.createObjectURL(video)))
+  .catch(error => console.error('Error:', error));`,
+  };
+};
+
+const getChatExamples: ExampleBuilder = (url, modelName, backend) => {
+  const model = modelName ?? '';
+  const routing = getRoutingHeaders(model, backend);
   return {
     curl: `curl -X POST "${url}" \\
   -H "Authorization: Bearer UPDATE_YOUR_API_KEY_HERE" \\
   -H "Content-Type: application/json" \\
-${curlRoutingHeaders}  -d '{
+${routing.curl}  -d '{
     "model": "${model}",
     "messages": [
       {
@@ -120,7 +199,7 @@ ${curlRoutingHeaders}  -d '{
 url = "${url}"
 headers = {
     "Authorization": "Bearer UPDATE_YOUR_API_KEY_HERE",
-${pythonRoutingHeaders}    "Content-Type": "application/json"
+${routing.python}    "Content-Type": "application/json"
 }
 data = {
     "model": "${model}",
@@ -136,7 +215,7 @@ print(result["choices"][0]["message"]["content"])`,
     javascript: `const url = '${url}';
 const headers = {
   'Authorization': 'Bearer UPDATE_YOUR_API_KEY_HERE',
-${jsRoutingHeaders}  'Content-Type': 'application/json'
+${routing.javascript}  'Content-Type': 'application/json'
 };
 const data = {
   model: '${model}',
@@ -157,6 +236,12 @@ fetch(url, {
   };
 };
 
+const EXAMPLE_BUILDERS: Record<InferenceCapability, ExampleBuilder> = {
+  chat: getChatExamples,
+  transcription: getTranscriptionExamples,
+  diffusion: getDiffusionExamples,
+};
+
 const AIMConnectModal = ({
   onOpenChange,
   onChatRequested,
@@ -172,14 +257,13 @@ const AIMConnectModal = ({
   const [selectedLanguage, setSelectedLanguage] = useState<string>('curl');
   const [useInternalUrl, setUseInternalUrl] = useState<boolean>(false);
 
-  const isTranscription = capability === 'transcription';
+  const isChat = capability === 'chat';
   const apiPath = getInferenceApiPath(capability);
 
-  // The unified Envoy AI Gateway routes JSON chat completions through a single
-  // endpoint (256KB-oriented). Speech-to-text is a large multipart upload, so
-  // it targets the per-service workloads URL instead — never the gateway.
+  // Only traffic through the unified gateway is attributed to the caller's API
+  // key, so every capability the gateway serves targets it when configured.
   const gatewayUrl =
-    !isTranscription && aiGatewayEnabled && aiGatewayUrl
+    isGatewayCapability(capability) && aiGatewayEnabled && aiGatewayUrl
       ? `${aiGatewayUrl.replace(/\/$/, '')}${apiPath}`
       : '';
   const useGateway = !!gatewayUrl;
@@ -222,13 +306,11 @@ const AIMConnectModal = ({
   // emit the routing headers only when the snippet points at the gateway.
   const routeViaGateway = useGateway && !useInternalUrl;
   // Empty model when unresolved — a display-name fallback silently 404s.
-  const codeExamples = isTranscription
-    ? getTranscriptionExamples(urlToUse, modelName)
-    : getChatExamples(
-        urlToUse,
-        modelName,
-        routeViaGateway ? serviceId : undefined,
-      );
+  const codeExamples = EXAMPLE_BUILDERS[capability](
+    urlToUse,
+    modelName,
+    routeViaGateway ? serviceId : undefined,
+  );
   const codeBlock = codeExamples[selectedLanguage] || codeExamples.curl;
 
   return (
@@ -243,9 +325,8 @@ const AIMConnectModal = ({
               <ActionButton secondary onPress={handleClose}>
                 {tc('actions.close.title')}
               </ActionButton>
-              {/* The chat playground only applies to chat deployments; hide it
-                  for transcription, which has no interactive chat surface. */}
-              {!isTranscription && (
+              {/* The chat playground only applies to chat deployments. */}
+              {isChat && (
                 <ActionButton
                   primary
                   onPress={handleConfirm}

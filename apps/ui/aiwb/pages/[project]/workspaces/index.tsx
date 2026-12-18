@@ -17,7 +17,6 @@ import { getFilteredData } from '@amdenterpriseai/utils/app';
 import { APIRequestError } from '@amdenterpriseai/utils/app';
 
 import { WorkspaceCatalogTableItem } from '@/types/workspaces';
-import type { components } from '@/types/api';
 import { FilterComponentType } from '@amdenterpriseai/types';
 import { ClientSideDataFilter, FilterValueMap } from '@amdenterpriseai/types';
 
@@ -35,14 +34,14 @@ import {
 } from '@amdenterpriseai/components';
 
 import { useProject } from '@/contexts/ProjectContext';
-import { deleteWorkspace, listAllWorkloads } from '@/lib/app/workloads';
-import { listCharts } from '@/lib/app/charts';
 import {
-  DOCS_WORKBENCH_BASE,
-  WithDocumentationLink,
-} from '@amdenterpriseai/utils/app';
+  deleteWorkspace,
+  listAllWorkloads,
+  workloadsForCatalogItem,
+} from '@/lib/app/workloads';
+import { listCharts } from '@/lib/app/charts';
 
-const WorkspacesPage: React.FC & WithDocumentationLink = () => {
+const WorkspacesPage: React.FC = () => {
   const router = useRouter();
   const { toast } = useSystemToast();
   const { t } = useTranslation('catalog');
@@ -165,19 +164,11 @@ const WorkspacesPage: React.FC & WithDocumentationLink = () => {
     // Check if workloadsData is available and add the workload status and resources
     // TODO/FIXME: It would probably be better to aggregate these in the backend
     if (workloadsData) {
-      const statusFilter: components['schemas']['WorkloadStatus'][] = [
-        'Running',
-        'Pending',
-        'Failed',
-      ];
       filteredResults = filteredResults.map((item) => {
-        // Workloads for this catalog item: running, pending, or failed, for current user or project scope
-        const workloads = workloadsData.filter(
-          (workload) =>
-            workload.name.includes(item.name) &&
-            statusFilter.includes(workload.status) &&
-            (workload.createdBy === session?.user?.email ||
-              item.usageScope !== 'user'),
+        const workloads = workloadsForCatalogItem(
+          item,
+          workloadsData,
+          session?.user?.email,
         );
 
         return {
@@ -203,10 +194,15 @@ const WorkspacesPage: React.FC & WithDocumentationLink = () => {
       return;
     }
 
-    const url =
-      workload.endpoints?.external || workload.endpoints?.internal || '';
+    const url = workload.endpoints?.external;
+    if (!url) return;
     window.open(url, '_blank');
   };
+
+  // Without an external address there is nothing a browser can open, so the card offers
+  // no launch action rather than one that leads nowhere.
+  const canLaunch = (item: WorkspaceCatalogTableItem) =>
+    !!item.workloads?.find((w) => w.status === 'Running')?.endpoints?.external;
 
   const filterConfig = {
     search: {
@@ -310,13 +306,17 @@ const WorkspacesPage: React.FC & WithDocumentationLink = () => {
                       : undefined
                 }
                 key={item.id}
-                readyAction={{
-                  key: 'launch',
-                  label: t('list.actions.launch'),
-                  onPress: (item: WorkspaceCatalogTableItem) => {
-                    launchWorkload(item);
-                  },
-                }}
+                readyAction={
+                  canLaunch(item)
+                    ? {
+                        key: 'launch',
+                        label: t('list.actions.launch'),
+                        onPress: (item: WorkspaceCatalogTableItem) => {
+                          launchWorkload(item);
+                        },
+                      }
+                    : undefined
+                }
                 isDeployed={isDeployed(item)}
                 isPending={isPending(item)}
                 isFailed={isFailed(item)}
@@ -381,5 +381,3 @@ export async function getServerSideProps(context: any) {
 }
 
 export default WorkspacesPage;
-
-WorkspacesPage.documentationLink = `${DOCS_WORKBENCH_BASE}/workspaces/overview.html`;

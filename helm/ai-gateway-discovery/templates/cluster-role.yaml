@@ -3,6 +3,10 @@
 # SPDX-License-Identifier: MIT
 
 ---
+# Cluster-wide permissions are read-only. Everything the controller writes for an
+# InferenceService lives in that InferenceService's namespace and is granted by the project role
+# below, bound only inside project namespaces: a cluster-wide grant to create Deployments or
+# RoleBindings would let a compromised controller run a pod as any ServiceAccount in the cluster.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -11,55 +15,68 @@ metadata:
     app.kubernetes.io/name: {{ .Release.Name }}
     app.kubernetes.io/instance: {{ .Release.Name }}
 rules:
-  # Watch and manage KServe InferenceService objects (cluster-wide to support
-  # InferenceServices in any namespace).
+  # Watch KServe InferenceService objects in every namespace to discover models.
   - apiGroups: ["serving.kserve.io"]
     resources: ["inferenceservices"]
-    verbs: ["get", "list", "watch", "update", "patch"]
+    verbs: ["get", "list", "watch"]
 
-  # Create and manage InferencePool resources (cluster-wide — pools live in the
-  # InferenceService namespace, which may be any namespace).
-  - apiGroups: ["inference.networking.k8s.io"]
-    resources: ["inferencepools"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-
-  # Create and manage the shared AIGatewayRoute resource.
-  - apiGroups: ["aigateway.envoyproxy.io"]
-    resources: ["aigatewayroutes"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-
-  # Create and manage the per-model SecurityPolicy that enforces native apiKeyAuth.
+  # Watch the SecurityPolicies the controller owns, so a deleted policy is recreated.
   - apiGroups: ["gateway.envoyproxy.io"]
     resources: ["securitypolicies"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-
-  # Create and manage the ReferenceGrant that lets the per-model catch-all SecurityPolicy (in the
-  # workload namespace) reference this controller's ext_authz Service cross-namespace. One grant
-  # per workload namespace, stamped in the controller's namespace during reconcile.
-  - apiGroups: ["gateway.networking.k8s.io"]
-    resources: ["referencegrants"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+    verbs: ["get", "list", "watch"]
 
   # Read the per-backend API-key Secret (aim-keys-<workload-id>, materialized by ESO) to gate
   # SecurityPolicy creation on the credential Secret existing, and watch it so a model is
-  # reconciled when its first key is bound or its last key removed.
+  # reconciled when its first key is bound or its last key removed. The cache only holds Secrets
+  # carrying the api-key label, but RBAC cannot scope a list to a label.
   - apiGroups: [""]
     resources: ["secrets"]
     verbs: ["get", "list", "watch"]
 
-  # Create and manage the inference-epp Deployment in each IS namespace.
+---
+# Everything the controller writes for an InferenceService, in that InferenceService's namespace.
+# Never bound cluster-wide: the AIRM agent binds it in each project namespace (airm-agent's
+# airm.agent.projectGrants must name this role), and projectNamespaces below binds it in namespaces
+# no AIRM agent manages.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ .Release.Name }}-project
+  labels:
+    app.kubernetes.io/name: {{ .Release.Name }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+rules:
+  # The cleanup finalizer on each managed InferenceService.
+  - apiGroups: ["serving.kserve.io"]
+    resources: ["inferenceservices"]
+    verbs: ["update", "patch"]
+
+  # The InferencePool fronting the InferenceService's predictor pods.
+  - apiGroups: ["inference.networking.k8s.io"]
+    resources: ["inferencepools"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+
+  # The AIGatewayRoute publishing the model.
+  - apiGroups: ["aigateway.envoyproxy.io"]
+    resources: ["aigatewayroutes"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+
+  # The per-model and namespace-wide SecurityPolicies that enforce API-key auth.
+  - apiGroups: ["gateway.envoyproxy.io"]
+    resources: ["securitypolicies"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+
+  # The inference-epp Deployment and Service.
   - apiGroups: ["apps"]
     resources: ["deployments"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-
-  # Create and manage the inference-epp Service in each IS namespace.
   - apiGroups: [""]
     resources: ["services"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
 
-  # Create Role and RoleBinding in the IS namespace to grant inference-epp the
-  # RBAC it needs to watch InferencePools, Pods, and InferenceModelRewrites.
-  # The controller must hold each permission it grants (escalation prevention).
+  # The Role and RoleBinding that let inference-epp watch InferencePools, Pods and
+  # InferenceModelRewrites. Kubernetes only lets the controller grant what it holds itself in the
+  # namespace, so those reads are here too.
   - apiGroups: ["rbac.authorization.k8s.io"]
     resources: ["roles", "rolebindings"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
@@ -70,10 +87,60 @@ rules:
     resources: ["inferencemodelrewrites", "inferenceobjectives"]
     verbs: ["get", "list", "watch"]
 
-  # Required by controller-runtime for leader election and event recording.
-  - apiGroups: [""]
-    resources: ["events"]
-    verbs: ["create", "patch"]
+---
+# The controller's own namespace: the ReferenceGrants that let workload SecurityPolicies reach the
+# ext_authz Service here, and leader election.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ .Release.Name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: {{ .Release.Name }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+rules:
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["referencegrants"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ .Release.Name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: {{ .Release.Name }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ .Release.Name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Release.Name }}-sa
+    namespace: {{ .Release.Namespace }}
+{{- range .Values.controller.projectNamespaces }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $.Release.Name }}-project
+  namespace: {{ . | quote }}
+  labels:
+    app.kubernetes.io/name: {{ $.Release.Name }}
+    app.kubernetes.io/instance: {{ $.Release.Name }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $.Release.Name }}-project
+subjects:
+  - kind: ServiceAccount
+    name: {{ $.Release.Name }}-sa
+    namespace: {{ $.Release.Namespace }}
+{{- end }}

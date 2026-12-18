@@ -9,7 +9,7 @@ Documentation       Frontend E2E tests for adding a custom model profile.
 ...                 already uses, that a setting chosen in the drawer is kept, and that names
 ...                 already taken or reserved are refused while the user is still typing.
 ...
-...                 The editing scenarios are tagged skip: changing a saved profile needs
+...                 The editing scenarios are tagged known-gap and left out of the run: changing a saved profile needs
 ...                 an update endpoint the API does not serve yet, so the row's Edit action
 ...                 stays unavailable for saved profiles. Blocking an in-use profile needs
 ...                 a deployment pinned to a named profile, which arrives with the deploy
@@ -21,6 +21,7 @@ Resource            resources/airm_projects.resource
 Resource            resources/airm_secrets.resource
 
 Suite Teardown      Run Keywords    Clean Up All Created Custom Models    AND    Clean Up All Created Projects
+Test Tags           needs-aim-images    requires-base-image-family
 Test Setup          Open test browser
 Test Teardown       Close test browser
 
@@ -121,7 +122,7 @@ Abandoned profile is not saved
 Editing a profile starts from what was saved
     [Documentation]    Verify that editing an existing profile opens with its saved
     ...                values, so a save cannot silently reset it.
-    [Tags]    ui    models    custom-models    profiles    skip
+    [Tags]    ui    models    custom-models    profiles    known-gap
 
     Given a ready project with user access exists
     And secret "minio-credentials-fetcher" is assigned to project
@@ -134,7 +135,7 @@ Editing a profile starts from what was saved
 
 User can change a saved profile
     [Documentation]    Verify that a change to a saved profile is kept.
-    [Tags]    ui    models    custom-models    profiles    skip
+    [Tags]    ui    models    custom-models    profiles    known-gap
 
     Given a ready project with user access exists
     And secret "minio-credentials-fetcher" is assigned to project

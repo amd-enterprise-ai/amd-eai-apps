@@ -1,0 +1,7 @@
+{
+  "get aimmodels.aim.eai.amd.com -A -o json": [
+    0,
+    "{\"items\": [{\"metadata\": {\"namespace\": \"e2e-earlier-run\", \"name\": \"leftover-model\"}, \"status\": {\"status\": \"Degraded\"}}]}",
+    ""
+  ]
+}

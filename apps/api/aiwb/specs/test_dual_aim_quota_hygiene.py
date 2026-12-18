@@ -54,7 +54,10 @@ def _block(text: str, name: str) -> str:
 
 
 def _aim(resource_name: str, aim_id: str) -> dict:
-    return {"metadata": {"name": resource_name}, "status": {"status": "Ready", "aimId": aim_id}}
+    return {
+        "metadata": {"name": resource_name},
+        "status": {"status": "Ready", "aimId": aim_id, "imageMetadata": {"model": {"tags": ["chat"]}}},
+    }
 
 
 def _profile(aim_id: str, gpus: int, name: str) -> dict:
@@ -249,8 +252,8 @@ def test_dual_aim_quota_cannot_silently_exceed_a_fixed_two_gpu_allowance() -> No
 
     gpu_count, cpu_milli_cores, memory_bytes = get_model_resource_quota(combined_gpu_count)
     assert gpu_count == 3
-    assert cpu_milli_cores == 12_000
-    assert memory_bytes == 103_079_215_104
+    assert cpu_milli_cores == 13_500
+    assert memory_bytes == 3 * 33 * 1024**3
 
 
 def test_deployable_aim_profile_selects_the_smaller_of_multiple_eligible_profiles() -> None:
@@ -332,13 +335,13 @@ def test_combined_quota_is_sized_to_the_pinned_profile_not_an_unrelated_larger_e
 
     gpu_count, cpu_milli_cores, memory_bytes = get_model_resource_quota(combined_gpu_count)
     assert gpu_count == 3
-    assert cpu_milli_cores == 12_000
-    assert memory_bytes == 103_079_215_104
+    assert cpu_milli_cores == 13_500
+    assert memory_bytes == 3 * 33 * 1024**3
 
 
 def test_model_resource_quota_scales_linearly_with_gpu_count() -> None:
-    assert get_model_resource_quota(2) == (2, 8_000, 68_719_476_736)
-    assert get_model_resource_quota(3) == (3, 12_000, 103_079_215_104)
+    assert get_model_resource_quota(2) == (2, 9_000, 2 * 33 * 1024**3)
+    assert get_model_resource_quota(3) == (3, 13_500, 3 * 33 * 1024**3)
 
 
 def test_model_resource_quota_rejects_non_positive_gpu_counts() -> None:
@@ -452,8 +455,8 @@ def test_dual_aim_quota_flow_survives_an_unplaceable_aim_a_override() -> None:
 
     gpu_count, cpu_milli_cores, memory_bytes = get_model_resource_quota(combined_gpu_count)
     assert gpu_count == combined_gpu_count
-    assert cpu_milli_cores == combined_gpu_count * 4_000
-    assert memory_bytes == combined_gpu_count * 32 * 1024**3
+    assert cpu_milli_cores == combined_gpu_count * 4_500
+    assert memory_bytes == combined_gpu_count * 33 * 1024**3
 
 
 def test_deployable_aim_profile_or_none_still_rejects_an_unknown_resource_name() -> None:

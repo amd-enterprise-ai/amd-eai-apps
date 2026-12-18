@@ -225,21 +225,82 @@ func TestGetGPUInfo(t *testing.T) {
 			name: "node with no GPU",
 			node: &corev1.Node{
 				Status: corev1.NodeStatus{
-					Capacity: corev1.ResourceList{},
+					Allocatable: corev1.ResourceList{},
 				},
 			},
 			expected: nil,
 		},
 		{
-			name: "node with GPU zero count",
+			name: "node advertising zero GPUs",
 			node: &corev1.Node{
 				Status: corev1.NodeStatus{
 					Capacity: corev1.ResourceList{
 						GPUCapacityKey: resource.MustParse("0"),
 					},
+					Allocatable: corev1.ResourceList{
+						GPUCapacityKey: resource.MustParse("0"),
+					},
 				},
 			},
 			expected: nil,
+		},
+		{
+			name: "GPU node with no allocatable GPUs reports a count of zero",
+			node: &corev1.Node{
+				Status: corev1.NodeStatus{
+					Capacity: corev1.ResourceList{
+						GPUCapacityKey: resource.MustParse("8"),
+					},
+					Allocatable: corev1.ResourceList{
+						GPUCapacityKey: resource.MustParse("0"),
+					},
+				},
+			},
+			expected: &GPUInformation{
+				Count:              0,
+				GPUType:            "Unknown",
+				Vendor:             agent.GPUVendorAMD,
+				VRAMBytesPerDevice: 0,
+				ProductName:        "Unknown",
+			},
+		},
+		{
+			name: "GPU node without an allocatable GPU entry falls back to capacity",
+			node: &corev1.Node{
+				Status: corev1.NodeStatus{
+					Capacity: corev1.ResourceList{
+						GPUCapacityKey: resource.MustParse("8"),
+					},
+					Allocatable: corev1.ResourceList{},
+				},
+			},
+			expected: &GPUInformation{
+				Count:              8,
+				GPUType:            "Unknown",
+				Vendor:             agent.GPUVendorAMD,
+				VRAMBytesPerDevice: 0,
+				ProductName:        "Unknown",
+			},
+		},
+		{
+			name: "GPU node whose populated allocatable resources lack GPUs reports a count of zero",
+			node: &corev1.Node{
+				Status: corev1.NodeStatus{
+					Capacity: corev1.ResourceList{
+						GPUCapacityKey: resource.MustParse("8"),
+					},
+					Allocatable: corev1.ResourceList{
+						corev1.ResourceCPU: resource.MustParse("64"),
+					},
+				},
+			},
+			expected: &GPUInformation{
+				Count:              0,
+				GPUType:            "Unknown",
+				Vendor:             agent.GPUVendorAMD,
+				VRAMBytesPerDevice: 0,
+				ProductName:        "Unknown",
+			},
 		},
 		{
 			name: "node with GPU and full labels",
@@ -252,7 +313,7 @@ func TestGetGPUInfo(t *testing.T) {
 					},
 				},
 				Status: corev1.NodeStatus{
-					Capacity: corev1.ResourceList{
+					Allocatable: corev1.ResourceList{
 						GPUCapacityKey: resource.MustParse("8"),
 					},
 				},
@@ -276,7 +337,7 @@ func TestGetGPUInfo(t *testing.T) {
 					},
 				},
 				Status: corev1.NodeStatus{
-					Capacity: corev1.ResourceList{
+					Allocatable: corev1.ResourceList{
 						GPUCapacityKey: resource.MustParse("8"),
 					},
 				},
@@ -293,13 +354,33 @@ func TestGetGPUInfo(t *testing.T) {
 			name: "node with GPU but no labels",
 			node: &corev1.Node{
 				Status: corev1.NodeStatus{
-					Capacity: corev1.ResourceList{
+					Allocatable: corev1.ResourceList{
 						GPUCapacityKey: resource.MustParse("4"),
 					},
 				},
 			},
 			expected: &GPUInformation{
 				Count:              4,
+				GPUType:            "Unknown",
+				Vendor:             agent.GPUVendorAMD,
+				VRAMBytesPerDevice: 0,
+				ProductName:        "Unknown",
+			},
+		},
+		{
+			name: "node with an unhealthy GPU counts only allocatable GPUs",
+			node: &corev1.Node{
+				Status: corev1.NodeStatus{
+					Capacity: corev1.ResourceList{
+						GPUCapacityKey: resource.MustParse("8"),
+					},
+					Allocatable: corev1.ResourceList{
+						GPUCapacityKey: resource.MustParse("7"),
+					},
+				},
+			},
+			expected: &GPUInformation{
+				Count:              7,
 				GPUType:            "Unknown",
 				Vendor:             agent.GPUVendorAMD,
 				VRAMBytesPerDevice: 0,

@@ -47,4 +47,31 @@ describe('ClusterStats', () => {
       'statistics.cluster.workloads.title10',
     );
   });
+
+  it('falls back to zero running workloads when RUNNING status is absent', async () => {
+    const mockCluster = generateClustersMock(1)[0];
+    const mockWorkloadsStats: WorkloadStatusStatsResponse = {
+      name: 'test-cluster',
+      totalWorkloads: 3,
+      statusCounts: [{ status: WorkloadStatus.PENDING, count: 3 }],
+    };
+
+    await act(() => {
+      render(
+        <ClusterStats
+          cluster={mockCluster}
+          workloadsStats={mockWorkloadsStats}
+        />,
+      );
+    });
+
+    const workloadsHeader = screen.getByText(
+      'statistics.cluster.workloads.title',
+    );
+    const workloadsParent =
+      workloadsHeader.parentElement?.parentElement?.parentElement;
+    expect(workloadsParent).toHaveTextContent(
+      'statistics.cluster.workloads.title0',
+    );
+  });
 });

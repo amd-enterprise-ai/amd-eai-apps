@@ -3,10 +3,12 @@
 # SPDX-License-Identifier: MIT
 
 import copy
+import json
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
@@ -54,6 +56,7 @@ from app.models.schemas import (
 )
 from app.models.service import (
     ADAPTER_ORGANISATION,
+    MAX_KUBERNETES_ANNOTATION_BYTES,
     _cleanup_prefix_for_source,
     _extract_s3_prefix,
     _get_training_output,
@@ -71,6 +74,8 @@ from app.workloads.constants import (
     DISPLAY_NAME_ANNOTATION,
     MODEL_ID_LABEL,
     MODEL_NAME_LABEL,
+    TRAINING_DATASETS_ANNOTATION,
+    TRAINING_HYPERPARAMETERS_ANNOTATION,
     TRAINING_OUTPUT_ANNOTATION,
     WORKLOAD_ID_LABEL,
     WORKLOAD_TYPE_LABEL,
@@ -2675,6 +2680,104 @@ async def test_run_finetune_model_workload_leaves_a_recipe_without_gpus_unpinned
 
 
 @pytest.mark.asyncio
+async def test_run_finetune_model_workload_records_effective_training_provenance(
+    db_session: AsyncSession, test_namespace: str
+) -> None:
+    """Provenance reflects recipe defaults after caller overrides are merged."""
+    await factory.create_chart(db_session, name=FINETUNING_CHART_NAME)
+    datasets = [
+        await factory.create_dataset(
+            db_session,
+            namespace=test_namespace,
+            name=f"Training Dataset {index}",
+            path=f"training-{index}.jsonl",
+        )
+        for index in range(2)
+    ]
+    finetuning_data = FinetuneCreate(
+        display_name="my-model",
+        dataset_ids=[dataset.id for dataset in datasets],
+        batch_size=4,
+        lora=LoraSettings(rank=8),
+    )
+    overlay = make_overlay(
+        "test/model",
+        training_type="lora",
+        finetuning_config={
+            "batchsize_conf": {"total_train_batch_size": 2},
+            "training_args": {"num_train_epochs": 3},
+            "overrides": {"lr_multiplier": 0.5},
+            "peft_conf": {"peft_kwargs": {"r": 16, "lora_alpha": 32, "lora_dropout": 0.1}},
+        },
+    )
+
+    overrides = await launch_finetune(db_session, test_namespace, finetuning_data, overlay=overlay)
+    annotations = overrides["aimManifest"]["modelManifest"]["annotations"]
+
+    assert json.loads(annotations[TRAINING_HYPERPARAMETERS_ANNOTATION]) == {
+        "batchSize": 4,
+        "epochs": 3,
+        "learningRate": 0.5,
+        "lora": {"rank": 8, "alpha": 32, "dropout": 0.1},
+    }
+    assert json.loads(annotations[TRAINING_DATASETS_ANNOTATION]) == [
+        {"id": str(dataset.id), "name": dataset.name} for dataset in datasets
+    ]
+
+
+@pytest.mark.asyncio
+async def test_run_finetune_model_workload_records_chart_default_batch_size(
+    db_session: AsyncSession, test_namespace: str
+) -> None:
+    """Provenance records the batch size the chart derives from the requested GPU count."""
+    await factory.create_chart(db_session, name=FINETUNING_CHART_NAME)
+    dataset = await factory.create_dataset(db_session, namespace=test_namespace)
+    finetuning_data = FinetuneCreate(display_name="my-model", dataset_id=dataset.id)
+    overlay = make_overlay(
+        "test/model",
+        finetuningGpus=2,
+        finetuning_config={
+            "training_args": {"num_train_epochs": 3},
+            "overrides": {"lr_multiplier": 0.5},
+        },
+    )
+
+    overrides = await launch_finetune(db_session, test_namespace, finetuning_data, overlay=overlay)
+    annotations = overrides["aimManifest"]["modelManifest"]["annotations"]
+
+    assert json.loads(annotations[TRAINING_HYPERPARAMETERS_ANNOTATION]) == {
+        "batchSize": 2,
+        "epochs": 3,
+        "learningRate": 0.5,
+        "lora": None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_run_finetune_model_workload_rejects_oversized_provenance(
+    db_session: AsyncSession, test_namespace: str
+) -> None:
+    """A long legacy dataset name cannot create an unpersistable manifest."""
+    await factory.create_chart(db_session, name=FINETUNING_CHART_NAME)
+    dataset = await factory.create_dataset(
+        db_session,
+        namespace=test_namespace,
+    )
+    finetuning_data = FinetuneCreate(display_name="my-model", dataset_id=dataset.id)
+    oversized_dataset = SimpleNamespace(
+        id=dataset.id,
+        name="x" * MAX_KUBERNETES_ANNOTATION_BYTES,
+        path=dataset.path,
+    )
+
+    with (
+        patch("app.models.service.list_datasets", new_callable=AsyncMock, return_value=[oversized_dataset]),
+        pytest.raises(ValidationException, match="annotation size limit"),
+    ):
+        await launch_finetune(db_session, test_namespace, finetuning_data, overlay=make_overlay("test/model"))
+
+
+@pytest.mark.asyncio
 async def test_run_finetune_model_workload_adapter_output_enables_adapter_manifest(
     db_session: AsyncSession, test_namespace: str
 ) -> None:
@@ -2694,7 +2797,19 @@ async def test_run_finetune_model_workload_adapter_output_enables_adapter_manife
     )
 
     overrides = await launch_finetune(
-        db_session, test_namespace, finetuning_data, overlay=make_overlay("test/model", training_type="lora")
+        db_session,
+        test_namespace,
+        finetuning_data,
+        overlay=make_overlay(
+            "test/model",
+            training_type="lora",
+            finetuningGpus=1,
+            finetuning_config={
+                "training_args": {"num_train_epochs": 1},
+                "overrides": {"lr_multiplier": 1.0},
+                "peft_conf": {"peft_kwargs": {"r": 16, "lora_alpha": 32, "lora_dropout": 0.1}},
+            },
+        ),
     )
 
     assert overrides["aimManifest"]["modelManifest"]["enabled"] is False
@@ -2710,6 +2825,15 @@ async def test_run_finetune_model_workload_adapter_output_enables_adapter_manife
     assert adapter_manifest["annotations"][DESCRIPTION_ANNOTATION] == "Sentiment adapter for support tickets."
     assert adapter_manifest["annotations"][TRAINING_OUTPUT_ANNOTATION] == TrainingOutput.LORA.value
     assert adapter_manifest["annotations"][SUBMITTER_ANNOTATION] == "test@example.com"
+    assert json.loads(adapter_manifest["annotations"][TRAINING_HYPERPARAMETERS_ANNOTATION]) == {
+        "batchSize": 1,
+        "epochs": 1,
+        "learningRate": 1.0,
+        "lora": {"rank": 16, "alpha": 32, "dropout": 0.1},
+    }
+    assert json.loads(adapter_manifest["annotations"][TRAINING_DATASETS_ANNOTATION]) == [
+        {"id": str(dataset.id), "name": dataset.name}
+    ]
     assert adapter_manifest["labels"][WORKLOAD_TYPE_LABEL] == WorkloadType.FINE_TUNING.value
     assert adapter_manifest["labels"][MODEL_NAME_LABEL] == "my-adapter"
     # compatibleWith renders solely from `model`; an unset one yields an adapter that reports
@@ -3061,6 +3185,8 @@ async def test_run_finetune_model_workload_allows_plain_model_from_full_paramete
 
     assert overrides["aimManifest"]["modelManifest"]["enabled"] is True
     assert overrides["aimManifest"]["adapterManifest"]["enabled"] is False
+    annotations = overrides["aimManifest"]["modelManifest"]["annotations"]
+    assert json.loads(annotations[TRAINING_HYPERPARAMETERS_ANNOTATION])["lora"] is None
 
 
 @pytest.mark.asyncio

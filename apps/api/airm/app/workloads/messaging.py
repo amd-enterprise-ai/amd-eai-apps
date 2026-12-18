@@ -25,6 +25,10 @@ class WorkloadMessage(BaseModel):
 class DeleteWorkloadMessage(BaseModel):
     message_type: Literal["delete_workload"]
     workload_id: UUID = Field(description="The workload ID.")
+    namespace: str | None = Field(
+        default=None,
+        description="The project namespace holding the workload. The agent searches every project namespace without it.",
+    )
 
 
 class WorkloadStatusMessage(BaseModel):

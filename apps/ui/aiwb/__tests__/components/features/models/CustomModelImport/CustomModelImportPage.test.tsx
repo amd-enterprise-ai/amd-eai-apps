@@ -140,6 +140,7 @@ const aggregatedCustomModel = (displayName: string, resourceName: string) =>
       artifactPhase: null,
       artifactLastError: null,
     },
+    capability: 'chat',
     profiles: [],
   });
 
@@ -418,6 +419,158 @@ describe('CustomModelImportPage', () => {
     // as the canonical MI300X so the profile is not stuck NotAvailable.
     expect(body.customProfile?.precision).toBe('bf16');
     expect(body.customProfile?.acceleratorModel).toBe('MI300X');
+  });
+
+  describe('speech-to-text source', () => {
+    const audioFamily = {
+      familyId: 'aim-instinct-vllm-audio-base',
+      displayName: 'aim-instinct-vllm-audio-base',
+      repository: 'silogenai/aim-instinct-vllm-audio-base',
+      tags: ['2026.12.0'],
+    };
+    const speechPreview = {
+      ...previewResponse,
+      repoId: 'openai/whisper-large-v3-turbo',
+      displayName: 'Whisper',
+      tags: ['whisper', 'automatic-speech-recognition'],
+      pipelineTag: 'automatic-speech-recognition',
+    };
+
+    const submittedImage = async () => {
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('custom-model-import-submit'));
+      });
+      await waitFor(() => {
+        expect(onboardModel).toHaveBeenCalledTimes(1);
+      });
+      return ((onboardModel as Mock).mock.calls[0][1] as { image?: string })
+        .image;
+    };
+
+    it('defaults to the audio-capable image and says why', async () => {
+      (useRuntimeProfileCatalog as Mock).mockReturnValue({
+        ...catalogFixture,
+        imageFamilies: [...catalogFixture.imageFamilies, audioFamily],
+      });
+      (previewModelSource as Mock).mockResolvedValue(speechPreview);
+      await act(async () => {
+        renderPage();
+      });
+      await advanceToRuntimeStep();
+
+      expect(
+        screen.getByTestId('custom-model-import-runtime-speech-notice'),
+      ).toHaveTextContent('speechModel.audioImage');
+      expect(await submittedImage()).toBe(
+        'silogenai/aim-instinct-vllm-audio-base:2026.12.0',
+      );
+    });
+
+    it('recognizes every speech tag onboarding treats as speech-to-text', async () => {
+      // Voxtral-style sources carry audio-text-to-text, and tags are matched
+      // case-insensitively, exactly as the server's onboarding check does.
+      (useRuntimeProfileCatalog as Mock).mockReturnValue({
+        ...catalogFixture,
+        imageFamilies: [...catalogFixture.imageFamilies, audioFamily],
+      });
+      (previewModelSource as Mock).mockResolvedValue({
+        ...speechPreview,
+        tags: ['Audio-Text-To-Text'],
+      });
+      await act(async () => {
+        renderPage();
+      });
+      await advanceToRuntimeStep();
+
+      expect(await submittedImage()).toBe(
+        'silogenai/aim-instinct-vllm-audio-base:2026.12.0',
+      );
+    });
+
+    it('defaults to the audio-capable image when the user adds a speech tag', async () => {
+      // A source published without a speech tag is fixed by tagging it in the
+      // wizard; the added tag must still steer the runtime to the audio image.
+      (useRuntimeProfileCatalog as Mock).mockReturnValue({
+        ...catalogFixture,
+        imageFamilies: [...catalogFixture.imageFamilies, audioFamily],
+      });
+      (previewModelSource as Mock).mockResolvedValue({
+        ...speechPreview,
+        tags: ['whisper'],
+      });
+      await act(async () => {
+        renderPage();
+      });
+      await enterSource('https://huggingface.co/example-org/example-whisper');
+      await clickNextOnSource();
+      const tagsInput = await screen.findByPlaceholderText(
+        'fields.tags.placeholder',
+      );
+      await act(async () => {
+        fireEvent.change(tagsInput, {
+          target: { value: 'whisper, speech-to-text' },
+        });
+      });
+      await act(async () => {
+        fireEvent.click(
+          screen.getByTestId('custom-model-import-next-information'),
+        );
+      });
+      await screen.findByTestId('custom-model-import-submit');
+
+      expect(
+        screen.getByTestId('custom-model-import-runtime-speech-notice'),
+      ).toHaveTextContent('speechModel.audioImage');
+      expect(await submittedImage()).toBe(
+        'silogenai/aim-instinct-vllm-audio-base:2026.12.0',
+      );
+    });
+
+    it('says nothing about audio images while the image catalog is unavailable', async () => {
+      (useRuntimeProfileCatalog as Mock).mockReturnValue({
+        ...catalogFixture,
+        imageFamilies: [],
+        isError: true,
+        error: new Error('unavailable'),
+      });
+      (previewModelSource as Mock).mockResolvedValue(speechPreview);
+      await act(async () => {
+        renderPage();
+      });
+      await advanceToRuntimeStep();
+
+      expect(
+        screen.queryByTestId('custom-model-import-runtime-speech-notice'),
+      ).not.toBeInTheDocument();
+    });
+
+    it('asks for an audio-capable image when none is recognized', async () => {
+      (previewModelSource as Mock).mockResolvedValue(speechPreview);
+      await act(async () => {
+        renderPage();
+      });
+      await advanceToRuntimeStep();
+
+      expect(
+        screen.getByTestId('custom-model-import-runtime-speech-notice'),
+      ).toHaveTextContent('speechModel.selectAudioImage');
+    });
+
+    it('keeps the catalog default for a chat model', async () => {
+      (useRuntimeProfileCatalog as Mock).mockReturnValue({
+        ...catalogFixture,
+        imageFamilies: [...catalogFixture.imageFamilies, audioFamily],
+      });
+      await act(async () => {
+        renderPage();
+      });
+      await advanceToRuntimeStep();
+
+      expect(
+        screen.queryByTestId('custom-model-import-runtime-speech-notice'),
+      ).not.toBeInTheDocument();
+      expect(await submittedImage()).toBe('amdenterpriseai/aim-base:0.11');
+    });
   });
 
   it('presets precision from the base-template runtime options', async () => {
@@ -820,6 +973,7 @@ describe('CustomModelImportPage', () => {
         artifactLastError: null,
       },
       status: undefined,
+      capability: 'chat',
       profiles: [],
       ...overrides,
     });

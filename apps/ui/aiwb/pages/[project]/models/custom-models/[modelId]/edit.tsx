@@ -4,10 +4,6 @@
 
 import type { GetServerSidePropsContext } from 'next';
 
-import {
-  DOCS_WORKBENCH_BASE,
-  type WithDocumentationLink,
-} from '@amdenterpriseai/utils/app';
 import type { PageBreadcrumbs } from '@amdenterpriseai/types';
 
 import CustomModelImportPage from '@/components/features/models/CustomModelImport';
@@ -18,9 +14,9 @@ interface Props {
   pageBreadcrumb?: PageBreadcrumbs;
 }
 
-const EditCustomModelRoute: React.FC<Props> & WithDocumentationLink = ({
-  modelId,
-}) => <CustomModelImportPage mode="edit" modelId={modelId} />;
+const EditCustomModelRoute: React.FC<Props> = ({ modelId }) => (
+  <CustomModelImportPage mode="edit" modelId={modelId} />
+);
 
 export async function getServerSideProps(context: GetServerSidePropsContext) {
   const locale = context.locale || 'en';
@@ -59,5 +55,3 @@ export async function getServerSideProps(context: GetServerSidePropsContext) {
 }
 
 export default EditCustomModelRoute;
-
-EditCustomModelRoute.documentationLink = `${DOCS_WORKBENCH_BASE}/models.html`;

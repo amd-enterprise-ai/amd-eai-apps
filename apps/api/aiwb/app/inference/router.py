@@ -40,7 +40,9 @@ from ..aims.service import (
     deploy_aim,
     get_aim_by_resource_name,
     get_aim_cluster_profile,
+    get_aim_cluster_profile_yaml,
     get_aim_service,
+    get_aim_service_profile_yaml,
     list_aim_cluster_profiles,
     list_aims,
     undeploy_aim,
@@ -60,6 +62,7 @@ from .schemas import (
     InferenceDeployRequest,
     InferenceModelsList,
     InferencePatchRequest,
+    InferenceProfileExportResponse,
     InferenceProfilesList,
     InferenceReplicaResponse,
     ListInferenceDeploymentsQuery,
@@ -95,6 +98,7 @@ router = APIRouter(tags=["Inference"])
         Pagination is applied after the filters, so `total` reflects only the
         matching models.
     """),
+    responses={**EXTERNAL_SERVICE_RESPONSES},
 )
 async def list_inference_models_endpoint(
     query: QueryParam[ListInferenceModelsQuery],
@@ -160,6 +164,7 @@ async def get_inference_model_endpoint(
         Returns 200 + empty `data` when no profiles match — no 404 is
         emitted for an unknown `aimId`.
     """),
+    responses={**EXTERNAL_SERVICE_RESPONSES},
 )
 async def list_inference_profiles_endpoint(
     query: QueryParam[ListInferenceProfilesQuery],
@@ -201,6 +206,32 @@ async def get_inference_profile_endpoint(
     kube_client: KubernetesClient = Depends(get_kube_client),
 ) -> AIMProfileResource:
     return await get_aim_cluster_profile(kube_client, name)
+
+
+@router.get(
+    "/inference/profiles/{name}/yaml",
+    response_model=InferenceProfileExportResponse,
+    summary="Export a catalog profile as an editable YAML document",
+    description=dedent("""
+        Return a catalog profile as an aim-build YAML document without deploying anything.
+        The LoRA rank ceiling, which the platform manages, is left out. Edit the document and
+        pass it back as `profileYaml` when deploying the same catalog model to run with the
+        edited profile.
+    """),
+    responses={
+        404: {"description": "AIMClusterProfile not found."},
+    },
+)
+async def export_inference_profile_endpoint(
+    name: str = Path(
+        ...,
+        description="AIMClusterProfile resource name (metadata.name).",
+        pattern=r"^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$",
+    ),
+    kube_client: KubernetesClient = Depends(get_kube_client),
+) -> InferenceProfileExportResponse:
+    content = await get_aim_cluster_profile_yaml(kube_client, name)
+    return InferenceProfileExportResponse(profile_name=name, content=content)
 
 
 @router.post(
@@ -249,6 +280,7 @@ async def get_inference_profile_endpoint(
     """),
     responses={
         **PROJECT_ACCESS_RESPONSES,
+        **EXTERNAL_SERVICE_RESPONSES,
         400: {
             "description": (
                 "Model requires a Hugging Face token but none was provided; `profileName` is unknown to the "
@@ -297,11 +329,15 @@ async def deploy_inference_endpoint(
         navigate; the response includes a `pagination` object with `page`,
         `pageSize`, and `total` alongside `data`.
 
-        Use `?capability=chat` or `?capability=transcription` to narrow the
-        list to deployments whose model advertises that capability via its
-        catalog tags and whose serving stack is fully ready — for example,
+        Use `?capability=chat`, `?capability=transcription`, or
+        `?capability=diffusion` to narrow the list to deployments whose model
+        advertises that capability (catalog models via their catalog tags,
+        custom-onboarded models via the capability recorded at onboarding,
+        falling back to their source tags for models onboarded before it was
+        recorded, fine-tuned models always as chat) and whose serving stack is
+        fully ready — for example,
         populating chat-target pickers or discovering speech-to-text
-        (Whisper-style) endpoints. Use `?statusFilter=` to filter by
+        (Whisper-style) and text-to-video endpoints. Use `?statusFilter=` to filter by
         deployment status (repeatable). Pagination is applied after capability
         and status filters, so `total` reflects the filtered set.
 
@@ -316,13 +352,13 @@ async def deploy_inference_endpoint(
         ready, so combining it with `statusFilter=Pending` (or other non-ready
         statuses) will typically return an empty list.
     """),
-    responses={**PROJECT_ACCESS_RESPONSES},
+    responses={**PROJECT_ACCESS_RESPONSES, **EXTERNAL_SERVICE_RESPONSES},
 )
 async def list_inference_deployments_endpoint(
     query: QueryParam[ListInferenceDeploymentsQuery],
     project: str = Depends(ensure_access_to_project),
     kube_client: KubernetesClient = Depends(get_kube_client),
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_session, scope="function"),
 ) -> InferenceDeploymentsList:
     paginated = await inference_service.list_inference_deployments(
         kube_client=kube_client,
@@ -368,6 +404,31 @@ async def get_inference_deployment_endpoint(
     return InferenceDeploymentResponse.model_validate(aim_response, from_attributes=True)
 
 
+@router.get(
+    "/projects/{project}/inference/{id}/profile",
+    response_model=InferenceProfileExportResponse,
+    summary="Export the profile an inference deployment runs",
+    description=dedent("""
+        Return the profile the deployment resolved, including the deploy-time overrides a
+        profile file can carry, as an aim-build YAML document. The LoRA rank ceiling, which the
+        platform manages, is left out. Edit it and pass it back as `profileYaml` when
+        deploying the same catalog model to run with the edited profile.
+    """),
+    responses={
+        **PROJECT_ACCESS_RESPONSES,
+        **EXTERNAL_SERVICE_RESPONSES,
+        404: {"description": "Deployment not found, or it has not resolved a profile yet."},
+    },
+)
+async def export_inference_deployment_profile_endpoint(
+    id: UUID = Path(description="The UUID of the inference deployment"),
+    project: str = Depends(ensure_access_to_project),
+    kube_client: KubernetesClient = Depends(get_kube_client),
+) -> InferenceProfileExportResponse:
+    profile_name, content = await get_aim_service_profile_yaml(kube_client, project, id)
+    return InferenceProfileExportResponse(profile_name=profile_name, content=content)
+
+
 @router.patch(
     "/projects/{project}/inference/{id}",
     response_model=InferenceDeploymentResponse,
@@ -379,21 +440,40 @@ async def get_inference_deployment_endpoint(
 
         - **Scaling policy.** All three fields (`minReplicas`, `maxReplicas`,
           `autoScaling`) must be provided together.
-        - **Adapters.** `adapters` is the complete set the deployment should
-          serve: adapters currently attached and not listed are detached, and
-          `[]` detaches all of them. Omit the field to leave the adapter set
-          alone.
+        - **Adapters.** Either `adapters` or `addAdapters`, never both.
+          `adapters` is the complete set the deployment should serve: adapters
+          currently attached and not listed are detached, and `[]` detaches all
+          of them. `addAdapters` adds the named adapters to whatever the
+          deployment serves when the change is applied, so adapters attached by
+          someone else in the meantime are kept; names already attached are
+          left as they are, and on a deployment that admits adapter changes a
+          request that adds nothing new returns the deployment unchanged. Omit
+          both to leave the adapter set alone.
 
-        A request carrying both reaches Kubernetes as a single atomic update:
-        either both changes are recorded or neither is.
+        **Concurrent changes.** Every deployment response carries
+        `metadata.generation`, which advances each time the deployment's
+        configuration is edited. A client that edits from a copy it read earlier
+        should send that value as `expectedGeneration`: if the deployment has
+        changed since, the request is refused with a 409 and the current value
+        is returned in `additionalInfo.currentGeneration`, so nothing another
+        user did is overwritten. Reload the deployment and apply the change
+        again. Omit `expectedGeneration` to apply the change over whatever the
+        deployment currently holds. `addAdapters` does not need it; sent
+        together with `expectedGeneration` it is accepted, and the addition is
+        then refused if the deployment has changed since that generation.
+
+        A request carrying both a scaling policy and an adapter change reaches
+        Kubernetes as a single atomic update: either both changes are recorded
+        or neither is.
 
         Changing adapters requires the deployment to have been created with
         `adapterMode: dynamic`, which is fixed at deploy time — a deployment
         created without it can never accept an adapter change. Each requested
-        adapter passes the same checks as at deploy time: it must be an adapter
-        in this project, must list the deployed model among the base models it
-        can serve, and — for adapters uploaded here — must not be waiting on an
-        unfinished upload. That last check only ever refuses on a definite "the
+        adapter (for `addAdapters`, each name not already attached) passes the
+        same checks as at deploy time: it must be an adapter in this project,
+        must list the deployed model among the base models it can serve, and —
+        for adapters uploaded here — must not be waiting on an unfinished
+        upload. That last check only ever refuses on a definite "the
         weights are not there"; storage that cannot be reached leaves it unknown
         and the change proceeds. If any check fails, the request is refused with
         a 400 naming each one and why, and nothing is changed. A scaling-only
@@ -417,18 +497,30 @@ async def get_inference_deployment_endpoint(
         **PROJECT_ACCESS_RESPONSES,
         400: {
             "description": (
-                "Neither adapters nor the scaling policy was supplied; the deployment's "
+                "Neither adapters, addAdapters nor the scaling policy was supplied; the deployment's "
                 "adapterMode is not `dynamic`; a requested adapter cannot be attached to this "
-                "deployment; or Kubernetes rejected the change."
+                "deployment; `addAdapters` would take the deployment past the 64 adapters it may "
+                "serve; or Kubernetes rejected the change."
             )
         },
         404: {"description": "Project or namespace not found, or inference deployment not found in the project."},
-        409: {"description": "The deployment changed concurrently; re-read it and retry."},
+        409: {
+            "description": (
+                "The deployment changed since the version named in `expectedGeneration`, or kept "
+                "changing while an `addAdapters` or `expectedGeneration` update was being applied. "
+                "The current generation is in `additionalInfo.currentGeneration`; re-read the "
+                "deployment and apply the change again. A replacement of `adapters` or a scaling "
+                "change sent without `expectedGeneration` also answers 409 when the cluster refuses "
+                "the write because the deployment changed during it, without a generation."
+            )
+        },
         422: {
             "description": (
                 "Scaling fields are partially provided (e.g., autoScaling missing while min/max set), "
-                "maxReplicas < minReplicas, or an invalid adapters list (more than 64 adapters, the "
-                "same adapter listed twice, or a name no adapter artifact could have)."
+                "maxReplicas < minReplicas, `adapters` and `addAdapters` supplied together, "
+                "`expectedGeneration` below 1, or an invalid adapters or addAdapters list (more than "
+                "64 adapters, the same adapter listed twice, an empty addAdapters, or a name no "
+                "adapter artifact could have)."
             )
         },
         502: {

@@ -14,20 +14,24 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import ANY, MagicMock, patch
 from uuid import uuid4
 
-from fastapi import status
+import pytest
+from fastapi import HTTPException, status
 from fastapi.testclient import TestClient
 
-from api_common.exceptions import NotFoundException
+from api_common.exceptions import ConflictException, ExternalServiceError, NotFoundException
 from app import app  # type: ignore[attr-defined]
+from app.aims.constants import AIM_COND_HTTP_ROUTE_READY, AIM_COND_INFERENCE_SERVICE_READY
 from app.aims.crds import AdapterRuntime
 from app.aims.enums import AcceleratorType, AdapterMode, AIMModelStatus, AIMServiceStatus
 from app.metrics.schemas import MetricsScalar
 from app.minio import MinioClient, get_minio_client_optional
+from app.projects.security import ensure_access_to_project
 from tests.dependency_overrides import (
     BASE_OVERRIDES,
     PROMETHEUS_OVERRIDES,
     SESSION_OVERRIDES,
     override_dependencies,
+    runtime_dependency_overrides,
 )
 from tests.factory import make_aim_cluster_model, make_aim_cluster_profile, make_aim_service_k8s
 
@@ -89,7 +93,7 @@ def test_list_inference_models_rejects_unknown_status() -> None:
             params={"statusFilter": "NotAStatus"},
         )
 
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies(BASE_OVERRIDES)
@@ -159,8 +163,8 @@ def test_list_inference_models_rejects_invalid_page_size() -> None:
         too_small = client.get("/v1/inference/models", params={"pageSize": 0})
         too_large = client.get("/v1/inference/models", params={"pageSize": 101})
 
-    assert too_small.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
-    assert too_large.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert too_small.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert too_large.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies(BASE_OVERRIDES)
@@ -254,7 +258,7 @@ def test_list_inference_models_rejects_unknown_accelerator_type() -> None:
     with TestClient(app) as client:
         response = client.get("/v1/inference/models", params={"acceleratorType": "tpu"})
 
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies(BASE_OVERRIDES)
@@ -342,7 +346,7 @@ def test_list_inference_profiles_rejects_empty_aim_id(mock_list: MagicMock) -> N
     with TestClient(app) as client:
         response = client.get("/v1/inference/profiles", params={"aimId": ""})
 
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
     mock_list.assert_not_called()
 
 
@@ -356,7 +360,7 @@ def test_list_inference_profiles_rejects_too_many_aim_ids(mock_list: MagicMock) 
             params=[("aimId", f"org/m{i}") for i in range(51)],
         )
 
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
     mock_list.assert_not_called()
 
 
@@ -444,6 +448,30 @@ def test_get_inference_profile_by_name_404(mock_get: MagicMock) -> None:
     assert response.status_code == status.HTTP_404_NOT_FOUND
 
 
+@override_dependencies(BASE_OVERRIDES)
+@patch("app.inference.router.get_aim_cluster_profile_yaml")
+def test_export_inference_profile_returns_yaml_document(mock_yaml: MagicMock) -> None:
+    """GET /v1/inference/profiles/{name}/yaml returns the catalog profile as an editable document."""
+    mock_yaml.return_value = "aim_id: org/llama3-8b\n"
+    with TestClient(app) as client:
+        response = client.get("/v1/inference/profiles/profile-x/yaml")
+
+    assert response.status_code == status.HTTP_200_OK
+    assert response.json() == {"profileName": "profile-x", "content": "aim_id: org/llama3-8b\n"}
+    mock_yaml.assert_called_once_with(ANY, "profile-x")
+
+
+@override_dependencies(BASE_OVERRIDES)
+@patch("app.inference.router.get_aim_cluster_profile_yaml")
+def test_export_inference_profile_404(mock_yaml: MagicMock) -> None:
+    """Unknown profile name returns 404."""
+    mock_yaml.side_effect = NotFoundException("AIMClusterProfile 'missing' not found")
+    with TestClient(app) as client:
+        response = client.get("/v1/inference/profiles/missing/yaml")
+
+    assert response.status_code == status.HTTP_404_NOT_FOUND
+
+
 # ---------------------------------------------------------------------------
 # Deploy
 # ---------------------------------------------------------------------------
@@ -491,7 +519,7 @@ def test_deploy_inference_rejects_snake_case_field_names(mock_deploy: MagicMock)
             },
         )
 
-    assert snake_resp.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert snake_resp.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
     assert camel_resp.status_code == status.HTTP_202_ACCEPTED
 
 
@@ -545,7 +573,7 @@ def test_deploy_inference_rejects_max_lora_rank_as_an_engine_arg(mock_deploy: Ma
             },
         )
 
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
     assert "maxLoraRank" in response.text
     assert "512" in response.text
     mock_deploy.assert_not_called()
@@ -560,7 +588,7 @@ def test_deploy_inference_rejects_max_lora_rank_without_dynamic_adapter_mode(moc
             json={"model": "llama3-8b", "maxLoraRank": 32},
         )
 
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
     assert "maxLoraRank" in response.text
     assert "dynamic" in response.text
     mock_deploy.assert_not_called()
@@ -577,7 +605,7 @@ def test_deploy_inference_rejects_a_fractional_max_lora_rank(mock_deploy: MagicM
             json={"model": "llama3-8b", "adapterMode": "dynamic", "maxLoraRank": 32.0},
         )
 
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
     assert "maxLoraRank" in response.text
     mock_deploy.assert_not_called()
 
@@ -592,7 +620,7 @@ def test_deploy_inference_rejects_unsupported_max_lora_rank(mock_deploy: MagicMo
             json={"model": "llama3-8b", "adapterMode": "dynamic", "maxLoraRank": 33},
         )
 
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
     assert "maxLoraRank" in response.text
     assert "512" in response.text
     mock_deploy.assert_not_called()
@@ -615,6 +643,76 @@ def test_deploy_inference_passes_adapters_and_storage_client_to_the_service(mock
     assert kwargs["deploy_request"].adapters == ["my-adapter"]
     assert kwargs["deploy_request"].adapter_mode is AdapterMode.DYNAMIC
     assert kwargs["minio_client"] is _STORAGE_CLIENT
+
+
+_PROFILE_YAML = "aim_id: org/llama3-8b\nengine_args:\n  tensor-parallel-size: 2\nenv_vars:\n  VLLM_X: '1'\n"
+
+
+@override_dependencies(SESSION_OVERRIDES)
+@patch("app.inference.router.deploy_aim", autospec=True)
+def test_deploy_inference_passes_profile_yaml_to_the_service_verbatim(mock_deploy: MagicMock) -> None:
+    """The YAML is a string value, so snake_case keys inside it pass the camelCase gate; the
+    service must receive it byte-for-byte, with no normalisation."""
+    mock_deploy.return_value = make_aim_service_k8s(as_response=True)
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/projects/test-ns/inference",
+            json={"model": "llama3-8b", "profileYaml": _PROFILE_YAML},
+        )
+
+    assert response.status_code == status.HTTP_202_ACCEPTED
+    mock_deploy.assert_called_once()
+    assert mock_deploy.call_args.kwargs["deploy_request"].profile_yaml == _PROFILE_YAML
+
+
+@override_dependencies(SESSION_OVERRIDES)
+@patch("app.inference.router.deploy_aim", autospec=True)
+@pytest.mark.parametrize(
+    "conflicting",
+    [
+        {"engineArgs": {"tensor-parallel-size": 2}},
+        {"engineEnv": [{"name": "VLLM_X", "value": "1"}]},
+        {"gpuCount": 2},
+        {"containerEnv": [{"name": "FOO", "value": "bar"}]},
+    ],
+    ids=["engineArgs", "engineEnv", "gpuCount", "containerEnv"],
+)
+def test_deploy_inference_rejects_profile_yaml_combined_with_other_profile_fields(
+    mock_deploy: MagicMock, conflicting: dict
+) -> None:
+    """profileYaml carries the whole profile, so mixing it with per-field overrides is a 422."""
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/projects/test-ns/inference",
+            json={"model": "llama3-8b", "profileYaml": _PROFILE_YAML, **conflicting},
+        )
+
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert "profileYaml" in response.text
+    mock_deploy.assert_not_called()
+
+
+@override_dependencies(SESSION_OVERRIDES)
+@pytest.mark.parametrize(
+    "profile_yaml",
+    ["engine_args: [unclosed", "engine_args: {x: 2020-13-45}", "engine_args: {x: !!bool foo}"],
+    ids=["syntax", "bad-date", "bad-bool"],
+)
+def test_deploy_inference_answers_400_when_the_profile_yaml_is_invalid(profile_yaml: str) -> None:
+    """The real parser runs, so a file it cannot read is the caller's error, never a 500 or Python text."""
+    with (
+        patch("app.aims.service.get_aim_by_name", return_value=make_aim_cluster_model()),
+        TestClient(app) as client,
+    ):
+        response = client.post(
+            "/v1/projects/test-ns/inference",
+            json={"model": "llama3-8b", "profileYaml": profile_yaml},
+        )
+
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    assert "Profile YAML could not be parsed" in response.text
+    assert "month must be" not in response.text
+    assert "KeyError" not in response.text
 
 
 # ---------------------------------------------------------------------------
@@ -714,6 +812,35 @@ def test_list_inference_deployments_capability_transcription_routes_to_transcrib
 
 
 @override_dependencies(SESSION_OVERRIDES)
+@patch("app.inference.service.aims_service.list_chattable_aim_services")
+@patch("app.inference.service.aims_service.list_transcribable_aim_services")
+@patch("app.inference.service.aims_service.list_diffusion_aim_services")
+@patch("app.inference.service.aims_service.list_aim_services")
+def test_list_inference_deployments_capability_diffusion_routes_to_diffusion(
+    mock_list_all: MagicMock,
+    mock_list_diffusion: MagicMock,
+    mock_list_transcribable: MagicMock,
+    mock_list_chattable: MagicMock,
+) -> None:
+    """`?capability=diffusion` uses the diffusion lookup rather than listing every deployment."""
+    mock_list_diffusion.return_value = [make_aim_service_k8s(as_response=True)]
+    with TestClient(app) as client:
+        response = client.get(
+            "/v1/projects/test-namespace/inference",
+            params={"capability": "diffusion"},
+        )
+
+    assert response.status_code == status.HTTP_200_OK
+    body = response.json()
+    assert len(body["data"]) == 1
+    assert body["pagination"]["total"] == 1
+    mock_list_diffusion.assert_called_once_with(ANY, "test-namespace")
+    mock_list_transcribable.assert_not_called()
+    mock_list_chattable.assert_not_called()
+    mock_list_all.assert_not_called()
+
+
+@override_dependencies(SESSION_OVERRIDES)
 def test_list_inference_deployments_rejects_unknown_capability() -> None:
     """Unknown capability values are rejected with 422."""
     with TestClient(app) as client:
@@ -722,7 +849,7 @@ def test_list_inference_deployments_rejects_unknown_capability() -> None:
             params={"capability": "unsupported"},
         )
 
-    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies(SESSION_OVERRIDES)
@@ -762,6 +889,29 @@ def test_list_inference_deployments_transcription_filter_applies_status_filter_i
         response = client.get(
             "/v1/projects/test-namespace/inference",
             params={"capability": "transcription", "statusFilter": "Running"},
+        )
+
+    assert response.status_code == status.HTTP_200_OK
+    body = response.json()
+    assert len(body["data"]) == 1
+    # total reflects the filtered set, not the raw K8s response (2 services).
+    assert body["pagination"]["total"] == 1
+
+
+@override_dependencies(SESSION_OVERRIDES)
+@patch("app.inference.service.aims_service.list_diffusion_aim_services")
+def test_list_inference_deployments_diffusion_filter_applies_status_filter_in_python(
+    mock_list_diffusion: MagicMock,
+) -> None:
+    """Status filter still applies on top of the diffusion capability."""
+    running = make_aim_service_k8s(as_response=True, status=AIMServiceStatus.RUNNING)
+    failed = make_aim_service_k8s(as_response=True, status=AIMServiceStatus.FAILED)
+    mock_list_diffusion.return_value = [running, failed]
+
+    with TestClient(app) as client:
+        response = client.get(
+            "/v1/projects/test-namespace/inference",
+            params={"capability": "diffusion", "statusFilter": "Running"},
         )
 
     assert response.status_code == status.HTTP_200_OK
@@ -826,8 +976,8 @@ def test_list_inference_deployments_rejects_invalid_page_size() -> None:
             params={"pageSize": 101},
         )
 
-    assert too_small.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
-    assert too_large.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert too_small.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    assert too_large.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @override_dependencies(SESSION_OVERRIDES)
@@ -1088,6 +1238,21 @@ def test_get_inference_deployment_returns_endpoints(mock_get: MagicMock) -> None
 
 @override_dependencies(BASE_OVERRIDES)
 @patch("app.inference.router.get_aim_service")
+def test_get_inference_deployment_reports_its_generation_but_not_its_resource_version(mock_get: MagicMock) -> None:
+    """A client needs the generation to send back as expectedGeneration; the resource version moves on
+    every status write and is kept internal."""
+    mock_get.return_value = make_aim_service_k8s(as_response=True, generation=7, resource_version="98765")
+    with TestClient(app) as client:
+        response = client.get(f"/v1/projects/test-namespace/inference/{uuid4()}")
+
+    assert response.status_code == status.HTTP_200_OK
+    metadata = response.json()["metadata"]
+    assert metadata["generation"] == 7
+    assert "resourceVersion" not in metadata
+
+
+@override_dependencies(BASE_OVERRIDES)
+@patch("app.inference.router.get_aim_service")
 def test_get_inference_deployment_echoes_engine_args_verbatim(mock_get: MagicMock) -> None:
     """Readback is pure passthrough — engine args are echoed as stored, whatever their keys."""
     deployment = make_aim_service_k8s(as_response=True)
@@ -1124,6 +1289,38 @@ def test_get_inference_deployment_returns_404_when_missing(mock_get: MagicMock) 
         response = client.get(f"/v1/projects/test-namespace/inference/{uuid4()}")
 
     assert response.status_code == status.HTTP_404_NOT_FOUND
+
+
+# ---------------------------------------------------------------------------
+# Export the resolved profile
+# ---------------------------------------------------------------------------
+
+
+@override_dependencies(BASE_OVERRIDES)
+@patch("app.inference.router.get_aim_service_profile_yaml", autospec=True)
+def test_export_inference_deployment_profile_returns_name_and_content(mock_get: MagicMock) -> None:
+    """GET /{id}/profile returns the resolved profile name and its YAML as camelCase JSON."""
+    deployment_id = uuid4()
+    mock_get.return_value = ("profile-x", "aim_id: org/llama3-8b\n")
+    with TestClient(app) as client:
+        response = client.get(f"/v1/projects/test-namespace/inference/{deployment_id}/profile")
+
+    assert response.status_code == status.HTTP_200_OK
+    assert response.headers["content-type"].startswith("application/json")
+    assert response.json() == {"profileName": "profile-x", "content": "aim_id: org/llama3-8b\n"}
+    mock_get.assert_called_once_with(ANY, "test-namespace", deployment_id)
+
+
+@override_dependencies(BASE_OVERRIDES)
+@patch("app.inference.router.get_aim_service_profile_yaml", autospec=True)
+def test_export_inference_deployment_profile_returns_404_when_not_resolved(mock_get: MagicMock) -> None:
+    """A missing deployment, or one with no resolved profile yet, is a 404 carrying the reason."""
+    mock_get.side_effect = NotFoundException("Inference deployment has not resolved a profile yet")
+    with TestClient(app) as client:
+        response = client.get(f"/v1/projects/test-namespace/inference/{uuid4()}/profile")
+
+    assert response.status_code == status.HTTP_404_NOT_FOUND
+    assert "has not resolved a profile" in response.text
 
 
 # ---------------------------------------------------------------------------
@@ -1228,6 +1425,145 @@ def test_patch_inference_changes_adapters_and_scaling_in_one_request(mock_update
         10,
         {"metrics": [{"type": "PodMetric"}]},
     )
+
+
+@override_dependencies(BASE_OVERRIDES)
+@patch("app.inference.service.aims_service.update_aim_service_spec")
+def test_patch_inference_adding_adapters_reaches_the_service(mock_update: MagicMock) -> None:
+    """addAdapters on its own is a complete request: it is not mistaken for an empty body, and it is not turned
+    into a replacement of the adapter set."""
+    mock_update.return_value = make_aim_service_k8s(as_response=True)
+    with TestClient(app) as client:
+        response = client.patch(
+            f"/v1/projects/test-namespace/inference/{uuid4()}",
+            json={"addAdapters": ["my-adapter"]},
+        )
+
+    assert response.status_code == status.HTTP_200_OK
+    kwargs = mock_update.call_args.kwargs
+    assert kwargs["add_adapters"] == ["my-adapter"]
+    assert kwargs["adapters"] is None
+    assert kwargs["scaling"] is None
+    assert kwargs["expected_generation"] is None
+
+
+@override_dependencies(BASE_OVERRIDES)
+@patch("app.inference.service.aims_service.update_aim_service_spec")
+def test_patch_inference_passes_the_version_the_edit_was_based_on(mock_update: MagicMock) -> None:
+    mock_update.return_value = make_aim_service_k8s(as_response=True, generation=5)
+    with TestClient(app) as client:
+        response = client.patch(
+            f"/v1/projects/test-namespace/inference/{uuid4()}",
+            json={"adapters": ["my-adapter"], "expectedGeneration": 4},
+        )
+
+    assert response.status_code == status.HTTP_200_OK
+    kwargs = mock_update.call_args.kwargs
+    assert kwargs["expected_generation"] == 4
+    assert kwargs["adapters"] == ["my-adapter"]
+    assert kwargs["add_adapters"] is None
+    assert response.json()["metadata"]["generation"] == 5
+
+
+@override_dependencies(BASE_OVERRIDES)
+@patch("app.inference.service.aims_service.update_aim_service_spec")
+def test_patch_inference_adding_adapters_passes_the_version_along_with_them(mock_update: MagicMock) -> None:
+    """addAdapters needs no version but accepts one, and both reach the service so the addition can
+    be made conditional on it."""
+    mock_update.return_value = make_aim_service_k8s(as_response=True, generation=5)
+    with TestClient(app) as client:
+        response = client.patch(
+            f"/v1/projects/test-namespace/inference/{uuid4()}",
+            json={"addAdapters": ["my-adapter"], "expectedGeneration": 4},
+        )
+
+    assert response.status_code == status.HTTP_200_OK
+    kwargs = mock_update.call_args.kwargs
+    assert kwargs["add_adapters"] == ["my-adapter"]
+    assert kwargs["expected_generation"] == 4
+    assert kwargs["adapters"] is None
+
+
+@override_dependencies(BASE_OVERRIDES)
+@patch("app.inference.service.aims_service.update_aim_service_spec")
+def test_patch_inference_surfaces_the_endpoints_of_the_services_answer(mock_update: MagicMock) -> None:
+    """The router returns the `endpoints` of the service's answer to an update as it does for a read.
+    That the answer carries them is the service's job and is covered at the service layer."""
+    mock_update.return_value = make_aim_service_k8s(
+        as_response=True,
+        with_httproute=True,
+        conditions=[
+            {"type": AIM_COND_INFERENCE_SERVICE_READY, "status": "True"},
+            {"type": AIM_COND_HTTP_ROUTE_READY, "status": "True"},
+        ],
+    )
+    with TestClient(app) as client:
+        response = client.patch(
+            f"/v1/projects/test-namespace/inference/{uuid4()}",
+            json={"adapters": []},
+        )
+
+    assert response.status_code == status.HTTP_200_OK
+    assert response.json()["endpoints"]["internal"]
+
+
+@override_dependencies(BASE_OVERRIDES)
+@patch("app.inference.service.aims_service.update_aim_service_spec")
+def test_patch_inference_from_an_outdated_version_returns_409_with_the_current_one(mock_update: MagicMock) -> None:
+    mock_update.side_effect = ConflictException(
+        "The deployment was changed by someone else after it was read.", detail={"currentGeneration": 6}
+    )
+    with TestClient(app) as client:
+        response = client.patch(
+            f"/v1/projects/test-namespace/inference/{uuid4()}",
+            json={"adapters": [], "expectedGeneration": 4},
+        )
+
+    assert response.status_code == status.HTTP_409_CONFLICT
+    body = response.json()
+    assert "changed by someone else" in body["detail"]
+    assert body["additionalInfo"] == {"currentGeneration": 6}
+
+
+@override_dependencies(BASE_OVERRIDES)
+@patch("app.inference.service.aims_service.update_aim_service_spec")
+def test_patch_inference_rejects_replacing_and_adding_adapters_together(mock_update: MagicMock) -> None:
+    with TestClient(app) as client:
+        response = client.patch(
+            f"/v1/projects/test-namespace/inference/{uuid4()}",
+            json={"adapters": ["a"], "addAdapters": ["b"]},
+        )
+
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    mock_update.assert_not_called()
+
+
+@override_dependencies(BASE_OVERRIDES)
+@patch("app.inference.service.aims_service.update_aim_service_spec")
+def test_patch_inference_rejects_a_version_below_one(mock_update: MagicMock) -> None:
+    with TestClient(app) as client:
+        response = client.patch(
+            f"/v1/projects/test-namespace/inference/{uuid4()}",
+            json={"adapters": [], "expectedGeneration": 0},
+        )
+
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+    mock_update.assert_not_called()
+
+
+@override_dependencies(BASE_OVERRIDES)
+@patch("app.inference.service.aims_service.update_aim_service_spec")
+def test_patch_inference_with_only_a_version_is_still_an_empty_request(mock_update: MagicMock) -> None:
+    """The version only qualifies a change; sending it alone changes nothing and is refused as such."""
+    with TestClient(app) as client:
+        response = client.patch(
+            f"/v1/projects/test-namespace/inference/{uuid4()}",
+            json={"expectedGeneration": 3},
+        )
+
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    assert "Nothing to update" in response.json()["detail"]
+    mock_update.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -1364,3 +1700,119 @@ def test_list_inference_replicas_returns_404_when_deployment_not_in_project(
 
     assert response.status_code == status.HTTP_404_NOT_FOUND
     mock_replicas.assert_not_called()
+
+
+@override_dependencies(BASE_OVERRIDES)
+@patch("app.inference.router.list_aim_service_replicas")
+@patch("app.inference.router.get_aim_service")
+def test_list_inference_replicas_answers_502_when_the_pod_list_fails(
+    mock_get_aim: MagicMock, mock_replicas: MagicMock
+) -> None:
+    """A failed pod list must reach the client as 502, not as a deployment with no replicas.
+
+    The success case above returns an empty list with 200, so an empty list is already a
+    meaningful answer on this route: "this deployment is running nothing". A swallowed failure
+    would be indistinguishable from it. Asserted at the route because the declaration test cannot
+    distinguish it either: this route declares 502 through the project-ownership check that runs
+    before the pod listing, so its inventory row is green whether or not a failed pod list
+    propagates.
+    """
+    mock_get_aim.return_value = make_aim_service_k8s(as_response=True)
+    mock_replicas.side_effect = ExternalServiceError("Failed to list pods for AIM service: Forbidden")
+
+    with TestClient(app) as client:
+        response = client.get(f"/v1/projects/test-namespace/inference/{uuid4()}/replicas")
+
+    assert response.status_code == status.HTTP_502_BAD_GATEWAY
+
+
+@override_dependencies(BASE_OVERRIDES)
+@patch("app.inference.router.list_aims")
+def test_list_inference_models_answers_502_when_the_catalog_cannot_be_read(mock_list: MagicMock) -> None:
+    """A catalog read that failed must reach the client as 502, not as an empty catalog.
+
+    Asserted end to end rather than at the gateway layer, because the status code is the part a
+    client can act on, and it is what the route declares.
+    """
+    mock_list.side_effect = ExternalServiceError("Failed to list AIMClusterModels: Too Many Requests")
+    with TestClient(app) as client:
+        response = client.get("/v1/inference/models")
+
+    assert response.status_code == status.HTTP_502_BAD_GATEWAY
+
+
+@override_dependencies(SESSION_OVERRIDES)
+@patch("app.inference.service.aims_service.list_aim_services")
+def test_list_inference_deployments_answers_502_when_the_catalog_cannot_be_read(
+    mock_list: MagicMock,
+) -> None:
+    """The capability filter reads the catalog, so this listing can fail the same way.
+
+    The filter's catalog read propagates by design — degrading it would drop every deployment
+    from the list and report an empty project instead of a failed read.
+    """
+    mock_list.side_effect = ExternalServiceError("Failed to list AIMClusterModels: Forbidden")
+    with TestClient(app) as client:
+        response = client.get("/v1/projects/test-namespace/inference", params={"capability": "chat"})
+
+    assert response.status_code == status.HTTP_502_BAD_GATEWAY
+
+
+@override_dependencies(BASE_OVERRIDES)
+def test_inference_listings_declare_the_external_service_failure() -> None:
+    """Every route that can answer 502 from a failed catalog read must declare it.
+
+    The spec is a consumer contract, not documentation: the frontend compiles it through
+    `openapi-typescript`, so a response the routes can return but do not declare is a failure
+    clients cannot model. Asserted alongside the behavioural tests above because those pin
+    only that the status is returned — removing the `responses=` declarations leaves them green.
+    """
+    with TestClient(app) as client:
+        schema = client.get("/openapi.json").json()
+
+    # Every operation that can answer 502 from a failed catalog read, keyed by method: the
+    # frontend compiles POST responses from the same spec, and the fine-tuning submission and
+    # model copy reach `list_aims` exactly as the listings do. The replica, fine-tuned-model and
+    # custom-model rows reach the namespaced pod and AIMModel listings instead, which propagate
+    # a failed read for the same reason the catalog does.
+    answering_502 = (
+        ("/v1/inference/models", "get"),
+        ("/v1/projects/{project}/inference", "get"),
+        ("/v1/projects/{project}/workloads/stats", "get"),
+        ("/v1/projects/{project}/workloads/metrics", "get"),
+        ("/v1/projects/{project}/fine-tuning/jobs", "post"),
+        ("/v1/projects/{project}/models/runtime-profile-options/base-image", "get"),
+        ("/v1/projects/{project}/models/{model_name}/copy", "post"),
+        ("/v1/projects/{project}/inference/{id}/replicas", "get"),
+        ("/v1/projects/{project}/fine-tuning/models", "get"),
+        ("/v1/projects/{project}/models", "get"),
+        # These reach the profile listings through a service-layer alias rather than by name.
+        ("/v1/inference/profiles", "get"),
+        ("/v1/projects/{project}/profiles", "get"),
+        ("/v1/fine-tuning/models", "get"),
+        ("/v1/fine-tuning/models/{name}", "get"),
+        # These reach the profile listings on one branch only — adapter resolution during deploy,
+        # and profile-context loading on the detail read — while sibling branches of the same
+        # functions absorb. The 502 is conditional on the request taking the propagating branch.
+        ("/v1/projects/{project}/inference", "post"),
+        ("/v1/projects/{project}/models/{model_name}", "get"),
+    )
+    for path, method in answering_502:
+        responses = schema["paths"][path][method]["responses"]
+        assert "502" in responses, f"{method.upper()} {path} does not declare 502"
+
+
+def _deny_project_access() -> str:
+    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="no access to this project")
+
+
+@patch("app.inference.router.get_aim_service_profile_yaml", autospec=True)
+def test_export_inference_deployment_profile_requires_access_to_the_project(mock_get: MagicMock) -> None:
+    with (
+        runtime_dependency_overrides({**BASE_OVERRIDES, ensure_access_to_project: _deny_project_access}),
+        TestClient(app) as client,
+    ):
+        response = client.get(f"/v1/projects/other-namespace/inference/{uuid4()}/profile")
+
+    assert response.status_code == status.HTTP_403_FORBIDDEN
+    mock_get.assert_not_called()

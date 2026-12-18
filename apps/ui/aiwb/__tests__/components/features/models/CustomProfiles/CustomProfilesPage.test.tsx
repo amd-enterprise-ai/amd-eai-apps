@@ -9,10 +9,15 @@ import {
   screen,
   waitFor,
 } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import type React from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { CustomProfilesPage } from '@/components/features/models/CustomProfiles/CustomProfilesPage';
-import { getCustomModel } from '@/lib/app/custom-models';
+import {
+  customModelToAggregatedAIM,
+  getCustomModel,
+} from '@/lib/app/custom-models';
 import type { AggregatedAIM, OnboardPhase } from '@/types/aims';
 import { mockAggregatedAims } from '@/__mocks__/services/app/aims.data';
 
@@ -78,14 +83,19 @@ vi.mock('@/components/features/models/DeployCustomAIMDrawer', () => ({
     initialProfile,
     supportsProfileSelection,
     onClose,
+    capability,
   }: {
     model: { resourceName?: string };
     namespace: string;
     initialProfile?: { name: string };
     supportsProfileSelection?: boolean;
     onClose: () => void;
+    capability?: string;
   }) => (
-    <div data-testid="deploy-custom-aim-drawer-stub">
+    <div
+      data-testid="deploy-custom-aim-drawer-stub"
+      data-capability={capability}
+    >
       {`${namespace}/${model.resourceName}/${initialProfile?.name}/${supportsProfileSelection}`}
       <button
         type="button"
@@ -184,6 +194,39 @@ describe('CustomProfilesPage', () => {
     );
   });
 
+  it('caches the raw model response that the edit wizard reads under the same key', async () => {
+    const raw = { ...model, raw: true } as AggregatedAIM;
+    resolveModel(raw);
+    vi.mocked(customModelToAggregatedAIM).mockImplementation(
+      () => model as never,
+    );
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const sharedWrapper = ({ children }: { children: React.ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+    await act(async () => {
+      render(<CustomProfilesPage modelId={model.repository} />, {
+        wrapper: sharedWrapper,
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole('heading')).toHaveTextContent(
+        model.aggregated.title,
+      );
+    });
+    expect(
+      queryClient.getQueryData([
+        'project',
+        'project1',
+        'custom-model',
+        model.repository,
+      ]),
+    ).toBe(raw);
+  });
+
   it('returns to the custom models list from the back button', async () => {
     await act(async () => {
       render(<CustomProfilesPage modelId={model.repository} />, { wrapper });
@@ -255,6 +298,34 @@ describe('CustomProfilesPage', () => {
       screen.getByTestId('deploy-custom-aim-drawer-stub'),
     ).toHaveTextContent(
       `project1/${deployAim.model}/low-latency-7f3b6c8e/true`,
+    );
+  });
+
+  it('deploys with the capability recorded at onboarding, not one read from edited tags', async () => {
+    // The tags were edited to look like chat after onboarding; the model still
+    // runs the transcription runtime it was onboarded with.
+    resolveModel({
+      ...model,
+      aggregated: {
+        ...model.aggregated,
+        tags: ['text-generation'],
+        capability: 'transcription',
+      },
+    });
+    await act(async () => {
+      render(<CustomProfilesPage modelId={model.repository} />, { wrapper });
+    });
+    await waitFor(() => {
+      expect(
+        screen.getByTestId('custom-profiles-table-stub'),
+      ).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByTestId('stub-deploy-profile'));
+
+    expect(screen.getByTestId('deploy-custom-aim-drawer-stub')).toHaveAttribute(
+      'data-capability',
+      'transcription',
     );
   });
 

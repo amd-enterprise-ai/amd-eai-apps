@@ -9,6 +9,8 @@ import {
   screen,
   waitFor,
 } from '@testing-library/react';
+import { getServerSession } from 'next-auth';
+import { serverSideTranslations } from 'next-i18next/serverSideTranslations';
 
 import {
   fetchGPUDeviceUtilizationByClusterId,
@@ -16,6 +18,12 @@ import {
   getClusterProjects,
 } from '@/services/app';
 import { useAccessControl } from '@/hooks/useAccessControl';
+import {
+  getCluster as getServerCluster,
+  getClusterNodes as getServerClusterNodes,
+  getClusterProjects as getServerClusterProjects,
+  getClusterWorkloadsStats as getServerClusterWorkloadsStats,
+} from '@/services/server';
 
 import { generateMockProjects } from '@/__mocks__/utils/project-mock';
 
@@ -26,7 +34,7 @@ import { WorkloadStatus } from '@/types/enums/workloads';
 import { WorkloadStatusStatsResponse } from '@/types/metrics';
 import { ClusterProjectsResponse } from '@/types/projects';
 
-import ClusterPage from '@/pages/clusters/[id]';
+import ClusterPage, { getServerSideProps } from '@/pages/clusters/[id]';
 
 import wrapper from '@/__tests__/ProviderWrapper';
 import '@testing-library/jest-dom';
@@ -94,6 +102,21 @@ vi.mock('@/services/app', async (importOriginal) => {
   };
 });
 
+vi.mock('next-auth', () => ({
+  getServerSession: vi.fn(),
+}));
+
+vi.mock('next-i18next/serverSideTranslations', () => ({
+  serverSideTranslations: vi.fn(),
+}));
+
+vi.mock('@/services/server', () => ({
+  getCluster: vi.fn(),
+  getClusterNodes: vi.fn(),
+  getClusterProjects: vi.fn(),
+  getClusterWorkloadsStats: vi.fn(),
+}));
+
 vi.mock('next/router', () => {
   const push = vi.fn();
   const mockRouter = {
@@ -152,6 +175,31 @@ describe('cluster', () => {
   beforeEach(() => {
     vi.mocked(useAccessControl).mockReturnValue(adminAccessControl);
     vi.mocked(router.push).mockClear();
+    vi.mocked(getServerSession).mockResolvedValue({
+      accessToken: 'token-cluster-id',
+    } as any);
+    vi.mocked(serverSideTranslations).mockResolvedValue({
+      _nextI18Next: {
+        initialI18nStore: {
+          en: {
+            clusters: {
+              title: 'Clusters',
+            },
+          },
+        },
+      },
+      i18n: true,
+    } as any);
+    vi.mocked(getServerCluster).mockResolvedValue(cluster as any);
+    vi.mocked(getServerClusterNodes).mockResolvedValue(
+      mockClusterNodesResponse as any,
+    );
+    vi.mocked(getServerClusterProjects).mockResolvedValue(
+      mockProjectsResponse as any,
+    );
+    vi.mocked(getServerClusterWorkloadsStats).mockResolvedValue(
+      mockWorkloadsStats as any,
+    );
   });
 
   it('should not crash the page', async () => {
@@ -790,6 +838,79 @@ describe('cluster', () => {
           '1',
           expect.any(Object),
         );
+      });
+    });
+  });
+
+  describe('getServerSideProps', () => {
+    it('returns cluster page props and breadcrumb on success', async () => {
+      const result = await getServerSideProps({
+        req: {},
+        res: {},
+        locale: 'en',
+        params: { id: '1' },
+      } as any);
+
+      expect(getServerCluster).toHaveBeenCalledWith('1', 'token-cluster-id');
+      expect(getServerClusterNodes).toHaveBeenCalledWith(
+        '1',
+        'token-cluster-id',
+      );
+      expect(getServerClusterProjects).toHaveBeenCalledWith(
+        '1',
+        'token-cluster-id',
+      );
+      expect(getServerClusterWorkloadsStats).toHaveBeenCalledWith(
+        '1',
+        'token-cluster-id',
+      );
+      expect(serverSideTranslations).toHaveBeenCalledWith('en', [
+        'common',
+        'sharedComponents',
+        'projects',
+        'clusters',
+      ]);
+      expect(result).toEqual({
+        props: {
+          _nextI18Next: {
+            initialI18nStore: {
+              en: {
+                clusters: {
+                  title: 'Clusters',
+                },
+              },
+            },
+          },
+          i18n: true,
+          cluster,
+          clusterNodesResponse: mockClusterNodesResponse,
+          projectsResponse: mockProjectsResponse,
+          workloadsStats: mockWorkloadsStats,
+          pageBreadcrumb: [
+            { title: 'Clusters', href: '/clusters' },
+            { title: 'cluster-1' },
+          ],
+        },
+      });
+    });
+
+    it('redirects to home when server request fails', async () => {
+      vi.mocked(getServerCluster).mockRejectedValue(
+        new Error('cluster missing'),
+      );
+
+      const result = await getServerSideProps({
+        req: {},
+        res: {},
+        locale: 'en',
+        params: { id: '1' },
+      } as any);
+
+      expect(result).toEqual({
+        redirect: {
+          destination: '/',
+          permanent: false,
+        },
       });
     });
   });

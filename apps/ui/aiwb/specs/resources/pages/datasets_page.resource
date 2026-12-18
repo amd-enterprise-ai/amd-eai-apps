@@ -7,6 +7,8 @@ Documentation       Page object for the AIWB Datasets page.
 ...                 Contains selectors and atomic browser interactions only.
 ...                 Business logic and assertions belong in feature resources.
 
+Resource            ../common/navigation.resource
+
 
 *** Variables ***
 ${DATASETS_PATH}                    /fine-tuning/datasets
@@ -16,7 +18,7 @@ ${DATASETS_PAGE_TABLE}              css=table
 
 # Row actions
 ${ROW_ACTIONS_BUTTON}               button[aria-label="Actions"]
-${DOWNLOAD_ACTION_ITEM}             text="Download"
+${DOWNLOAD_ACTION_ITEM}             role=menuitem[name="Download"]
 
 # Upload modal elements
 ${UPLOAD_BUTTON}                    css=button[aria-label="Upload"]
@@ -31,12 +33,10 @@ ${DOWNLOAD_INDICATOR_PREPARING}     text="Preparing download"
 ${DOWNLOAD_INDICATOR_DONE}          text="Download ready"
 ${DOWNLOAD_INDICATOR_DISMISS}       css=[data-slot="toast"]:has-text("Preparing download") >> css=button[aria-label="Close"]
 
-# Pagination elements (HeroUI Pagination component default ARIA).
-# Verified against @heroui/pagination dist/use-pagination.js — defaults are
-# "pagination navigation" for the nav wrapper and "next page button" /
-# "previous page button" for the controls.
-${DATASETS_PAGINATION_NAV}          css=nav[aria-label="pagination navigation"]
-${DATASETS_PAGINATION_NEXT}         css=nav[aria-label="pagination navigation"] button[aria-label="next page button"]
+# Pagination elements: the shared TablePagination renders the HeroUI v3
+# pagination nav, and sets "next page button" / "previous page button" on its controls.
+${DATASETS_PAGINATION_NAV}          css=nav[role="navigation"][data-slot="pagination"]
+${DATASETS_PAGINATION_NEXT}         css=nav[role="navigation"][data-slot="pagination"] button[aria-label="next page button"]
 ${DATASETS_FIRST_ROW}               css=table tbody tr:first-of-type
 
 
@@ -53,6 +53,7 @@ Navigate to datasets via sidebar
     [Documentation]    Clicks the sidebar Datasets link and verifies the table loaded.
     [Arguments]    ${project}
 
+    Expand menu group    Fine-tuning
     VAR    ${sidebar_link}    css=a[href="/${project}${DATASETS_PATH}"]
     Wait For Elements State    ${sidebar_link}    visible    timeout=5s
     Click    ${sidebar_link}
@@ -94,7 +95,9 @@ Click dismiss on download indicator
     [Documentation]    Clicks the dismiss button on the download indicator.
 
     Wait For Elements State    ${DOWNLOAD_INDICATOR_DISMISS}    visible    timeout=10s
-    Click    ${DOWNLOAD_INDICATOR_DISMISS}
+    # The toast can sit under the sticky page header, which intercepts pointer clicks.
+    Focus    ${DOWNLOAD_INDICATOR_DISMISS}
+    Keyboard Key    press    Enter
 
 Download done indicator should not appear within
     [Documentation]    Asserts the "Download ready" indicator never becomes visible during
@@ -156,8 +159,8 @@ Dataset row should be visible in table
 Dataset table should have rows
     [Documentation]    Verifies the dataset table contains at least one data row.
 
-    VAR    ${rows}    css=table tbody tr
-    Wait For Elements State    ${rows}    visible    timeout=15s
+    VAR    ${first_row}    css=table tbody tr >> nth=0
+    Wait For Elements State    ${first_row}    visible    timeout=15s
 
 Dataset row should contain metadata
     [Documentation]    Verifies a dataset row shows its name and type.

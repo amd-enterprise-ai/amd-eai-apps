@@ -2,7 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
-import { useCallback, useId, useMemo, useState } from 'react';
+import { type ReactNode, useCallback, useId, useMemo, useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import {
   ActionButton,
   ActionsDropdown,
@@ -15,6 +16,7 @@ import {
   Divider,
   DropdownActionItem,
   Link,
+  Spinner,
   Status,
   Tooltip,
   cn,
@@ -28,9 +30,10 @@ import {
   IconAlertTriangle,
   IconCheck,
   IconChevronDown,
+  IconDownload,
   IconLock,
 } from '@tabler/icons-react';
-import { AggregatedAIM } from '@/types/aims';
+import { AggregatedAIM, type AIMClusterProfile } from '@/types/aims';
 import { Intent } from '@amdenterpriseai/types';
 import {
   AIMService,
@@ -38,7 +41,18 @@ import {
   AIMWorkloadStatus,
   ParsedAIM,
 } from '@/types/aims';
-import { getMetricTranslationKey, getModelCapability } from '@/lib/app/aims';
+import {
+  getAimClusterProfiles,
+  getMetricTranslationKey,
+  getModelCapability,
+} from '@/lib/app/aims';
+import {
+  formatAccelerator,
+  formatClass,
+} from '@/lib/app/aims/filterProfilesByAdvancedParams';
+import { filterProfilesBySourceModel } from '@/lib/app/aims/filterProfilesBySourceModel';
+import { getInferenceProfileYaml } from '@/lib/app/inference';
+import { useDownloadProfile } from '@/hooks/useDownloadProfile';
 
 const DESCRIPTION_CLAMPED_LINES = 3;
 
@@ -68,6 +82,22 @@ export const AIMCard = ({
   const { t } = useTranslation(['models']);
   const [isDescriptionExpanded, setIsDescriptionExpanded] = useState(false);
   const descriptionId = useId();
+  const [hasOpenedMenu, setHasOpenedMenu] = useState(false);
+  const downloadProfile = useDownloadProfile();
+  const aimId = aggregatedAim.parsedAIMs.find((aim) => aim.aimId)?.aimId;
+  // Same key as the deploy wizard, so the wizard opens with the catalog fetched here already
+  // cached; its own query uses the default staleTime, so it still refetches in the background.
+  // The query is enabled only once the menu has been opened: a catalog page holds many cards.
+  const {
+    data: catalogProfiles,
+    isLoading: profilesLoading,
+    isError: profilesError,
+  } = useQuery<AIMClusterProfile[]>({
+    queryKey: ['aim-profiles', aimId],
+    queryFn: () => getAimClusterProfiles(aimId ?? ''),
+    enabled: hasOpenedMenu && !!aimId,
+    staleTime: Infinity,
+  });
 
   const measureDescriptionOverflow = useCallback(
     (element: HTMLParagraphElement) => {
@@ -133,6 +163,79 @@ export const AIMCard = ({
 
   const cardActions = useMemo(() => {
     const actions: DropdownActionItem[] = [];
+    const toProfileAction = (
+      profile: AIMClusterProfile,
+    ): DropdownActionItem => {
+      const spec = profile.spec;
+      const metric = spec?.metric
+        ? t(getMetricTranslationKey(String(spec.metric)))
+        : null;
+      return {
+        key: `download-profile-${profile.metadata.name}`,
+        label: formatAccelerator(profile),
+        description: [
+          spec?.precision,
+          metric,
+          formatClass(spec?.type ?? undefined),
+        ]
+          .filter(Boolean)
+          .join(' • '),
+        endContent: <IconDownload size={16} />,
+        onPress: () =>
+          void downloadProfile(() =>
+            getInferenceProfileYaml(profile.metadata.name),
+          ),
+      };
+    };
+    const buildProfileActions = (): DropdownActionItem[] => {
+      const placeholder = (
+        key: string,
+        label: string,
+        startContent?: ReactNode,
+      ): DropdownActionItem => ({
+        key: `profiles-${key}`,
+        label,
+        startContent,
+        isDisabled: true,
+        onPress: () => {},
+      });
+      if (profilesError) {
+        return [placeholder('error', t('aimCatalog.card.profilesError'))];
+      }
+      if (!catalogProfiles || profilesLoading) {
+        return [
+          placeholder(
+            'loading',
+            t('aimCatalog.card.profilesLoading'),
+            <Spinner size="sm" color="primary" />,
+          ),
+        ];
+      }
+      // Only Ready profiles, as in the deploy wizard: those are what a deployment can resolve to.
+      const versions = aggregatedAim.parsedAIMs
+        .map((version) => ({
+          version,
+          profiles: filterProfilesBySourceModel(
+            catalogProfiles,
+            version.model,
+          ).filter((profile) => profile.status?.status === 'Ready'),
+        }))
+        .filter(({ profiles }) => profiles.length > 0);
+      if (versions.length === 0) {
+        return [placeholder('none', t('aimCatalog.card.profilesNone'))];
+      }
+      if (versions.length === 1) {
+        return versions[0].profiles.map(toProfileAction);
+      }
+      // Several versions: each one is a subheader over its own profiles.
+      return versions.map(({ version, profiles }) => ({
+        key: `profiles-version-${version.model}`,
+        label: version.imageVersion,
+        onPress: () => {},
+        actions: profiles.map(toProfileAction),
+        isSection: true,
+      }));
+    };
 
     if (allDeployments.length > 0) {
       const deploymentActions: DropdownActionItem[] = [];
@@ -161,9 +264,8 @@ export const AIMCard = ({
         ];
 
         if (isRunning) {
-          // Speech-to-text deployments have no chat surface, so don't offer the
-          // chat-playground action for them.
-          if (getModelCapability(parsedAim.tags) !== 'transcription') {
+          // Only chat deployments have a chat-playground surface.
+          if (getModelCapability(parsedAim.tags) === 'chat') {
             nestedActions.push({
               key: `chat-${serviceId}`,
               label: t('aimCatalog.actions.chatWithModel.label'),
@@ -218,11 +320,30 @@ export const AIMCard = ({
         onPress: () => {},
         actions: deploymentActions,
         isSection: true,
+        // Separates the deployments from the profile downloads that follow.
+        showDivider: !!aimId,
+      });
+    }
+
+    if (aimId && allDeployments.length === 0) {
+      // Nothing else is in the menu, so a "Profile downloads" submenu would only add a click.
+      actions.push(...buildProfileActions());
+    } else if (aimId) {
+      actions.push({
+        key: 'profiles',
+        label: t('aimCatalog.card.profilesTitle'),
+        onPress: () => {},
+        actions: buildProfileActions(),
       });
     }
 
     return actions;
   }, [
+    catalogProfiles,
+    profilesLoading,
+    profilesError,
+    downloadProfile,
+    aimId,
     aggregatedAim.parsedAIMs,
     onDeploy,
     allDeployments,
@@ -430,16 +551,16 @@ export const AIMCard = ({
               >
                 {t('aimCatalog.actions.deploy.label')}
               </ActionButton>
-              {allDeployments.length > 0 ? (
-                <ActionsDropdown actions={cardActions}>
+              {cardActions.length > 0 ? (
+                <ActionsDropdown
+                  actions={cardActions}
+                  onOpenChange={(isOpen) => isOpen && setHasOpenedMenu(true)}
+                >
                   <ActionButton
                     primary
                     color="primary"
                     size="sm"
                     aria-label={t('aimCatalog.card.actionsMenu')}
-                    isDisabled={
-                      !hasPending && !hasStarting && !hasActiveDeployments
-                    }
                     icon={<IconChevronDown size={16} />}
                   />
                 </ActionsDropdown>

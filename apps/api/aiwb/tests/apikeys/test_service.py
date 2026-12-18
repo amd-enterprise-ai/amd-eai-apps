@@ -5,6 +5,8 @@
 """Tests for API key service layer."""
 
 import math
+import re
+from collections.abc import Callable
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
@@ -434,7 +436,7 @@ async def test_get_api_key_details_returns_expires_at_from_db(
     mock_kube_client: AsyncMock,
     mock_openbao_client: AsyncMock,
 ) -> None:
-    """expires_at in the details response comes from the DB row, not cluster-auth."""
+    """The details view (what the edit drawer shows) reports the TTL-derived expiry, not the creation time."""
     api_key_in = ApiKeyCreate(display_name="Expiring Key", ttl="1h")
 
     with patch.object(service.es_store, "create_key_secret", AsyncMock()):
@@ -455,7 +457,9 @@ async def test_get_api_key_details_returns_expires_at_from_db(
             api_key_id=created.id,
         )
 
-    assert details.expires_at is not None
+    assert details.expires_at == created.expires_at
+    # created_at is the DB clock, expires_at the app clock; allow a minute of skew between them.
+    assert math.isclose((details.expires_at - details.created_at).total_seconds(), 3600, abs_tol=60)
 
 
 # ── delete ────────────────────────────────────────────────────────────────────
@@ -770,6 +774,168 @@ async def test_get_api_key_usage_metrics_returns_response(
     assert result.tokens_over_time.input[0][service_id] == 120.0
     assert result.tokens_over_time.output[0][service_id] == 80.0
     assert result.tokens_over_time.total[0][service_id] == 200.0
+
+
+def _stat_query_responder(tokens: str, requests: str, failed: str) -> Callable[..., list[dict]]:
+    """Answer the three instant stat queries, told apart by metric name and error_type selector."""
+
+    def respond(query: str, **_kwargs: object) -> list[dict]:
+        if "gen_ai_client_token_usage" in query:
+            value = tokens
+        elif 'error_type!=""' in query:
+            value = failed
+        else:
+            value = requests
+        return [{"metric": {}, "value": [1704067800.0, value]}]
+
+    return respond
+
+
+async def _run_usage_metrics(
+    db_session: AsyncSession,
+    test_namespace: str,
+    mock_prometheus_client: MagicMock,
+    display_name: str,
+    end: datetime = datetime(2024, 1, 2, tzinfo=UTC),
+) -> None:
+    """Drive the metrics call over a one-day range so the stat queries can be inspected."""
+    api_key = await factory.create_api_key(db_session, display_name=display_name, namespace=test_namespace)
+    await service.get_api_key_usage_metrics(
+        session=db_session,
+        namespace=test_namespace,
+        api_key_id=api_key.id,
+        start=datetime(2024, 1, 1, tzinfo=UTC),
+        end=end,
+        prometheus_client=mock_prometheus_client,
+    )
+
+
+@pytest.mark.asyncio
+async def test_stat_total_queries_measure_range_increase_with_a_new_counter_fallback(
+    db_session: AsyncSession,
+    test_namespace: str,
+    mock_prometheus_client: MagicMock,
+) -> None:
+    """Gateway counters are per pod, so the totals must survive a pod restart or replacement.
+
+    increase() accumulates per series across resets, keeping the usage of a pod that stopped
+    reporting partway through, and last_over_time() covers series that only came into existence
+    inside the range. Differencing two sums — the form that undercounted, because a retired pod
+    leaves the live sum while remaining in the offset sum — must not come back.
+    """
+    await _run_usage_metrics(db_session, test_namespace, mock_prometheus_client, "restart-key")
+
+    stat_calls = mock_prometheus_client.custom_query.call_args_list
+    assert len(stat_calls) == 3
+    for call in stat_calls:
+        query = call.kwargs["query"]
+        assert "increase(" in query
+        assert "[86400s]" in query
+        assert "last_over_time(" in query
+        assert " - sum(" not in query
+
+
+@pytest.mark.asyncio
+async def test_stat_total_queries_fall_back_when_the_range_holds_one_scrape(
+    db_session: AsyncSession,
+    test_namespace: str,
+    mock_prometheus_client: MagicMock,
+) -> None:
+    """increase() needs two samples, so a range short enough to hold a single scrape leaves an
+    established counter with nothing to measure between. Those series fall back to the difference
+    against the sample one window back, and that difference must be guarded: it goes negative when
+    the counter reset between the two points, and one negative series would be summed against the
+    other pods before the total is clamped, erasing their usage."""
+    await _run_usage_metrics(db_session, test_namespace, mock_prometheus_client, "single-scrape-key")
+
+    for call in mock_prometheus_client.custom_query.call_args_list:
+        query = call.kwargs["query"]
+        assert "increase(" in query
+        assert " or (((last_over_time(" in query
+        assert ") >= 0)" in query
+        assert " offset 86400s)" in query
+
+
+@pytest.mark.parametrize(
+    ("end", "expected_step"),
+    [
+        (datetime(2024, 1, 1, 1, tzinfo=UTC), "60s"),
+        (datetime(2024, 1, 2, tzinfo=UTC), "300s"),
+        (datetime(2024, 1, 8, tzinfo=UTC), "3600s"),
+    ],
+    ids=["one-hour", "one-day", "seven-days"],
+)
+@pytest.mark.asyncio
+async def test_chart_queries_measure_one_step_per_point(
+    db_session: AsyncSession,
+    test_namespace: str,
+    mock_prometheus_client: MagicMock,
+    end: datetime,
+    expected_step: str,
+) -> None:
+    """The chart bars have to partition the range, so each point measures exactly its own step.
+
+    A window wider than the step overlaps the neighbouring points and counts the same usage in
+    both, inflating every bar. Differencing the counter at both edges of the step, rather than
+    extrapolating from the samples inside it, is what keeps a point tied to its own interval
+    whatever the shape of the traffic.
+    """
+    await _run_usage_metrics(db_session, test_namespace, mock_prometheus_client, "chart-key", end=end)
+
+    chart_calls = mock_prometheus_client.custom_query_range.call_args_list
+    assert len(chart_calls) == 3
+    for call in chart_calls:
+        query = call.kwargs["query"]
+        assert call.kwargs["step"] == expected_step
+        assert set(re.findall(r"\[(\d+[smhd])\]", query)) == {expected_step}, (
+            "a window wider than the step overlaps the neighbouring points"
+        )
+        assert f"offset {expected_step}" in query, "the opening edge of the step has to be read, not inferred"
+        assert "resets(" in query, "a reset inside the step must not be read as a plain difference"
+
+
+@pytest.mark.asyncio
+async def test_stat_total_queries_are_evaluated_at_the_end_of_the_range(
+    db_session: AsyncSession,
+    test_namespace: str,
+    mock_prometheus_client: MagicMock,
+) -> None:
+    """The totals cover [start, end], so the instant queries must be anchored at end rather than
+    at whatever "now" happens to be when the request is served."""
+    end = datetime(2024, 1, 2, tzinfo=UTC)
+
+    await _run_usage_metrics(db_session, test_namespace, mock_prometheus_client, "anchored-key", end=end)
+
+    for call in mock_prometheus_client.custom_query.call_args_list:
+        assert call.kwargs["params"] == {"time": end.timestamp()}
+
+
+@pytest.mark.asyncio
+async def test_stat_totals_round_extrapolated_increase_to_whole_units(
+    db_session: AsyncSession,
+    test_namespace: str,
+    mock_prometheus_client: MagicMock,
+) -> None:
+    """increase() extrapolates to the range edges, so whole counts arrive just short of whole."""
+    api_key = await factory.create_api_key(db_session, display_name="extrapolated-key", namespace=test_namespace)
+
+    mock_prometheus_client.custom_query.side_effect = _stat_query_responder(
+        tokens="118.99159663865547", requests="9.966666666666667", failed="1.9933333333333334"
+    )
+
+    result = await service.get_api_key_usage_metrics(
+        session=db_session,
+        namespace=test_namespace,
+        api_key_id=api_key.id,
+        start=datetime(2024, 1, 1, tzinfo=UTC),
+        end=datetime(2024, 1, 2, tzinfo=UTC),
+        prometheus_client=mock_prometheus_client,
+    )
+
+    assert result.stats.total_tokens == 119
+    assert result.stats.total_requests == 10
+    assert result.stats.failed_requests == 2
+    assert result.stats.successful_requests == 8
 
 
 @pytest.mark.asyncio

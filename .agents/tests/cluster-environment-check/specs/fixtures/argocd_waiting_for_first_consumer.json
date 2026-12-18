@@ -1,0 +1,17 @@
+{
+  "get applications.argoproj.io -A -o json": [
+    0,
+    "{\"items\": [{\"metadata\": {\"name\": \"kaiwo-config\"}, \"spec\": {\"source\": {\"repoURL\": \"https://example.com/repo.git\", \"targetRevision\": \"2.0.4\"}, \"destination\": {\"server\": \"https://kubernetes.default.svc\", \"namespace\": \"workspace\"}}, \"status\": {\"sync\": {\"status\": \"Synced\"}, \"health\": {\"status\": \"Progressing\"}, \"resources\": [{\"kind\": \"PersistentVolumeClaim\", \"namespace\": \"workspace\", \"name\": \"user-demo\", \"status\": \"Synced\"}]}}]}",
+    ""
+  ],
+  "get pvc -A -o json": [
+    0,
+    "{\"items\": [{\"metadata\": {\"namespace\": \"workspace\", \"name\": \"user-demo\"}, \"spec\": {\"storageClassName\": \"local\"}, \"status\": {\"phase\": \"Pending\"}}]}",
+    ""
+  ],
+  "get storageclass -o json": [
+    0,
+    "{\"items\": [{\"metadata\": {\"name\": \"local\"}, \"provisioner\": \"rancher.io/local-path\", \"volumeBindingMode\": \"WaitForFirstConsumer\"}]}",
+    ""
+  ]
+}

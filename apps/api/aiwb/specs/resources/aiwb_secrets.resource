@@ -15,6 +15,7 @@ Resource            aiwb_common.resource
 Library             Collections
 Library             Process
 Library             TestPrefix
+Library             CustomModelSelection
 
 
 *** Variables ***
@@ -86,6 +87,16 @@ A secret "${name}" with use case "${use_case}" is created via AIWB
     ...    displayName=${full_name}
     ...    data=${secret_data}
     ...    useCase=${use_case}
+
+    # Suites share one namespace in CI, so an earlier suite's secret with this prefixed display
+    # name can still exist and would make the create a 409. The prefix carries the CI run id,
+    # so a match can only be an earlier suite of the same run (suites run sequentially) or a
+    # leftover of this test: never another run's secret.
+    ${existing}=    List All AIWB Secrets    ${project}
+    ${stale_names}=    Secret Names With Display Name    ${existing}    ${full_name}
+    FOR    ${stale_name}    IN    @{stale_names}
+        Delete AIWB Secret    ${project}    ${stale_name}    expected_status=any
+    END
 
     ${response}=    Create AIWB Secret    ${project}    ${body}    expected_status=201
 

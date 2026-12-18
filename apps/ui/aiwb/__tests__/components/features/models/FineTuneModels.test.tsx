@@ -30,6 +30,7 @@ import {
 } from '@/types/aims';
 
 import wrapper from '@/__tests__/ProviderWrapper';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { Mock, vi } from 'vitest';
 
 type MockFinetuneSubmission = {
@@ -37,12 +38,15 @@ type MockFinetuneSubmission = {
   params: ModelFinetuneParams;
 };
 
-const { mockToastSuccess, mockWizardState } = vi.hoisted(() => ({
-  mockToastSuccess: vi.fn(),
-  mockWizardState: {
-    submission: null as MockFinetuneSubmission | null,
-  },
-}));
+const { mockToastSuccess, mockToastError, mockWizardState } = vi.hoisted(
+  () => ({
+    mockToastSuccess: vi.fn(),
+    mockToastError: vi.fn(),
+    mockWizardState: {
+      submission: null as MockFinetuneSubmission | null,
+    },
+  }),
+);
 
 // Assuming Workload type exists here
 
@@ -70,7 +74,7 @@ vi.mock('@amdenterpriseai/hooks', async (importOriginal) => ({
   useSystemToast: () => ({
     toast: {
       success: mockToastSuccess,
-      error: vi.fn(),
+      error: mockToastError,
     },
   }),
 }));
@@ -210,6 +214,189 @@ describe('Fine-tune models', () => {
       expect(screen.getByText('model-2')).toBeInTheDocument();
       expect(screen.getByText('model-3')).toBeInTheDocument();
     });
+  });
+
+  it('tells the user deployment counts are unreliable when deployments cannot be read', async () => {
+    (listAllInferenceDeployments as Mock).mockRejectedValue(
+      new Error('Bad Gateway'),
+    );
+
+    await act(async () => {
+      render(<FineTuneModels />, { wrapper });
+    });
+
+    await waitFor(() => {
+      expect(mockToastError).toHaveBeenCalledWith(
+        'notifications.deployments.error',
+      );
+    });
+    expect(screen.getByText('model-1')).toBeInTheDocument();
+  });
+
+  it('does not show unknown deployment counts as zero when deployments cannot be read', async () => {
+    (listAllInferenceDeployments as Mock).mockRejectedValue(
+      new Error('Bad Gateway'),
+    );
+
+    await act(async () => {
+      render(<FineTuneModels />, { wrapper });
+    });
+
+    await waitFor(() => {
+      expect(mockToastError).toHaveBeenCalled();
+    });
+    const row = (await screen.findByText('model-1')).closest('tr');
+    expect(row).not.toBeNull();
+    const countCell = within(row!).getByTestId(
+      'fine-tune-model-workloads-count',
+    );
+    expect(countCell).toHaveTextContent('—');
+    expect(countCell).not.toHaveTextContent('0');
+  });
+
+  it('keeps warning that counts are unavailable until deployments can be read again', async () => {
+    (listAllInferenceDeployments as Mock).mockRejectedValue(
+      new Error('Bad Gateway'),
+    );
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const clientWrapper = ({ children }: { children: React.ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+
+    await act(async () => {
+      render(<FineTuneModels />, { wrapper: clientWrapper });
+    });
+    expect(
+      await screen.findByTestId('deployments-unavailable-alert'),
+    ).toBeInTheDocument();
+
+    (listAllInferenceDeployments as Mock).mockResolvedValue([]);
+    await act(async () => {
+      await queryClient.refetchQueries({
+        predicate: (query) => query.queryKey.includes('aim-services'),
+      });
+    });
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId('deployments-unavailable-alert'),
+      ).not.toBeInTheDocument();
+    });
+  });
+
+  it('does not offer sorting by workload count when deployments cannot be read', async () => {
+    (listAllInferenceDeployments as Mock).mockRejectedValue(
+      new Error('Bad Gateway'),
+    );
+
+    await act(async () => {
+      render(<FineTuneModels />, { wrapper });
+    });
+    await waitFor(() => {
+      expect(mockToastError).toHaveBeenCalled();
+    });
+
+    const sortableHeaders = screen
+      .getAllByRole('columnheader')
+      .filter((header) => header.hasAttribute('aria-sort'));
+    expect(sortableHeaders.length).toBeGreaterThan(0);
+    expect(
+      sortableHeaders.some((header) =>
+        header.textContent?.includes('list.headers.workloads.title'),
+      ),
+    ).toBe(false);
+  });
+
+  it('stops ordering rows by workload count once a refetch of deployments fails', async () => {
+    const service = (id: string) => ({
+      id,
+      metadata: {
+        name: id,
+        creationTimestamp: '2026-01-01T00:00:00Z',
+        annotations: {},
+      },
+      spec: { model: { name: 'wb-finetune-cr-1' } },
+      status: { status: 'Running' },
+    });
+    (listAllInferenceDeployments as Mock).mockResolvedValue([
+      service('svc-1'),
+      service('svc-2'),
+    ]);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const clientWrapper = ({ children }: { children: React.ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+    const rowNames = (): string[] =>
+      screen
+        .getAllByRole('row')
+        .map((row) => row.textContent ?? '')
+        .filter((text) => /model-\d/.test(text))
+        .map((text) => /model-\d/.exec(text)![0]);
+
+    await act(async () => {
+      render(<FineTuneModels />, { wrapper: clientWrapper });
+    });
+    await screen.findByText('model-1');
+    const workloadsHeader = screen
+      .getAllByRole('columnheader')
+      .find((header) =>
+        header.textContent?.includes('list.headers.workloads.title'),
+      )!;
+    await act(async () => {
+      fireEvent.click(workloadsHeader);
+    });
+    await act(async () => {
+      fireEvent.click(workloadsHeader);
+    });
+    await waitFor(() => {
+      expect(rowNames()[0]).toBe('model-1');
+    });
+
+    (listAllInferenceDeployments as Mock).mockRejectedValue(
+      new Error('Bad Gateway'),
+    );
+    await act(async () => {
+      await queryClient.refetchQueries({
+        predicate: (query) => query.queryKey.includes('aim-services'),
+      });
+    });
+
+    await waitFor(() => {
+      expect(mockToastError).toHaveBeenCalled();
+    });
+    const sorted = [...rowNames()].sort();
+    expect(rowNames()).toEqual(sorted);
+  });
+
+  it('warns once, not on every failed refetch, during a sustained outage', async () => {
+    (listAllInferenceDeployments as Mock).mockRejectedValue(
+      new Error('Bad Gateway'),
+    );
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const clientWrapper = ({ children }: { children: React.ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+
+    await act(async () => {
+      render(<FineTuneModels />, { wrapper: clientWrapper });
+    });
+    await waitFor(() => {
+      expect(mockToastError).toHaveBeenCalledTimes(1);
+    });
+
+    const callsBefore = (listAllInferenceDeployments as Mock).mock.calls.length;
+    await act(async () => {
+      await queryClient.refetchQueries({ queryKey: ['project'] });
+    });
+    expect(
+      (listAllInferenceDeployments as Mock).mock.calls.length,
+    ).toBeGreaterThan(callsBefore);
+    expect(mockToastError).toHaveBeenCalledTimes(1);
   });
 
   it('presents model identity and creation metadata in a compact row', async () => {

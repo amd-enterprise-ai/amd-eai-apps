@@ -63,10 +63,6 @@ import {
 import { getFilteredData } from '@amdenterpriseai/utils/app';
 import { displayFixedNumber } from '@amdenterpriseai/utils/app';
 import { getCurrentTimeRange } from '@amdenterpriseai/utils/app';
-import {
-  DOCS_RESOURCE_MANAGER_BASE,
-  WithDocumentationLink,
-} from '@amdenterpriseai/utils/app';
 import { authOptions } from '@amdenterpriseai/utils/server';
 
 import { Cluster } from '@/types/clusters';
@@ -96,7 +92,7 @@ interface Props {
   workloadsStats: WorkloadStatusStatsResponse;
 }
 
-const ClusterPage: React.FC<Props> & WithDocumentationLink = ({
+const ClusterPage: React.FC<Props> = ({
   cluster,
   clusterNodesResponse,
   projectsResponse,
@@ -329,14 +325,14 @@ const ClusterPage: React.FC<Props> & WithDocumentationLink = ({
             <Dropdown>
               <DropdownTrigger>
                 <ActionButton
-                  aria-label={t('common:list.actions.label') || ''}
+                  aria-label={t('common:list.actions.label')}
                   endContent={<IconChevronDown size={16} />}
                 >
                   {t('common:list.actions.label')}
                 </ActionButton>
               </DropdownTrigger>
               <DropdownMenu
-                aria-label={t('common:list.actions.label') || ''}
+                aria-label={t('common:list.actions.label')}
                 disabledKeys={[
                   ...(!clusterData?.kubeApiUrl ? ['viewConfig'] : []),
                   ...(!clusterData?.workbenchBaseUrl ||
@@ -364,7 +360,7 @@ const ClusterPage: React.FC<Props> & WithDocumentationLink = ({
                   </DropdownItem>
                 ) : null}
                 <DropdownItem
-                  aria-label={t('workloads.actions.view') || ''}
+                  aria-label={t('workloads.actions.view')}
                   onPress={() => router.push(`/clusters/${id}/workloads`)}
                   key="viewWorkloads"
                   startContent={<IconEye />}
@@ -494,8 +490,6 @@ const ClusterPage: React.FC<Props> & WithDocumentationLink = ({
     </div>
   );
 };
-
-ClusterPage.documentationLink = `${DOCS_RESOURCE_MANAGER_BASE}/clusters/overview.html`;
 
 export default ClusterPage;
 

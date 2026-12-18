@@ -3,8 +3,10 @@
 # SPDX-License-Identifier: MIT
 
 from textwrap import dedent
+from typing import Annotated
 
 from fastapi import APIRouter, Body, Depends, Path, Query, Response, status
+from starlette.responses import StreamingResponse
 
 from api_common.auth.security import get_user_email
 from api_common.schemas import QueryParam
@@ -13,27 +15,51 @@ from ..common_responses import PROJECT_ACCESS_RESPONSES, UNHEALTHY_PLATFORM_RESP
 from ..dispatch.kube_client import KubernetesClient, get_kube_client
 from ..minio import MinioClient, get_minio_client, get_minio_client_optional, get_minio_external_client
 from ..projects.security import ensure_access_to_project
+from .config import MAX_EXPORT_SIZE_MB
+from .manifest import ADAPTER_MANIFEST_FILENAME
 from .schemas import (
-    ARTIFACT_NAME_MAX_LENGTH,
-    ARTIFACT_NAME_PATTERN,
     MAX_ARTIFACT_FILES,
     MAX_ARTIFACT_LISTING_ENTRIES,
+    MULTIPART_MAX_FILE_BYTES,
+    MULTIPART_MAX_PART_COUNT,
+    MULTIPART_MAX_SIGN_BATCH,
+    MULTIPART_PART_SIZE_BYTES,
     ArtifactDownloadResponse,
+    ArtifactName,
     ArtifactResponse,
     ArtifactsList,
+    CompleteMultipartUploadRequest,
     CreateArtifactRequest,
     CreateArtifactResponse,
     ListArtifactsQuery,
+    SignMultipartPartsRequest,
+    SignMultipartPartsResponse,
+    StartMultipartUploadRequest,
+    StartMultipartUploadResponse,
 )
 from .service import (
+    EXPORT_FILENAME_SLUG_MAX_LENGTH,
+    EXPORT_RETRY_AFTER_SECONDS,
+    complete_adapter_multipart_upload,
     create_adapter_artifact,
     delete_project_adapter_artifact,
     download_project_artifact,
+    export_project_artifact,
     get_project_adapter_artifact,
     list_project_adapter_artifacts,
+    sign_adapter_multipart_parts,
+    start_adapter_multipart_upload,
 )
 
 router = APIRouter(tags=["Artifacts"])
+
+# Named here because the MCP server leaves the export out of its tools by operation ID, and the
+# generated ID changes with the handler's name and path.
+EXPORT_OPERATION_ID = "export_artifact"
+
+# The shared ArtifactName constraints, plus the description the path parameter shows in the OpenAPI
+# document; the bare type carries none because it is also used for adapter references in request bodies.
+ArtifactNamePath = Annotated[ArtifactName, Path(description="AIMArtifact CR resource name")]
 
 
 @router.post(
@@ -161,12 +187,7 @@ async def list_artifacts_endpoint(
     },
 )
 async def get_artifact_endpoint(
-    name: str = Path(
-        ...,
-        pattern=ARTIFACT_NAME_PATTERN,
-        max_length=ARTIFACT_NAME_MAX_LENGTH,
-        description="AIMArtifact CR resource name",
-    ),
+    name: ArtifactNamePath,
     project: str = Depends(ensure_access_to_project),
     kube_client: KubernetesClient = Depends(get_kube_client),
     minio_client: MinioClient | None = Depends(get_minio_client_optional),
@@ -207,7 +228,8 @@ async def get_artifact_endpoint(
             "description": (
                 "The artifact cannot be handed out as it stands: its recorded storage location does "
                 "not parse or is outside this project's storage, its prefix holds an object whose "
-                "path escapes that prefix or whose key names a directory yet carries bytes, its "
+                "path escapes that prefix or contains a NUL character, or whose key names a "
+                "directory yet carries bytes, its "
                 "prefix holds more files than one download covers or more entries than one download "
                 "reads, or — for an adapter — its PEFT weights are not present there."
             )
@@ -223,12 +245,7 @@ async def get_artifact_endpoint(
 )
 async def download_artifact_endpoint(
     response: Response,
-    name: str = Path(
-        ...,
-        pattern=ARTIFACT_NAME_PATTERN,
-        max_length=ARTIFACT_NAME_MAX_LENGTH,
-        description="AIMArtifact CR resource name",
-    ),
+    name: ArtifactNamePath,
     project: str = Depends(ensure_access_to_project),
     kube_client: KubernetesClient = Depends(get_kube_client),
     minio_client: MinioClient = Depends(get_minio_client),
@@ -242,6 +259,106 @@ async def download_artifact_endpoint(
         kube_client=kube_client,
         minio_client=minio_client,
         minio_external_client=minio_external_client,
+        namespace=project,
+        name=name,
+    )
+
+
+@router.get(
+    "/projects/{project}/artifacts/{name}/export",
+    operation_id=EXPORT_OPERATION_ID,
+    response_class=StreamingResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Export an artifact as a zip",
+    description=dedent(f"""
+        Stream the artifact's files as one compressed zip, ready to take to another platform. Unlike
+        `/download`, which hands out links to the stored files, the bytes of this response pass through
+        the API, compressed on the way.
+
+        The archive holds a single folder named for the artifact. In it are every file stored under the
+        artifact's prefix, at the paths they are stored at, and an `{ADAPTER_MANIFEST_FILENAME}`.
+        When the artifact records a model id, that manifest is generated from what the Workbench holds
+        for the artifact (model id, compatible base models, rank, display name and description, and the
+        training hyperparameters and datasets recorded for it) and replaces any stored one. Without a
+        model id, the manifest stored with the artifact, if any, is exported unchanged. Extracting the
+        archive gives a directory that PEFT tooling reads as it is and that can be onboarded back as a
+        folder.
+
+        The same limits as `/download` apply: at most {MAX_ARTIFACT_FILES} files of the artifact's own,
+        and at most {MAX_ARTIFACT_LISTING_ENTRIES} entries read at its prefix. An export also carries at
+        most {MAX_EXPORT_SIZE_MB} MB of stored files, because it compresses them on the API and holds
+        one of its few export slots until the transfer ends; a larger artifact is refused before any
+        byte is sent, and `/download` has no such limit. The archive's size is not known when the
+        response starts, so there is no `Content-Length`. A storage failure part-way ends the stream
+        early and leaves an archive without its central directory: tools that read from it, such as
+        `unzip`, refuse to open it, but a streaming extractor can still extract the files that finished,
+        so a download that ended early must be discarded and never onboarded.
+
+        The response is an attachment named for the artifact's display name as a slug (lowercase
+        ASCII letters, digits, underscores and hyphens, cut to at most {EXPORT_FILENAME_SLUG_MAX_LENGTH}
+        characters) with a `.zip` extension, or for its resource name when the display name has no
+        such slug, and it carries `Cache-Control: no-store` because the archive holds the adapter's
+        weights.
+    """),
+    responses={
+        **PROJECT_ACCESS_RESPONSES,
+        200: {
+            "description": "The artifact's files as a zip archive.",
+            "headers": {
+                "Content-Disposition": {
+                    "description": (
+                        "Marks the response as an attachment and names the file: the artifact's display name "
+                        "as a slug, else its resource name, with a `.zip` extension."
+                    ),
+                    "schema": {"type": "string"},
+                },
+                "Cache-Control": {
+                    "description": (
+                        "Always `no-store`: the archive holds the adapter's weights and must not be kept by caches."
+                    ),
+                    "schema": {"type": "string"},
+                },
+            },
+            "content": {"application/zip": {"schema": {"type": "string", "format": "binary"}}},
+        },
+        404: {"description": "No artifact with that name exists in the project."},
+        409: {
+            "description": (
+                "The artifact's stored files cannot be exported as they stand. The refusals are the same as "
+                "for `/download`: the recorded storage location is not inside this project's storage; the "
+                "prefix holds more files, or more entries, than one export covers; the prefix holds an "
+                "object that has no path to be written at (its key names a directory yet carries bytes, its "
+                "path escapes the prefix, or its path contains a NUL character); or, for an adapter, "
+                "its PEFT weights are not present. An export is also refused when the artifact's files total more "
+                f"than the {MAX_EXPORT_SIZE_MB} MB one export carries, which `/download` has no limit for."
+            )
+        },
+        429: {
+            "description": (
+                "This server is already preparing as many exports as it allows. The `Retry-After` response "
+                f"header gives the seconds to wait before retrying, currently always {EXPORT_RETRY_AFTER_SECONDS}."
+            ),
+            "headers": {
+                "Retry-After": {
+                    "description": "Seconds to wait before retrying the export.",
+                    "schema": {"type": "integer", "example": EXPORT_RETRY_AFTER_SECONDS},
+                },
+            },
+        },
+        502: {
+            "description": ("Kubernetes or object-storage failure while resolving the artifact or listing its files.")
+        },
+    },
+)
+async def export_artifact_endpoint(
+    name: ArtifactNamePath,
+    project: str = Depends(ensure_access_to_project),
+    kube_client: KubernetesClient = Depends(get_kube_client),
+    minio_client: MinioClient = Depends(get_minio_client),
+) -> StreamingResponse:
+    return await export_project_artifact(
+        kube_client=kube_client,
+        minio_client=minio_client,
         namespace=project,
         name=name,
     )
@@ -292,12 +409,7 @@ async def download_artifact_endpoint(
     },
 )
 async def delete_artifact_endpoint(
-    name: str = Path(
-        ...,
-        pattern=ARTIFACT_NAME_PATTERN,
-        max_length=ARTIFACT_NAME_MAX_LENGTH,
-        description="AIMArtifact CR resource name",
-    ),
+    name: ArtifactNamePath,
     project: str = Depends(ensure_access_to_project),
     kube_client: KubernetesClient = Depends(get_kube_client),
     minio_client: MinioClient | None = Depends(get_minio_client_optional),
@@ -311,3 +423,127 @@ async def delete_artifact_endpoint(
         force=force,
     )
     return Response(status_code=status.HTTP_202_ACCEPTED if deleted else status.HTTP_204_NO_CONTENT)
+
+
+_MULTIPART_TARGET_RESPONSES: dict[int | str, dict] = {
+    400: {"description": "The artifact was not created for upload and has no object storage prefix to target."},
+    404: {"description": "No artifact with that name exists in the project."},
+}
+
+
+_MULTIPART_STORAGE_REJECTION = (
+    "The artifact was not created for upload and has no object storage prefix to target, or storage "
+    "refused the request as invalid: {reason}."
+)
+
+
+@router.post(
+    "/projects/{project}/artifacts/{name}/multipart",
+    response_model=StartMultipartUploadResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Start a multipart upload for one adapter file",
+    description=dedent(f"""
+        Start a multipart upload for one file under an adapter's storage prefix. Every file is
+        uploaded this way, however small: a file at or under the part size is simply one part.
+
+        The response's `partSizeBytes` ({MULTIPART_PART_SIZE_BYTES // (1024 * 1024)} MiB) is the size
+        to slice the file into, the last part shorter. A file can have at most
+        {MULTIPART_MAX_PART_COUNT} parts, so the largest file one upload carries is
+        {MULTIPART_MAX_FILE_BYTES // (1024**3)} GiB. Only an artifact AIWB allocated storage for at
+        create time — an `upload` source — can be a target, and only for a file it declared then; an
+        `s3`-sourced adapter's files already exist and have no multipart upload to start.
+    """),
+    responses={
+        **PROJECT_ACCESS_RESPONSES,
+        **_MULTIPART_TARGET_RESPONSES,
+        502: {"description": "Object storage failed while starting the upload."},
+    },
+)
+async def start_multipart_upload_endpoint(
+    name: ArtifactNamePath,
+    project: str = Depends(ensure_access_to_project),
+    request: StartMultipartUploadRequest = Body(...),
+    kube_client: KubernetesClient = Depends(get_kube_client),
+    minio_client: MinioClient = Depends(get_minio_client),
+) -> StartMultipartUploadResponse:
+    return await start_adapter_multipart_upload(
+        kube_client=kube_client,
+        minio_client=minio_client,
+        namespace=project,
+        name=name,
+        request=request,
+    )
+
+
+@router.post(
+    "/projects/{project}/artifacts/{name}/multipart/parts",
+    response_model=SignMultipartPartsResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Sign upload URLs for a batch of multipart parts",
+    description=dedent(f"""
+        Return a presigned PUT URL for each part number requested, valid for 15 minutes from this
+        call. Request parts in batches of at most {MULTIPART_MAX_SIGN_BATCH} shortly before they are
+        needed, rather than every part up front — a slow transfer would otherwise hold URLs for
+        parts it cannot reach before they expire.
+
+        Needs an object-storage endpoint that resolves from outside the cluster, the same
+        requirement a single-file upload has.
+    """),
+    responses={
+        **PROJECT_ACCESS_RESPONSES,
+        **_MULTIPART_TARGET_RESPONSES,
+        **UNHEALTHY_PLATFORM_RESPONSES,
+        502: {"description": "Object storage failed while signing the part URLs."},
+    },
+)
+async def sign_multipart_parts_endpoint(
+    name: ArtifactNamePath,
+    project: str = Depends(ensure_access_to_project),
+    request: SignMultipartPartsRequest = Body(...),
+    kube_client: KubernetesClient = Depends(get_kube_client),
+    minio_external_client: MinioClient = Depends(get_minio_external_client),
+) -> SignMultipartPartsResponse:
+    return await sign_adapter_multipart_parts(
+        kube_client=kube_client,
+        minio_external_client=minio_external_client,
+        namespace=project,
+        name=name,
+        request=request,
+    )
+
+
+@router.post(
+    "/projects/{project}/artifacts/{name}/multipart/complete",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Complete a multipart upload",
+    description=(
+        "Assemble a multipart upload's parts into the file at `path`, once every part has been PUT "
+        "with the signed URLs from the `parts` endpoint and its ETag recorded."
+    ),
+    responses={
+        **PROJECT_ACCESS_RESPONSES,
+        **_MULTIPART_TARGET_RESPONSES,
+        400: {
+            "description": _MULTIPART_STORAGE_REJECTION.format(
+                reason="a part is missing, out of order, or its ETag does not match what was uploaded"
+            )
+        },
+        404: {"description": ("No such artifact, or `uploadId` is unknown, already completed, or already aborted.")},
+        502: {"description": "Object storage failed while assembling the file."},
+    },
+)
+async def complete_multipart_upload_endpoint(
+    name: ArtifactNamePath,
+    project: str = Depends(ensure_access_to_project),
+    request: CompleteMultipartUploadRequest = Body(...),
+    kube_client: KubernetesClient = Depends(get_kube_client),
+    minio_client: MinioClient = Depends(get_minio_client),
+) -> Response:
+    await complete_adapter_multipart_upload(
+        kube_client=kube_client,
+        minio_client=minio_client,
+        namespace=project,
+        name=name,
+        request=request,
+    )
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

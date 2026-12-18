@@ -2,11 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-export const DOCS_BASE_URL = 'https://enterprise-ai.docs.amd.com/en/latest';
+const DOCS_BASE_URL = 'https://enterprise-ai.docs.amd.com/en/latest';
 
-export const DOCS_WORKBENCH_BASE = `${DOCS_BASE_URL}/workbench`;
-export const DOCS_RESOURCE_MANAGER_BASE = `${DOCS_BASE_URL}/resource-manager`;
-
-export type WithDocumentationLink = {
-  documentationLink?: string;
-};
+export const DOCS_WORKBENCH_INDEX = `${DOCS_BASE_URL}/workbench/overview.html`;
+export const DOCS_RESOURCE_MANAGER_INDEX = `${DOCS_BASE_URL}/resource-manager/overview.html`;

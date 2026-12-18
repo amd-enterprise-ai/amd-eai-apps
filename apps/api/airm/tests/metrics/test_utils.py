@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: MIT
 
 from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID, uuid4
 
 import pydantic
@@ -18,6 +19,8 @@ from app.metrics.constants import (
 )
 from app.metrics.schemas import MetricsTimeRange
 from app.metrics.utils import (
+    a_custom_query,
+    a_custom_query_range,
     build_node_device_query,
     build_workload_device_query,
     convert_prometheus_string_to_float,
@@ -25,6 +28,7 @@ from app.metrics.utils import (
     get_step_for_range_query,
     is_valid_metric_value,
     map_metrics_timeseries,
+    map_results_to_node_gpu_devices,
     map_timeseries_split_by_project,
     parse_device_range_timeseries,
     validate_datetime_range,
@@ -263,6 +267,43 @@ async def test_map_timeseries_split_by_project_default_timeseries(db_session: As
     assert result.range.start == start
     assert result.range.end == end
     assert result.range.interval_seconds == step
+
+
+async def test_map_timeseries_split_by_project_ignores_invalid_values(db_session: AsyncSession) -> None:
+    start = datetime.now(tz=UTC) - timedelta(hours=1)
+    end = datetime.now(tz=UTC)
+    step = 300.0
+
+    cluster = await factory.create_cluster(db_session, id=UUID("11111111-1111-4111-8111-111111111111"))
+    project = await factory.create_project(
+        db_session,
+        cluster,
+        id=UUID("22222222-2222-4222-8222-222222222222"),
+        name="group-invalid",
+        description="Invalid values project",
+        project_status=ProjectStatus.READY,
+    )
+
+    results = [
+        {
+            "metric": {PROJECT_ID_METRIC_LABEL: str(project.id)},
+            "values": [
+                (start.timestamp(), "NaN"),
+                (start.timestamp() + step, "4.2"),
+            ],
+        },
+        {
+            "metric": {},
+            "values": [
+                (start.timestamp(), "NaN"),
+                (start.timestamp() + step, "1.0"),
+            ],
+        },
+    ]
+
+    result = map_timeseries_split_by_project(results, [project], start, end, step, "Test Series")
+    assert result.data[0].values[0].value is None
+    assert result.data[0].values[1].value == 4.2
 
 
 @pytest.mark.parametrize(
@@ -690,3 +731,63 @@ def test_build_node_device_query_no_extra_filters_unchanged():
         "worker-1", "my-cluster", "gpu_gfx_activity", "avg", "5m", extra_filters=None
     )
     assert query_default == query_explicit_none
+
+
+@pytest.mark.asyncio
+async def test_a_custom_query_range_uses_to_thread() -> None:
+    client = MagicMock()
+    client.custom_query_range.return_value = [{"metric": {}, "values": []}]
+    start_time = datetime.now(UTC) - timedelta(minutes=1)
+    end_time = datetime.now(UTC)
+    with patch("app.metrics.utils.asyncio.to_thread", new_callable=AsyncMock) as mock_to_thread:
+        mock_to_thread.side_effect = lambda fn: fn()
+        result = await a_custom_query_range(
+            client=client,
+            query="up",
+            start_time=start_time,
+            end_time=end_time,
+            step="60",
+            params={"timeout": "30s"},
+        )
+
+    assert result == [{"metric": {}, "values": []}]
+    mock_to_thread.assert_awaited_once()
+    client.custom_query_range.assert_called_once_with(
+        query="up",
+        start_time=start_time,
+        end_time=end_time,
+        step="60",
+        params={"timeout": "30s"},
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_custom_query_uses_to_thread() -> None:
+    client = MagicMock()
+    client.custom_query.return_value = [{"metric": {}, "value": [1, "1"]}]
+    with patch("app.metrics.utils.asyncio.to_thread", new_callable=AsyncMock) as mock_to_thread:
+        mock_to_thread.side_effect = lambda fn: fn()
+        result = await a_custom_query(client=client, query="up", params={"timeout": "30s"})
+
+    assert result == [{"metric": {}, "value": [1, "1"]}]
+    mock_to_thread.assert_awaited_once()
+    client.custom_query.assert_called_once_with(query="up", params={"timeout": "30s"})
+
+
+def test_map_results_to_node_gpu_devices_skips_missing_gpu_id_and_maps_valid_values() -> None:
+    ts = datetime.now(UTC).timestamp()
+    temp_results = [
+        {"metric": {}, "value": [ts, "50"]},  # missing gpu_id, skipped by extractor
+        {"metric": {"gpu_id": "0", "gpu_uuid": "uuid-0"}, "value": [ts, "60"]},
+    ]
+    power_results = [{"metric": {"gpu_id": "0", "gpu_uuid": "uuid-0"}, "value": [ts, "25"]}]
+    vram_results = [{"metric": {"gpu_id": "0", "gpu_uuid": "uuid-0"}, "value": [ts, "40"]}]
+
+    devices = map_results_to_node_gpu_devices(temp_results, power_results, vram_results, gpu_product_name="MI300")
+
+    assert len(devices) == 1
+    assert devices[0].gpu_id == "0"
+    assert devices[0].gpu_uuid == "uuid-0"
+    assert devices[0].temperature == 60.0
+    assert devices[0].power_consumption == 25.0
+    assert devices[0].vram_utilization == 40.0

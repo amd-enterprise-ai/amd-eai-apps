@@ -14,10 +14,10 @@ def get_openbao_client(request: Request) -> OpenBaoClient | None:
     """
     FastAPI dependency returning the OpenBao client from app state.
 
-    The OpenBao/ESO store is the sole API-key path. Returns None when the store is disabled
-    (``openBao.enabled: false`` renders no OPENBAO_ADDR/OPENBAO_TOKEN) or its initialization
-    failed — in which case every API-key mutation raises an ExternalServiceError rather than
-    silently skipping the store.
+    The OpenBao/ESO store is the sole API-key path. Returns None when API-key management is off
+    (``apiKeysManagement.enabled`` or ``openBao.enabled`` false), in which case no API-key endpoint
+    is served, or when its initialization failed, in which case every API-key mutation raises an
+    ExternalServiceError rather than silently skipping the store.
     """
     client = getattr(request.app.state, "openbao_client", None)
     if client is None:

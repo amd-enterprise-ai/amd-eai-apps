@@ -7,16 +7,20 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
+from kubernetes.client import ApiException
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.apikeys.models import ApiKey
+from app.apikeys.repository import get_all_api_keys
 from app.datasets.models import Dataset
+from app.dispatch.kube_client import KubernetesClient
 from app.minio.client import MinioClient
 from app.minio.config import MINIO_BUCKET
 from app.openbao.client import OpenBaoClient
 from app.orphans.reap import SKEW_MARGIN, reclaim
 from app.projects.constants import NAMESPACE_ID_LABEL
 from app.projects.crds import Namespace
+from tests.factory import create_api_key
 
 NAMESPACE_CREATED = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
 WELL_BEFORE = NAMESPACE_CREATED - SKEW_MARGIN - timedelta(days=7)
@@ -106,6 +110,36 @@ async def test_a_reused_name_loses_only_its_predecessors_keys() -> None:
 
     assert outcome.credentials_revoked == 1
     assert [call.args[2] for call in delete_key.await_args_list] == [predecessors_key.id]
+    # The namespace is live, so its ExternalSecret is still there and must be deleted with the key.
+    assert delete_key.await_args_list[-1].kwargs["skip_cluster_secret"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_deleted_namespace_skips_the_secret_that_would_be_forbidden(db_session: AsyncSession) -> None:
+    """The project role is gone with the namespace, so deleting the ExternalSecret returns 403.
+
+    The secret itself is already gone. Treating that 403 as a failure would leave the token
+    and the row in place and retry them forever.
+    """
+    _, _, minio, openbao, live = clients(live=[namespace("unrelated")])
+    kube = MagicMock(spec=KubernetesClient)
+    key = await create_api_key(db_session, namespace="gone")
+
+    with (
+        patch("app.orphans.reap.get_all_api_keys", get_all_api_keys),
+        patch(
+            "app.apikeys.service.es_store.delete_key_secret",
+            autospec=True,
+            side_effect=ApiException(status=403),
+        ) as delete_secret,
+    ):
+        outcome = await reclaim(db_session, kube, minio, openbao, live)
+
+    assert outcome.credentials_revoked == 1
+    assert outcome.failed == 0
+    delete_secret.assert_not_called()
+    openbao.delete_token.assert_awaited_once_with(str(key.id))
+    assert await get_all_api_keys(db_session) == []
 
 
 @pytest.mark.asyncio
@@ -134,6 +168,28 @@ async def test_a_dry_run_does_not_need_the_credential_store() -> None:
     outcome = await reclaim(session, kube, minio, None, live, dry_run=True)
 
     assert outcome.failed == 0
+
+
+@pytest.mark.asyncio
+async def test_without_key_management_other_data_is_still_reclaimed(db_session: AsyncSession) -> None:
+    """With management off there is no store and no keys, which must not stop the rest of the sweep."""
+    _, kube, minio, _, live = clients()
+    minio.list_top_level_prefixes.return_value = ["acme/"]
+
+    outcome = await reclaim(db_session, kube, minio, None, live, reclaim_keys=False)
+
+    assert outcome.prefixes_removed == 1
+    assert outcome.failed == 0
+
+
+@pytest.mark.asyncio
+async def test_without_key_management_keys_are_not_looked_at(db_session: AsyncSession) -> None:
+    _, kube, minio, _, live = clients()
+
+    with patch("app.orphans.reap.get_all_api_keys", AsyncMock(return_value=[])) as listing:
+        await reclaim(db_session, kube, minio, None, live, reclaim_keys=False)
+
+    listing.assert_not_awaited()
 
 
 @pytest.mark.asyncio

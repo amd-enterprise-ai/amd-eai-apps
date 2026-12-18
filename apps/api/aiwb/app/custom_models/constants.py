@@ -27,6 +27,10 @@ CANONICAL_REPO_ID_ANNOTATION = f"{AIWB_METADATA_PREFIX}/canonical-repo-id"
 SOURCE_SHA_ANNOTATION = f"{AIWB_METADATA_PREFIX}/source-sha"
 SOURCE_DESCRIPTION_ANNOTATION = f"{AIWB_METADATA_PREFIX}/source-description"
 SOURCE_TAGS_ANNOTATION = f"{AIWB_METADATA_PREFIX}/source-tags"
+# What the model serves (an InferenceCapability), decided when onboarding picks
+# its runtime. Tags are editable display metadata afterwards, so they cannot be
+# what classifies a model that keeps the runtime it was onboarded with.
+CAPABILITY_ANNOTATION = f"{AIWB_METADATA_PREFIX}/capability"
 
 # Chosen precision; CRD prunes it from overrides.
 MODEL_PRECISION_ANNOTATION = f"{AIWB_METADATA_PREFIX}/precision"
@@ -44,6 +48,13 @@ IMPORT_STATE_ANNOTATION = f"{AIWB_METADATA_PREFIX}/import-state"
 IMPORT_ERROR_ANNOTATION = f"{AIWB_METADATA_PREFIX}/import-error"
 
 HF_REQUEST_TIMEOUT = httpx.Timeout(connect=5.0, read=25.0, write=10.0, pool=5.0)
+
+# Only connect-phase failures are retried: the request was never sent, so a retry cannot repeat it.
+HF_CONNECT_RETRY_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+HF_CONNECT_ATTEMPTS = 3
+HF_CONNECT_RETRY_WAIT_SECONDS = 0.5
+# With three attempts only 0.5s and 1s are ever waited; the cap guards a future increase in attempts.
+HF_CONNECT_RETRY_MAX_WAIT_SECONDS = 2.0
 
 HF_MAX_RESPONSE_BYTES = 1 * 1024 * 1024
 
@@ -98,23 +109,24 @@ DEFAULT_AIM_DEPLOYMENT_IMAGE_REF = os.getenv("AIM_DEFAULT_DEPLOYMENT_IMAGE_REF",
 RADEON_AIM_DEPLOYMENT_IMAGE_REF = os.getenv("AIM_RADEON_DEPLOYMENT_IMAGE_REF", "amdenterpriseai/aim-radeon-base:0.12")
 EPYC_AIM_DEPLOYMENT_IMAGE_REF = os.getenv("EPYC_AIM_DEPLOYMENT_IMAGE_REF", "amdenterpriseai/aim-epyc-base:0.13")
 
-# Repository names (the final path segment of an image reference) of the base
-# images whose vLLM build ships the audio runtime (librosa / soundfile /
-# ffmpeg). Speech models only transcribe on one of these, so the list gates the
-# speech-to-text onboard path. An allowlist of repository names rather than a
-# substring scan of the whole reference keeps a chat image that merely mentions
-# "audio" in its registry path or tag from qualifying.
+# Base images whose vLLM build ships the audio runtime (librosa / soundfile /
+# ffmpeg). Speech models only transcribe on one of these, so this gates the
+# speech-to-text onboard path. Matched on the repository name (the final path
+# segment of an image reference), never a substring scan of the whole reference,
+# so a chat image that merely mentions "audio" in its registry path or tag does
+# not qualify.
 #
-# An override that parses to nothing falls back to the default instead of being
-# honored: an empty allowlist disqualifies every image, so speech onboarding
-# would reject each model as lacking an audio runtime with no image able to
-# satisfy it. That reads as a product bug rather than the misconfiguration it is.
-DEFAULT_AUDIO_CAPABLE_BASE_REPOSITORY = "aim-audio-base"
+# The published audio bases follow one naming pattern, ``<name>-audio-base``
+# (``aim-audio-base``, ``aim-instinct-vllm-audio-base``), so a new accelerator
+# variant is recognized without a code change. AIM_AUDIO_CAPABLE_BASE_REPOSITORIES
+# adds exact names for audio bases that do not follow it; the chart passes the
+# repository of the audio base it registers.
+AUDIO_CAPABLE_BASE_REPOSITORY_PATTERN = re.compile(r"[a-z0-9]+(?:[._-][a-z0-9]+)*-audio-base")
 AUDIO_CAPABLE_BASE_REPOSITORIES = frozenset(
     repository.strip().lower()
     for repository in os.getenv("AIM_AUDIO_CAPABLE_BASE_REPOSITORIES", "").split(",")
     if repository.strip()
-) or frozenset({DEFAULT_AUDIO_CAPABLE_BASE_REPOSITORY})
+)
 
 # Base-image AIMModel that custom-model onboards derive their profiles from.
 # In v1alpha2 a BYOM AIMModel does not carry its own runtime profiles; it

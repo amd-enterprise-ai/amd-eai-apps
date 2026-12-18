@@ -4,7 +4,7 @@
 
 *** Settings ***
 Documentation       Low-level keywords for the AIWB API project artifact endpoints.
-...                 Provides direct HTTP wrappers for list, detail, download, and delete.
+...                 Provides direct HTTP wrappers for list, detail, download, delete, and multipart upload.
 ...
 ...                 This is the API layer -- stateless, no TEST_* variables.
 ...                 All inputs arrive as explicit arguments; all state is
@@ -127,6 +127,45 @@ Download Artifact
     Create api session    aiwb
     ${endpoint}=    Artifacts endpoint    ${namespace}
     ${response}=    Safe Get Request    ${endpoint}/${name}/download    expected_status=${expected_status}
+    RETURN    ${response}
+
+Export Artifact
+    [Documentation]    Retrieve a single project artifact as one zip archive, by name.
+    [Arguments]    ${namespace}    ${name}    ${expected_status}=any
+    Create api session    aiwb
+    ${endpoint}=    Artifacts endpoint    ${namespace}
+    ${response}=    Safe Get Request    ${endpoint}/${name}/export    expected_status=${expected_status}
+    RETURN    ${response}
+
+Start Multipart Upload
+    [Documentation]    Start a multipart upload for one file under an artifact's storage prefix.
+    [Arguments]    ${namespace}    ${name}    ${path}    ${expected_status}=any
+    Create api session    aiwb
+    ${endpoint}=    Artifacts endpoint    ${namespace}
+    ${body}=    Create Dictionary    path=${path}
+    ${response}=    Safe Post Request
+    ...    ${endpoint}/${name}/multipart    json=${body}    expected_status=${expected_status}
+    RETURN    ${response}
+
+Sign Multipart Parts
+    [Documentation]    Sign presigned PUT URLs for a batch of part numbers of an already-started
+    ...    multipart upload.
+    [Arguments]    ${namespace}    ${name}    ${path}    ${upload_id}    ${part_numbers}    ${expected_status}=any
+    Create api session    aiwb
+    ${endpoint}=    Artifacts endpoint    ${namespace}
+    ${body}=    Create Dictionary    path=${path}    uploadId=${upload_id}    partNumbers=${part_numbers}
+    ${response}=    Safe Post Request
+    ...    ${endpoint}/${name}/multipart/parts    json=${body}    expected_status=${expected_status}
+    RETURN    ${response}
+
+Complete Multipart Upload
+    [Documentation]    Assemble a multipart upload's parts into the file they belong to.
+    [Arguments]    ${namespace}    ${name}    ${path}    ${upload_id}    ${parts}    ${expected_status}=any
+    Create api session    aiwb
+    ${endpoint}=    Artifacts endpoint    ${namespace}
+    ${body}=    Create Dictionary    path=${path}    uploadId=${upload_id}    parts=${parts}
+    ${response}=    Safe Post Request
+    ...    ${endpoint}/${name}/multipart/complete    json=${body}    expected_status=${expected_status}
     RETURN    ${response}
 
 Delete Artifact

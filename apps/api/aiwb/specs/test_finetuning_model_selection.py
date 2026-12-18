@@ -13,7 +13,10 @@ SPECS_DIR = Path(__file__).resolve().parent
 MODELS_RESOURCE = SPECS_DIR / "resources" / "aiwb_models.resource"
 sys.path.insert(0, str(SPECS_DIR / "libraries"))
 
-from ModelCatalog import get_finetunable_model_training_type  # noqa: E402
+from ModelCatalog import (  # noqa: E402
+    get_finetunable_model_hf_token_required,
+    get_finetunable_model_training_type,
+)
 
 
 def _keyword_block(text: str, name: str) -> str:
@@ -56,3 +59,19 @@ def test_robot_keyword_delegates_training_type_lookup_to_python():
 
     assert "Get Finetunable Model Training Type    ${models}    ${canonical_name}" in keyword
     assert "next(" not in keyword
+
+
+def test_hf_token_requirement_follows_catalog_flag_and_defaults_to_gated():
+    models = [
+        {"canonicalName": "example/open", "hfTokenRequired": False},
+        {"canonicalName": "example/gated", "hfTokenRequired": True},
+        {"canonicalName": "example/missing"},
+        {"canonicalName": "example/unreadable", "hfTokenRequired": "yes"},
+    ]
+
+    assert get_finetunable_model_hf_token_required(models, "example/open") is False
+    assert get_finetunable_model_hf_token_required(models, "example/gated") is True
+    assert get_finetunable_model_hf_token_required(models, "example/missing") is True
+    assert get_finetunable_model_hf_token_required(models, "example/unreadable") is True
+    with pytest.raises(ValueError):
+        get_finetunable_model_hf_token_required(models, "example/absent")

@@ -13,6 +13,8 @@ Documentation       BDD keywords for the custom profiles scenarios, covering the
 Resource            common/session.resource
 Resource            pages/models_page.resource
 Resource            resources/aiwb_custom_models.resource
+Resource            common/gateway_outage.resource
+Library             ../libraries/OutageCounts.py
 
 
 *** Keywords ***
@@ -40,9 +42,19 @@ The model has a saved profile named "${display_name}"
 The model has a saved profile named "${display_name}" that is ready to serve
     [Documentation]    Saves an extra profile and waits until it has reconciled, because a
     ...                profile that cannot yet serve a deployment is not offered for one.
+    ...                Also waits for the model's own import to finish, because a model
+    ...                still importing its weights offers no deploy on any of its profiles.
 
+    Custom model onboarding status should be "Ready"
     The model has a saved profile named "${display_name}"
     The profile the user added is ready to serve
+
+The model's profiles are still being prepared
+    [Documentation]    Shows every profile of the model as still being prepared, so the list
+    ...                keeps refreshing on its own for the whole scenario. A saved profile
+    ...                settles within seconds, too quickly to observe the list waiting on it.
+
+    holdCustomProfilesAsPreparing
 
 User is on custom models tab
     [Documentation]    Navigates to the Custom Models tab for the selected project.
@@ -50,10 +62,13 @@ User is on custom models tab
     Navigate to custom models page    ${UI_BASE_URL}    ${TEST_PROJECT}[name]
 
 User is on the custom profiles list
-    [Documentation]    Opens the profiles list for the onboarded model directly.
+    [Documentation]    Opens the profiles list for the onboarded model directly, and counts the
+    ...                notifications it shows from then on, because one that already faded
+    ...                can only be seen in a count.
 
     Navigate to custom profiles page
     ...    ${UI_BASE_URL}    ${TEST_PROJECT}[name]    ${TEST_CUSTOM_MODEL_NAME}
+    startCountingNotifications
 
 A profile named "${name}" was added to the model
     [Documentation]    Adds a profile through the drawer so a scenario has a saved
@@ -77,6 +92,32 @@ User is adding a profile
 # =============================================================================
 # When keywords (actions)
 # =============================================================================
+
+The service stops answering while the profiles list keeps refreshing
+    [Documentation]    The gateway sheds profile reads until the list has failed to refresh
+    ...                several times in a row. A refresh tries four times before it gives up,
+    ...                so ten refused reads mean two refreshes have failed and a third has
+    ...                been under way for at least its first retry delay.
+
+    A custom model's profiles cannot be read
+    Wait Until Keyword Succeeds    2 min    2 sec
+    ...    Failed reads of a custom model's profiles should be at least    10
+
+The service answers again
+    [Documentation]    The gateway stops shedding profile reads, and the list refreshes
+    ...                successfully at least once.
+
+    ${served}=    customProfileListsServed
+    A custom model's profiles become readable again
+    Wait Until Keyword Succeeds    1 min    1 sec
+    ...    Profile lists served should be more than    ${served}
+
+Profile lists served should be more than
+    [Documentation]    Fails until the list has refreshed successfully more than ${count} times.
+    [Arguments]    ${count}
+
+    ${served}=    customProfileListsServed
+    Served lists should be more than    ${served}    ${count}
 
 User opens the profiles view from the custom model card
     [Documentation]    Opens the card actions menu on the first visible model card
@@ -304,8 +345,16 @@ The profile named "${display_name}" should run on the same settings as the defau
     [Documentation]    Confirms a profile added without touching the runtime settings runs on
     ...                the combination the model already uses, which is one its base supports.
     ...                Compared as the list presents them, since that is what the user sees.
+    ...                Polled because a just-saved profile is listed before its settings resolve.
 
     Wait for custom profiles table
+    Wait Until Keyword Succeeds    60 sec    3 sec
+    ...    Profile runs on the same settings as the default profile    ${display_name}
+
+Profile runs on the same settings as the default profile
+    [Documentation]    Single-poll helper: the named profile's listed settings match Default's.
+    [Arguments]    ${display_name}
+
     ${gpu}    ${metric}    ${precision}=    Get custom profile summary for "Default"
     ${new_gpu}    ${new_metric}    ${new_precision}=
     ...    Get custom profile summary for "${display_name}"
@@ -320,9 +369,16 @@ The profile named "${display_name}" should run on the chosen precision
     ...                reflects the chosen precision.
 
     Wait for custom profiles table
+    Wait Until Keyword Succeeds    60 sec    3 sec
+    ...    Profile runs on precision    ${display_name}    ${TEST_PROFILE_CHOSEN_PRECISION}
+
+Profile runs on precision
+    [Documentation]    Single-poll helper: the named profile's listed precision is the expected one.
+    [Arguments]    ${display_name}    ${expected_precision}
+
     ${gpu}    ${metric}    ${precision}=    Get custom profile summary for "${display_name}"
-    Should Contain    ${precision}    ${TEST_PROFILE_CHOSEN_PRECISION}    ignore_case=True
-    ...    msg=Saved profile precision "${precision}" does not reflect the chosen "${TEST_PROFILE_CHOSEN_PRECISION}"
+    Should Contain    ${precision}    ${expected_precision}    ignore_case=True
+    ...    msg=Saved profile precision "${precision}" does not reflect the chosen "${expected_precision}"
 
 The profile named "${display_name}" should have kept engine argument "${arg_key}" set to "${arg_value}"
     [Documentation]    Reads the saved profile back to prove the drawer's runtime settings
@@ -363,3 +419,11 @@ The name should be reported as reserved
     [Documentation]    Confirms the name of the model's onboarding profile is protected.
 
     Wait for custom profile name error    is reserved for the model
+
+The user should have been told ${expected} time(s) that the profiles could not be loaded
+    [Documentation]    Counts every load-failure notification the list showed, including ones
+    ...                that already faded, because a notification repeated on each refresh
+    ...                is only visible as a count.
+
+    ${shown}=    notificationsShowing    ${CUSTOM_PROFILES_LOAD_ERROR_TEXT}
+    Notifications shown should be    ${shown}    ${expected}

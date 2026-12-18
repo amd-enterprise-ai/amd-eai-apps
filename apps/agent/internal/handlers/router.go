@@ -29,11 +29,20 @@ type Router struct {
 	workload  ResourceHandler
 }
 
-// NewRouter creates a new Router with all handlers.
-func NewRouter(clientset kubernetes.Interface, dynamicClient dynamic.Interface, publisher messaging.MessagePublisher, logger logr.Logger) *Router {
+// NewRouter creates a new Router with all handlers. podSecurityLevel is the Pod Security level
+// stamped on the project namespaces it creates; empty leaves the label alone.
+func NewRouter(
+	clientset kubernetes.Interface,
+	dynamicClient dynamic.Interface,
+	publisher messaging.MessagePublisher,
+	podSecurityLevel string,
+	logger logr.Logger,
+) *Router {
+	namespaceHandler := namespaces.NewNamespaceHandler(clientset, publisher, logger)
+	namespaceHandler.PodSecurityLevel = podSecurityLevel
 	return &Router{
 		logger:    logger,
-		namespace: namespaces.NewNamespaceHandler(clientset, publisher, logger),
+		namespace: namespaceHandler,
 		quota:     quotas.NewQuotaHandler(clientset, dynamicClient, publisher, logger),
 		secret:    secrets.NewSecretHandler(clientset, dynamicClient, publisher, logger),
 		configmap: configmap.NewConfigMapHandler(clientset, publisher, logger),

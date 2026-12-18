@@ -12,11 +12,21 @@ Resource            api/projects.resource
 Resource            api/cluster.resource
 Resource            resources/airm_projects.resource
 Resource            aiwb_common.resource
+Resource            resources/airm_workloads.resource
+Resource            gpu_quota_headroom.resource
 Library             Collections
 Library             DateTime
 
 
 *** Keywords ***
+A fresh project with ${gpu_count} reserved GPU and user access exists
+    [Documentation]    Creates the scenario's own project holding ${gpu_count} GPUs of quota and minimal
+    ...    CPU and memory. The GPUs are claimed after creation, waiting while suite groups running
+    ...    side by side hold them.
+    ${quota_data}=    Prepare Quota    gpu_count=${gpu_count}    cpu_milli_cores=100    memory_bytes=134217728
+    ...    ephemeral_storage_bytes=134217728
+    A fresh project is created with its quota once the lane can grant its GPUs    ${quota_data}
+
 # When-step keywords (used by projects.robot)
 
 AIWB list projects request is sent

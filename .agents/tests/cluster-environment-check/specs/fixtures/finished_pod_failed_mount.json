@@ -1,0 +1,17 @@
+{
+  "get events -A --field-selector reason=FailedMount -o json": [
+    0,
+    "{\"items\": [{\"involvedObject\": {\"namespace\": \"project-example\", \"name\": \"model-adapter-reap-abc12\"}}]}",
+    ""
+  ],
+  "get pods -A -o json": [
+    0,
+    "{\"items\": [{\"metadata\": {\"namespace\": \"project-example\", \"name\": \"model-adapter-reap-abc12\", \"ownerReferences\": [{\"kind\": \"Job\", \"name\": \"model-adapter-reap\"}]}, \"status\": {\"phase\": \"Succeeded\"}}]}",
+    ""
+  ],
+  "get jobs -A -o json": [
+    0,
+    "{\"items\": [{\"metadata\": {\"namespace\": \"project-example\", \"name\": \"model-adapter-reap\"}, \"status\": {\"conditions\": [{\"type\": \"Complete\", \"status\": \"True\"}]}}]}",
+    ""
+  ]
+}

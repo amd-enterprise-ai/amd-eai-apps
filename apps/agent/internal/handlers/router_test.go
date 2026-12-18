@@ -10,6 +10,12 @@ import (
 	"testing"
 
 	"github.com/silogen/agent/internal/messaging"
+	"github.com/silogen/agent/internal/namespaces"
+	"github.com/silogen/agent/internal/testutils"
+	"github.com/stretchr/testify/assert"
+	"k8s.io/apimachinery/pkg/runtime"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
+	fakeclientset "k8s.io/client-go/kubernetes/fake"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 )
 
@@ -49,6 +55,16 @@ func newTestRouter(namespace, quota, secret ResourceHandler) *Router {
 		namespace: namespace,
 		quota:     quota,
 		secret:    secret,
+	}
+}
+
+func TestNewRouter_CarriesThePodSecurityLevel(t *testing.T) {
+	router := NewRouter(fakeclientset.NewSimpleClientset(), dynamicfake.NewSimpleDynamicClient(runtime.NewScheme()),
+		testutils.NewMockPublisher(), "restricted", zap.New())
+
+	handler, ok := router.namespace.(*namespaces.NamespaceHandler)
+	if assert.True(t, ok) {
+		assert.Equal(t, "restricted", handler.PodSecurityLevel)
 	}
 }
 

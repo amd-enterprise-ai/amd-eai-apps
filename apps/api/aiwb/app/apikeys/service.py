@@ -21,7 +21,6 @@ from ..metrics.constants import PROMETHEUS_NAN_STRING
 from ..metrics.utils import (
     a_custom_query,
     a_custom_query_range,
-    get_aggregation_lookback_for_metrics,
     get_step_for_range_query,
 )
 from ..openbao.client import OpenBaoClient
@@ -112,11 +111,13 @@ def _expires_at_from_ttl(ttl: str | None) -> datetime | None:
 
 def _require_openbao_client(openbao_client: OpenBaoClient | None, action: str) -> OpenBaoClient:
     """
-    Refuse every API-key mutation while the store is disabled (``openBao.enabled: false``).
+    Refuse every API-key mutation while the store is unavailable.
 
-    Reads stay available so keys created before the store was disabled remain visible, but
-    nothing may create, rebind, or delete a key: a delete without the store would drop the DB
-    row and leave the raw token alive in OpenBao with nothing left that can revoke it.
+    With API-key management off no API-key endpoint is served at all, so this only guards the case
+    where management is on but the OpenBao client failed to initialize. Reads stay available then
+    so existing keys remain visible, but nothing may create, rebind, or delete a key: a delete
+    without the store would drop the DB row and leave the raw token alive in OpenBao with nothing
+    left that can revoke it.
     """
     if openbao_client is None:
         raise ExternalServiceError(f"OpenBao store is not configured; cannot {action} API key")
@@ -127,10 +128,11 @@ async def ensure_store_matches_existing_keys(session: AsyncSession, openbao_clie
     """
     Refuse to run without the OpenBao store while API keys exist.
 
-    OpenBao is an install-time choice and is not removed afterwards. Keys in the database with
-    the store disabled therefore mean the configuration was changed underneath live credentials
-    that nothing can revoke any more. Startup fails until an operator re-enables the store and
-    deletes the keys, or restores the configuration.
+    API-key management and its OpenBao store are an install-time choice and are not removed
+    afterwards. Keys in the database with the store disabled (``apiKeysManagement.enabled`` or
+    ``openBao.enabled`` false) therefore mean the configuration was changed underneath live
+    credentials that nothing can revoke any more. Startup fails until an operator re-enables the
+    store and deletes the keys, or restores the configuration.
     """
     if openbao_client is not None:
         return
@@ -138,8 +140,9 @@ async def ensure_store_matches_existing_keys(session: AsyncSession, openbao_clie
     if existing:
         noun = "API key" if existing == 1 else "API keys"
         raise RuntimeError(
-            f"OpenBao store is disabled but the database holds {existing} {noun}. Re-enable OpenBao "
-            "(openBao.enabled and openbaoToken.enabled) and delete the keys before disabling it."
+            f"OpenBao store is disabled but the database holds {existing} {noun}. Re-enable API-key "
+            "management (apiKeysManagement.enabled, openBao.enabled and openbaoToken.enabled) and delete "
+            "the keys before disabling it."
         )
 
 
@@ -353,11 +356,17 @@ async def delete_api_key_from_store(
     api_key_id: UUID,
     kube_client: KubernetesClient,
     openbao_client: OpenBaoClient | None = None,
+    *,
+    skip_cluster_secret: bool = False,
 ) -> None:
     """
     Delete an API key from the store: delete its ExternalSecret (and thus the materialized Secret,
     dropping it from every model's SecurityPolicy), delete its OpenBao entry, and remove the DB
     record. No cluster-auth calls.
+
+    skip_cluster_secret is for a project namespace that is already gone. The ExternalSecret went
+    with it, and the project role that could delete it is gone too, so the call returns 403 and
+    would block revoking the token and the row.
 
     Raises:
         NotFoundException: If the API key is not found
@@ -371,7 +380,8 @@ async def delete_api_key_from_store(
 
     key_id = str(api_key.id)
 
-    await es_store.delete_key_secret(kube_client, namespace, key_id)
+    if not skip_cluster_secret:
+        await es_store.delete_key_secret(kube_client, namespace, key_id)
     await openbao_client.delete_token(key_id)
 
     await delete_api_key(session, api_key)
@@ -398,6 +408,78 @@ def _wide_to_datapoints(wide: dict[str, dict[str, float]], services: list[str]) 
     return [{"date": iso, **{s: wide[iso].get(s, 0.0) for s in services}} for iso in sorted(wide)]
 
 
+def _range_total_query(selector: str, window: str) -> str:
+    """Sum a per-pod gateway counter's growth over ``window``; evaluate the result at the range end.
+
+    The gateway counters are per pod, so the set of live series changes whenever a pod restarts or
+    is replaced. The two terms partition those series by whether they already existed at the start
+    of the window:
+
+    - Already existed: ``increase()`` rebases on each counter reset, so a restarted process and a
+      pod that stopped reporting partway through still contribute everything they counted. A window
+      short enough to hold a single scrape leaves ``increase()`` with nothing to measure between, so
+      those series fall back to the difference against the sample one window-length back. That
+      difference goes negative when the counter reset between the two points, and a negative would
+      be summed against the other pods before the result is clamped, erasing their usage; such a
+      series contributes its post-reset value instead, which is what it has counted since the reset.
+    - Born inside the window: ``increase()`` has no earlier sample to extrapolate back to and loses
+      the opening sample's value. Such a counter started at zero inside the window, so its latest
+      value *is* its usage for the window.
+
+    Each term is guarded with ``vector(0)`` because an empty ``sum()`` would otherwise annihilate
+    the addition and report no usage at all.
+
+    Known limitation: a counter born inside the window that then resets within the same window
+    contributes only its post-reset value. Recovering what it counted before the reset needs its
+    opening sample, and PromQL has no ``first_over_time``; ``increase()`` only estimates that
+    opening value, and underestimates it once a reset is in play.
+    """
+    single_scrape = (
+        f"(((last_over_time({selector}[{window}]) - {selector} offset {window}) >= 0)"
+        f" or last_over_time({selector}[{window}]))"
+    )
+    established = f"(increase({selector}[{window}]) or {single_scrape}) and {selector} offset {window}"
+    born_inside = f"last_over_time({selector}[{window}]) unless {selector} offset {window}"
+    return f"(sum({established}) or vector(0)) + (sum({born_inside}) or vector(0))"
+
+
+def _step_delta_query(selector: str, labels: str, step: str) -> str:
+    """Sum a per-pod gateway counter's growth within one ``step``, for a chart series.
+
+    Each chart point has to cover its own step and nothing else, so the points partition the range
+    and the bars add up to its total. Neither available primitive manages that alone, so both are
+    used and each counter's own history decides which one applies to it.
+
+    ``increase()`` cannot carry it. Range selectors are left-open, so a window equal to the step
+    holds only the samples strictly inside it — two, at the scrape interval these charts run on —
+    and ``increase()`` measures the single delta between them, then extrapolates it across the
+    step. That is exact only while traffic is even: a counter that moves once per step lands on two
+    equal samples and the point reads zero. Widening the window past the step instead makes
+    neighbouring points overlap and count the same usage in both.
+
+    Differencing the counter at both edges of the step drops the extrapolation, and with it any
+    dependence on how usage is distributed inside the step. That difference is wrong in exactly the
+    two situations ``increase()`` exists to handle, so each of them falls back to it:
+
+    - A counter that reset within the step. The difference understates the growth, and does so
+      silently once the counter has climbed back past where it opened — which is why the reset is
+      detected outright rather than inferred from a negative result.
+    - A counter with no sample one step back, either because it was born inside the step or because
+      scrapes went missing for longer than an instant selector looks back. Reporting the value at
+      the step's end would be right for the first and ruinous for the second, putting a
+      long-established counter's lifetime total into a single bar.
+
+    Known limitation, shared with :func:`_range_total_query`: a reset is only visible between two
+    samples, so one landing between the baseline sample and the first sample inside the step leaves
+    that bar understated.
+    """
+    both_edges = (
+        f"(((last_over_time({selector}[{step}]) - {selector} offset {step}) >= 0)"
+        f" unless (resets({selector}[{step}]) > 0))"
+    )
+    return f"sum by ({labels}) ({both_edges} or increase({selector}[{step}]))"
+
+
 async def get_api_key_usage_metrics(
     session: AsyncSession,
     namespace: str,
@@ -419,14 +501,21 @@ async def get_api_key_usage_metrics(
     prom_key_id = es_store.compute_client_id(namespace, api_key.display_name)
 
     step = get_step_for_range_query(start, end)
-    lookback = get_aggregation_lookback_for_metrics(step)
     step_str = f"{int(step)}s"
-    duration_s = f"{int((end - start).total_seconds())}s"
+    duration_s = f"{max(1, int((end - start).total_seconds()))}s"
 
     # pod!="" deduplicates series scraped twice (PodMonitor vs ServiceMonitor)
     # from the same endpoint — both carry identical counter values.
     # error_type label is absent on successful requests and "_OTHER" on failures
     # (follows OTel GenAI semantic conventions).
+    token_selector = f'{AI_GW_TOKEN_USAGE_METRIC}{{api_key_id="{prom_key_id}",pod!=""}}'
+    request_selector = f'{AI_GW_REQUEST_DURATION_METRIC}{{api_key_id="{prom_key_id}",pod!=""}}'
+    successful_request_selector = f'{AI_GW_REQUEST_DURATION_METRIC}{{api_key_id="{prom_key_id}",pod!="",error_type=""}}'
+    failed_request_selector = f'{AI_GW_REQUEST_DURATION_METRIC}{{api_key_id="{prom_key_id}",pod!="",error_type!=""}}'
+
+    # The stat totals cover [start, end], so they are instant queries anchored at end.
+    at_range_end = {"time": end.timestamp()}
+
     (
         token_results,
         request_results,
@@ -437,50 +526,39 @@ async def get_api_key_usage_metrics(
     ) = await asyncio.gather(
         a_custom_query_range(
             prometheus_client,
-            query=f'sum by (aim_service_id, gen_ai_token_type) (increase({AI_GW_TOKEN_USAGE_METRIC}{{api_key_id="{prom_key_id}",pod!=""}}[{lookback}]))',
+            query=_step_delta_query(token_selector, "aim_service_id, gen_ai_token_type", step_str),
             start_time=start,
             end_time=end,
             step=step_str,
         ),
         a_custom_query_range(
             prometheus_client,
-            query=f'sum by (aim_service_id) (increase({AI_GW_REQUEST_DURATION_METRIC}{{api_key_id="{prom_key_id}",pod!="",error_type=""}}[{lookback}]))',
+            query=_step_delta_query(successful_request_selector, "aim_service_id", step_str),
             start_time=start,
             end_time=end,
             step=step_str,
         ),
         a_custom_query_range(
             prometheus_client,
-            query=f'sum by (aim_service_id) (increase({AI_GW_REQUEST_DURATION_METRIC}{{api_key_id="{prom_key_id}",pod!="",error_type!=""}}[{lookback}]))',
+            query=_step_delta_query(failed_request_selector, "aim_service_id", step_str),
             start_time=start,
             end_time=end,
             step=step_str,
         ),
         a_custom_query(
             prometheus_client,
-            # Offset subtraction instead of increase() so new counters (no prior scrape at 0)
-            # still produce a non-zero total. OR fallback fires when offset window has no data.
-            query=(
-                f'sum({AI_GW_TOKEN_USAGE_METRIC}{{api_key_id="{prom_key_id}",pod!=""}})'
-                f' - sum({AI_GW_TOKEN_USAGE_METRIC}{{api_key_id="{prom_key_id}",pod!=""}} offset {duration_s})'
-                f' OR sum({AI_GW_TOKEN_USAGE_METRIC}{{api_key_id="{prom_key_id}",pod!=""}})'
-            ),
+            query=_range_total_query(token_selector, duration_s),
+            params=at_range_end,
         ),
         a_custom_query(
             prometheus_client,
-            query=(
-                f'sum({AI_GW_REQUEST_DURATION_METRIC}{{api_key_id="{prom_key_id}",pod!=""}})'
-                f' - sum({AI_GW_REQUEST_DURATION_METRIC}{{api_key_id="{prom_key_id}",pod!=""}} offset {duration_s})'
-                f' OR sum({AI_GW_REQUEST_DURATION_METRIC}{{api_key_id="{prom_key_id}",pod!=""}})'
-            ),
+            query=_range_total_query(request_selector, duration_s),
+            params=at_range_end,
         ),
         a_custom_query(
             prometheus_client,
-            query=(
-                f'sum({AI_GW_REQUEST_DURATION_METRIC}{{api_key_id="{prom_key_id}",pod!="",error_type!=""}})'
-                f' - sum({AI_GW_REQUEST_DURATION_METRIC}{{api_key_id="{prom_key_id}",pod!="",error_type!=""}} offset {duration_s})'
-                f' OR sum({AI_GW_REQUEST_DURATION_METRIC}{{api_key_id="{prom_key_id}",pod!="",error_type!=""}})'
-            ),
+            query=_range_total_query(failed_request_selector, duration_s),
+            params=at_range_end,
         ),
     )
 
@@ -515,9 +593,11 @@ async def get_api_key_usage_metrics(
     }
 
     def _extract_stat(result: list[dict]) -> int:
+        # increase() extrapolates to the window edges, so a whole count arrives as e.g. 9.97 —
+        # rounding keeps it whole where truncation would shed a request or a token on every query.
         if result and result[0].get("value"):
             try:
-                return max(0, int(float(result[0]["value"][1])))
+                return max(0, round(float(result[0]["value"][1])))
             except (ValueError, TypeError, IndexError):
                 pass
         return 0

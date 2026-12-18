@@ -9,8 +9,20 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 )
+
+func TestApplyClientRateLimit_ExceedsTheClientGoDefault(t *testing.T) {
+	config := &rest.Config{}
+
+	ApplyClientRateLimit(config)
+
+	// The unset client-go default is 5/s with a burst of 10, which is what a removed
+	// assignment leaves behind.
+	assert.Greater(t, config.QPS, float32(5))
+	assert.Greater(t, config.Burst, 10)
+}
 
 func TestNewClient_InvalidConfig(t *testing.T) {
 	logger := zap.New()

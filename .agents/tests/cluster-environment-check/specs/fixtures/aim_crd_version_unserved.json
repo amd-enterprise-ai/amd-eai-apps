@@ -1,0 +1,7 @@
+{
+  "get crd aimservices.aim.eai.amd.com -o json": [
+    0,
+    "{\"spec\": {\"versions\": [{\"name\": \"v1alpha1\", \"served\": true}, {\"name\": \"v1alpha2\", \"served\": false}]}}",
+    ""
+  ]
+}

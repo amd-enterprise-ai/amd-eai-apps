@@ -142,7 +142,7 @@ export const Members: React.FC<Props> = ({ project }) => {
   const formSchema = useMemo(
     () =>
       z.object({
-        users: z.string().or(z.array(z.string())).or(z.undefined()),
+        users: z.string().or(z.array(z.string())).optional(),
       }),
     [],
   ) as ZodType<InviteMemberFormData>;

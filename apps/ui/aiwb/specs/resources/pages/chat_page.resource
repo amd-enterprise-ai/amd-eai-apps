@@ -6,10 +6,14 @@
 Documentation       Page object for the AIWB Chat page.
 ...                 Contains selectors and atomic browser interactions only.
 ...                 Business logic and assertions belong in feature resources.
+Library             ../../libraries/E2EResilience.py
 
 
 *** Variables ***
 ${CHAT_PATH}                       /chat
+# How long a reply may take to finish streaming. A scenario whose model is served on CPU raises it
+# for that test, since a cold CPU model can take minutes over its first reply.
+${CHAT_RESPONSE_TIMEOUT}           120s
 ${CHAT_INPUT_SELECTOR}             [data-testid="chat-input"]
 ${ATTACH_IMAGE_BUTTON_SELECTOR}    [data-testid="attach-image-button"]
 ${SEND_BUTTON_SELECTOR}            [data-testid="send-button"]
@@ -20,6 +24,7 @@ ${MODEL_SELECT_SELECTOR}            [data-testid="model-deployment-select"]
 ${CHAT_MESSAGES_SELECTOR}           [data-testid="chat-messages"]
 ${LISTBOX_SELECTOR}                 [role="listbox"]
 ${LISTBOX_OPTION_SELECTOR}          [role="listbox"] [role="option"]
+${NO_PROJECT_ACCESS_SELECTOR}       h1 >> text="No projects available"
 
 
 *** Keywords ***
@@ -30,6 +35,18 @@ Navigate to chat page
     Go To    ${base_url}/${project}${CHAT_PATH}
     VAR    ${selector}    css=${CHAT_INPUT_SELECTOR}
     Wait For Elements State    ${selector}    visible    timeout=30s
+
+Open chat page with workload
+    [Documentation]    Opens the Chat page for a workload without waiting for the chat input,
+    ...                for users the page may refuse.
+    [Arguments]    ${base_url}    ${project}    ${workload_id}
+
+    Go To    ${base_url}/${project}${CHAT_PATH}?workload=${workload_id}
+
+Wait for no project access message
+    [Documentation]    Waits for the page-level message shown to a user with no project access.
+
+    Wait For Elements State    ${NO_PROJECT_ACCESS_SELECTOR}    visible    timeout=30s
 
 Navigate to chat page with workload
     [Documentation]    Navigates to the Chat page with a pre-selected workload via URL param.
@@ -116,6 +133,20 @@ Click model selector
     VAR    ${selector}    css=${MODEL_SELECT_SELECTOR} >> nth=${index}
     Click    ${selector}
 
+Open model selector listbox
+    [Documentation]    Opens the first model selector and waits for its listbox, without
+    ...                clicking again when it is already open (a second click would close it).
+
+    Click until visible    css=${MODEL_SELECT_SELECTOR} >> nth=0    css=${LISTBOX_SELECTOR}
+
+Close model selector listbox
+    [Documentation]    Closes the open model selector with Escape and waits until its listbox is
+    ...                gone. An open listbox leaves the page body intercepting pointer events, so
+    ...                the next click, such as a sidebar link, would time out.
+
+    Keyboard Key    press    Escape
+    Wait For Elements State    css=${LISTBOX_SELECTOR}    hidden    timeout=10s
+
 Wait for listbox visible
     [Documentation]    Waits for the listbox dropdown to become visible.
 
@@ -194,16 +225,18 @@ Wait for assistant response
     ...                multiple send buttons may exist.
 
     VAR    ${send_btn}    css=${SEND_BUTTON_SELECTOR} >> nth=0
-    Wait For Elements State    ${send_btn}    visible    timeout=120s
+    Wait For Elements State    ${send_btn}    visible    timeout=${CHAT_RESPONSE_TIMEOUT}
 
 Get assistant message text
     [Documentation]    Returns the text content of the last assistant message only.
-    ...                Targets the last .group element inside the chat-messages container,
-    ...                which is always the most recent assistant response after sending.
-    ...                Waits for streaming to complete before extracting text.
+    ...                Both roles render a .group element, but only user messages contain a
+    ...                .user-message block, so the last .group without one is the most recent
+    ...                assistant response. If a stream ends without producing an assistant
+    ...                message there is no match and the read fails instead of returning the
+    ...                user's own prompt. Waits for streaming to complete before extracting text.
 
     Wait for assistant response
-    VAR    ${last_msg}    css=${CHAT_MESSAGES_SELECTOR} .group >> nth=-1
+    VAR    ${last_msg}    css=${CHAT_MESSAGES_SELECTOR} .group:not(:has(.user-message)) >> nth=-1
     ${text}=    Get Text    ${last_msg}
     RETURN    ${text}
 

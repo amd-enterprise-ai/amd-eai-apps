@@ -50,6 +50,24 @@ spec:
       timeouts:
         backendRequest: {{ .Values.gateway.api.timeouts.stream.backendRequest }}
         request: {{ .Values.gateway.api.timeouts.stream.request }}
+    # Adapter export streams a zip that takes as long as the adapter is large - needs 30m timeout
+    - backendRefs:
+        - group: ""
+          kind: Service
+          name: '{{ .Release.Name }}-api'
+          port: {{ .Values.gateway.api.servicePort }}
+          weight: 1
+      matches:
+        - headers:
+            - name: Host
+              type: RegularExpression
+              value: {{ .Values.gateway.api.prefixValue }}\..*
+          path:
+            type: RegularExpression
+            value: .*/artifacts/[^/]+/export$
+      timeouts:
+        backendRequest: {{ .Values.gateway.api.timeouts.stream.backendRequest }}
+        request: {{ .Values.gateway.api.timeouts.stream.request }}
     - backendRefs:
         - group: ""
           kind: Service
@@ -67,6 +85,29 @@ spec:
       timeouts:
         backendRequest: {{ .Values.gateway.api.timeouts.nonStream.backendRequest }}
         request: {{ .Values.gateway.api.timeouts.nonStream.request }}
+{{- if .Capabilities.APIVersions.Has "gateway.envoyproxy.io/v1alpha1/BackendTrafficPolicy" }}
+{{- $idle := include "aiwb.apiUpstreamIdleSeconds" . | int }}
+{{- $keepAlive := include "aiwb.apiKeepAliveSeconds" . | int }}
+{{- if ge $idle $keepAlive }}
+{{- fail (printf "gateway.api.upstreamIdleTimeoutSeconds (%d) must be below backend.keepAliveTimeoutSeconds (%d); otherwise the API closes idle connections the gateway still reuses and requests fail with 503" $idle $keepAlive) }}
+{{- end }}
+---
+# The gateway must drop an idle upstream connection before the API's keep-alive closes it;
+# otherwise a request can be sent on a socket the API is closing and fails with a 503.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: '{{ .Release.Name }}-api-upstream'
+  namespace: '{{ .Release.Namespace }}'
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: '{{ .Release.Name }}-api-route'
+  timeout:
+    http:
+      connectionIdleTimeout: {{ $idle }}s
+{{- end }}
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
@@ -113,6 +154,24 @@ spec:
           path:
             type: RegularExpression
             value: .*/api/.*/chat$
+      timeouts:
+        backendRequest: {{ .Values.gateway.api.timeouts.stream.backendRequest }}
+        request: {{ .Values.gateway.api.timeouts.stream.request }}
+    # Adapter export streams a zip that takes as long as the adapter is large - needs 30m timeout
+    - backendRefs:
+        - group: ""
+          kind: Service
+          name: '{{ .Release.Name }}-ui'
+          port: {{ .Values.gateway.ui.servicePort }}
+          weight: 1
+      matches:
+        - headers:
+            - name: Host
+              type: RegularExpression
+              value: {{ .Values.gateway.ui.prefixValue }}\..*
+          path:
+            type: RegularExpression
+            value: .*/api/.*/artifacts/[^/]+/export$
       timeouts:
         backendRequest: {{ .Values.gateway.api.timeouts.stream.backendRequest }}
         request: {{ .Values.gateway.api.timeouts.stream.request }}

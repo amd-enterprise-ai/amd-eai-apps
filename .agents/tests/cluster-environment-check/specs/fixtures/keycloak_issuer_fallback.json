@@ -1,0 +1,7 @@
+{
+  "get deploy airm-ui -n airm -o json": [
+    0,
+    "{\"status\": {\"conditions\": [{\"type\": \"Available\", \"status\": \"True\"}], \"readyReplicas\": 1}, \"spec\": {\"selector\": {\"matchLabels\": {\"app\": \"airm-ui\"}}, \"template\": {\"spec\": {\"containers\": [{\"env\": [{\"name\": \"KEYCLOAK_ISSUER\", \"value\": \"https://kc.example.com/realms/airm\"}, {\"name\": \"KEYCLOAK_ISSUER_INTERNAL_URL\", \"value\": \"http://keycloak.keycloak.svc.cluster.local:8080/realms/airm/\"}], \"name\": \"airm-ui\"}]}}}}",
+    ""
+  ]
+}

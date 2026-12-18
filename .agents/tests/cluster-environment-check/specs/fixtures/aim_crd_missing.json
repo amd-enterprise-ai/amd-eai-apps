@@ -1,0 +1,7 @@
+{
+  "get crd aimservices.aim.eai.amd.com -o json": [
+    1,
+    "",
+    "Error from server (NotFound): customresourcedefinitions.apiextensions.k8s.io \"aimservices.aim.eai.amd.com\" not found"
+  ]
+}

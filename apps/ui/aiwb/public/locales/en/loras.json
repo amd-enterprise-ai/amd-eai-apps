@@ -55,7 +55,8 @@
     }
   },
   "selection": {
-    "count": "{{selected}} of {{count}} LoRAs selected",
+    "count": "{{selected}} selected",
+    "nearLimit": "{{selected}} selected (up to {{count}} per deployment)",
     "limitReached": "You can select up to {{count}} LoRAs.",
     "notReady": "Weights are still being imported",
     "readinessUnknown": "Weights could not be checked \u2014 try again shortly",
@@ -67,12 +68,25 @@
     "unknown": "Could not be checked"
   },
   "actions": {
+    "label": "Actions",
     "finetune": {
       "title": "Fine-tune model"
+    },
+    "onboard": {
+      "title": "Onboard LoRA"
     },
     "details": "View details",
     "attach": {
       "label": "Attach to deployment"
+    },
+    "export": {
+      "label": "Export as zip",
+      "notification": {
+        "started": "Export started. If nothing downloads, try again shortly.",
+        "error": "The export could not be started. Please try again.",
+        "retryAfter_one": "Try again in {{count}} second.",
+        "retryAfter_other": "Try again in {{count}} seconds."
+      }
     },
     "delete": {
       "label": "Delete",
@@ -132,6 +146,94 @@
       "adapterRank": "the adapter's rank"
     }
   },
+  "onboard": {
+    "title": "Onboard a LoRA adapter",
+    "description": "Select a folder containing a trained LoRA adapter's weights and configuration. Nothing is uploaded until you confirm the details below.",
+    "analyzing": "Analyzing folder",
+    "loadingModels": "Loading base models",
+    "folder": {
+      "none": "No folder selected.",
+      "summary_one": "{{count}} file • {{size}}",
+      "summary_other": "{{count}} files • {{size}}"
+    },
+    "actions": {
+      "chooseFolder": "Choose folder",
+      "changeFolder": "Choose a different folder",
+      "onboard": "Onboard"
+    },
+    "issues": {
+      "title": "This folder can't be onboarded",
+      "missingFiles": "Missing required file(s): {{files}}.",
+      "tooManyFiles": "The folder has {{count}} files, more than the {{max}} this upload covers.",
+      "invalidPath": "\"{{path}}\" is not a valid file path.",
+      "pathTooLong": "\"{{path}}\" is longer than the {{max}} bytes a file path may use.",
+      "fileTooLarge": "\"{{path}}\" is larger than the {{max}} a single file may be.",
+      "peftConfigInvalid": "adapter_config.json could not be read: {{message}}.",
+      "manifestInvalid": "adapter-manifest.yaml could not be read: {{message}}.",
+      "manifestRankMismatch": "The manifest's rank ({{manifestRank}}) disagrees with the adapter config's rank ({{peftRank}})."
+    },
+    "fields": {
+      "adapterId": "Adapter ID",
+      "displayName": "Display name",
+      "description": "Description",
+      "compatibleModel": "Compatible base model",
+      "rank": "Rank",
+      "alpha": "Alpha",
+      "dropout": "Dropout"
+    },
+    "peft": {
+      "adapterId": {
+        "placeholder": "org/my-adapter"
+      },
+      "compatibleModel": {
+        "placeholder": "Select a base model"
+      },
+      "validation": {
+        "adapterIdRequired": "Adapter ID is required.",
+        "adapterIdFormat": "Adapter ID must look like \"org/name\".",
+        "compatibleModelRequired": "Select a compatible base model."
+      },
+      "catalogError": {
+        "title": "Unable to load base models",
+        "description": "The base model catalog failed to load, so a compatible base model can't be selected. Check your connection and reload the page."
+      },
+      "noCompatibleModels": {
+        "title": "No compatible base models found",
+        "description": "No base model in this project's catalog supports LoRA fine-tuning. Add one before onboarding this adapter."
+      }
+    },
+    "upload": {
+      "cancel": {
+        "action": "Cancel upload",
+        "confirmation": {
+          "title": "Cancel upload?",
+          "description": "Cancelling deletes the files already uploaded for <strong>{{name}}</strong>. This can't be undone.",
+          "confirm": "Cancel upload"
+        }
+      },
+      "status": {
+        "creating": "Preparing upload",
+        "uploading": "Uploading",
+        "cancelling": "Cancelling",
+        "cancellationFailed": "Cancellation failed",
+        "cleanupFailed": "Cleanup failed"
+      },
+      "progress": "{{uploaded}} of {{total}}",
+      "overallProgressLabel": "Upload progress",
+      "actions": {
+        "retryCleanup": "Retry"
+      },
+      "notifications": {
+        "success": "{{name}} is ready.",
+        "failed": "Failed to upload {{name}}. {{error, default='Please try again'}}.",
+        "cancellationFailed": "Couldn't finish cancelling {{name}}. Some uploaded files may remain.",
+        "uploadAndCleanupFailed": "Failed to upload {{name}}. {{error, default='Please try again'}}. Cleanup also failed, so some uploaded files may remain.",
+        "notReady": "{{name}} was uploaded but isn't ready yet. It stays in your project and becomes available once it finishes importing.",
+        "retryCancellationFailed": "Couldn't finish cancelling {{name}} again. {{error, default='Please try again'}}.",
+        "retryCleanupFailed": "Couldn't remove the files of the failed upload of {{name}} again. {{error, default='Please try again'}}."
+      }
+    }
+  },
   "details": {
     "error": "Failed to load the LoRA adapter details.",
     "modal": {
@@ -149,7 +251,15 @@
         "readiness": "Readiness",
         "storageUri": "Storage URI",
         "status": "Status",
-        "conditions": "Conditions"
+        "conditions": "Conditions",
+        "hyperparameters": "Training hyperparameters",
+        "epochs": "Number of epochs",
+        "learningRate": "Learning rate multiplier",
+        "batchSize": "Batch size",
+        "loraRank": "LoRA rank",
+        "loraAlpha": "LoRA alpha",
+        "loraDropout": "LoRA dropout",
+        "datasets": "Training datasets"
       }
     }
   }

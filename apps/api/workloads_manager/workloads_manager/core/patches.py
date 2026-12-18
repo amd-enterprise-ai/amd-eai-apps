@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import config
+from .repository import BASELINE_BRANCH
 
 
 def get_available_patches() -> list[str]:
@@ -83,7 +84,7 @@ def create_patch(workload_name: str) -> dict[str, Any]:
     try:
         # Get all tracked changes
         tracked_changes = subprocess.run(
-            ["git", "diff", config.MAIN_BRANCH, workload_path],
+            ["git", "diff", BASELINE_BRANCH, workload_path],
             cwd=str(workloads_dir),
             capture_output=True,
             text=True,

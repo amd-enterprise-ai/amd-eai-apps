@@ -4,7 +4,11 @@
 
 import { APIRequestError } from '@amdenterpriseai/utils/app';
 
-import { apiClient, getApiClientErrorMessage } from '@/lib/api-client';
+import {
+  apiClient,
+  getApiClientErrorMessage,
+  readErrorBodyMessage,
+} from '@/lib/api-client';
 import type { components, operations } from '@/types/api';
 import {
   ARTIFACT_DESCRIPTION_ANNOTATION,
@@ -22,6 +26,21 @@ type ArtifactResponse = components['schemas']['ArtifactResponse'];
 type ListArtifactsQuery = NonNullable<
   operations['list_artifacts_endpoint_v1_projects__project__artifacts_get']['parameters']['query']
 >;
+type CreateArtifactRequest = components['schemas']['CreateArtifactRequest'];
+type CreateArtifactResponse = components['schemas']['CreateArtifactResponse'];
+type StartMultipartUploadRequest =
+  components['schemas']['StartMultipartUploadRequest'];
+type StartMultipartUploadResponse =
+  components['schemas']['StartMultipartUploadResponse'];
+type SignMultipartPartsRequest =
+  components['schemas']['SignMultipartPartsRequest'];
+type SignMultipartPartsResponse =
+  components['schemas']['SignMultipartPartsResponse'];
+type CompleteMultipartUploadRequest =
+  components['schemas']['CompleteMultipartUploadRequest'];
+
+/** Lets a caller that can be cancelled (the background upload) stop a request already in flight. */
+type AbortableRequestOptions = { signal?: AbortSignal };
 
 const toLoraAdapter = (item: ArtifactResponse): LoraAdapter => {
   const { metadata, spec, status } = item.artifact;
@@ -84,10 +103,11 @@ export const listAllAdapterArtifacts = (
 export const getAdapterArtifact = async (
   projectId: string,
   name: string,
+  { signal }: AbortableRequestOptions = {},
 ): Promise<ArtifactResponse> => {
   const { data, error, response } = await apiClient.GET(
     '/api/projects/{project}/artifacts/{name}',
-    { params: { path: { project: projectId, name } } },
+    { params: { path: { project: projectId, name } }, signal },
   );
   if (error || !data) {
     throw new APIRequestError(
@@ -138,6 +158,79 @@ export const getAdapterArtifacts = async (
   return adapters;
 };
 
+export const createAdapterArtifact = async (
+  projectId: string,
+  request: CreateArtifactRequest,
+): Promise<CreateArtifactResponse> => {
+  const { data, error, response } = await apiClient.POST(
+    '/api/projects/{project}/artifacts',
+    { params: { path: { project: projectId } }, body: request },
+  );
+  if (error || !data) {
+    throw new APIRequestError(
+      `Failed to create adapter: ${getApiClientErrorMessage(error, response)}`,
+      response.status,
+    );
+  }
+  return data;
+};
+
+export const startMultipartUpload = async (
+  projectId: string,
+  name: string,
+  request: StartMultipartUploadRequest,
+  { signal }: AbortableRequestOptions = {},
+): Promise<StartMultipartUploadResponse> => {
+  const { data, error, response } = await apiClient.POST(
+    '/api/projects/{project}/artifacts/{name}/multipart',
+    { params: { path: { project: projectId, name } }, body: request, signal },
+  );
+  if (error || !data) {
+    throw new APIRequestError(
+      `Failed to start multipart upload: ${getApiClientErrorMessage(error, response)}`,
+      response.status,
+    );
+  }
+  return data;
+};
+
+export const signMultipartParts = async (
+  projectId: string,
+  name: string,
+  request: SignMultipartPartsRequest,
+  { signal }: AbortableRequestOptions = {},
+): Promise<SignMultipartPartsResponse> => {
+  const { data, error, response } = await apiClient.POST(
+    '/api/projects/{project}/artifacts/{name}/multipart/parts',
+    { params: { path: { project: projectId, name } }, body: request, signal },
+  );
+  if (error || !data) {
+    throw new APIRequestError(
+      `Failed to sign multipart parts: ${getApiClientErrorMessage(error, response)}`,
+      response.status,
+    );
+  }
+  return data;
+};
+
+export const completeMultipartUpload = async (
+  projectId: string,
+  name: string,
+  request: CompleteMultipartUploadRequest,
+  { signal }: AbortableRequestOptions = {},
+): Promise<void> => {
+  const { error, response } = await apiClient.POST(
+    '/api/projects/{project}/artifacts/{name}/multipart/complete',
+    { params: { path: { project: projectId, name } }, body: request, signal },
+  );
+  if (!response.ok) {
+    throw new APIRequestError(
+      `Failed to complete multipart upload: ${getApiClientErrorMessage(error, response)}`,
+      response.status,
+    );
+  }
+};
+
 export const deleteAdapterArtifact = async (
   projectId: string,
   name: string,
@@ -152,6 +245,101 @@ export const deleteAdapterArtifact = async (
       response.status,
     );
   }
+};
+
+/** An export the API refused before streaming; a 429 may carry how long to wait. */
+export class AdapterExportRefusedError extends APIRequestError {
+  retryAfterSeconds?: number;
+
+  constructor(message: string, statusCode: number, retryAfterSeconds?: number) {
+    super(message, statusCode);
+    this.name = 'AdapterExportRefusedError';
+    this.retryAfterSeconds = retryAfterSeconds;
+  }
+}
+
+/** Reads `Retry-After` as whole seconds; an absent, non-numeric or non-positive value means no hint. */
+const parseRetryAfterSeconds = (response: Response): number | undefined => {
+  const raw = response.headers.get('Retry-After');
+  if (!raw || !/^\d+$/.test(raw.trim())) return undefined;
+  const seconds = Number(raw);
+  return seconds > 0 ? seconds : undefined;
+};
+
+/**
+ * Reads the message of a refusal the page fetched itself, or an empty string
+ * when the response carries none. The API reports its errors as `{ detail }`,
+ * which the shared `getErrorMessage` does not read, so the body is drained here
+ * and handed to the field precedence the typed client uses. A plain-text body
+ * is taken as the message; markup, as a gateway's error page, is not, since it
+ * would reach the user's toast as a wall of tags. The empty result is left for
+ * the caller to replace with its localized text, because behind HTTP/2 the
+ * status text is empty too.
+ */
+const readRefusalMessage = async (response: Response): Promise<string> => {
+  let body: unknown;
+  try {
+    const text = await response.text();
+    try {
+      body = JSON.parse(text);
+    } catch {
+      const isPlainText = response.headers
+        .get('Content-Type')
+        ?.startsWith('text/plain');
+      body = isPlainText ? text.trim() : undefined;
+    }
+  } catch {
+    body = undefined;
+  }
+  return readErrorBodyMessage(body) ?? response.statusText;
+};
+
+/**
+ * Asks for the export and drops it again without reading the archive. The API
+ * takes its concurrency slot and runs every refusal check before the first body
+ * byte, so a refusal arrives as an ordinary error response here. Aborting
+ * afterwards disconnects the client, which is what frees the server's slot.
+ */
+const probeAdapterExport = async (url: string): Promise<void> => {
+  const controller = new AbortController();
+  try {
+    const response = await fetch(url, { signal: controller.signal });
+    if (response.ok) {
+      // Only the headers matter, and a failed cancel changes nothing about them.
+      await response.body?.cancel().catch(() => undefined);
+      return;
+    }
+    throw new AdapterExportRefusedError(
+      await readRefusalMessage(response),
+      response.status,
+      response.status === 429 ? parseRetryAfterSeconds(response) : undefined,
+    );
+  } finally {
+    controller.abort();
+  }
+};
+
+/**
+ * Starts the adapter export, rejecting with {@link AdapterExportRefusedError}
+ * when the API refuses it (busy, not found, not allowed, not ready). A refusal
+ * is only visible to a request the page can read, so the export is probed with
+ * a fetch first. The archive can be a gigabyte or more, so it is deliberately
+ * not fetched into a blob: once the probe passes, a plain link hands the real
+ * request to the browser's download manager, which streams it to disk, shows
+ * its own progress, and authenticates with the same-origin session cookie.
+ */
+export const exportAdapterArtifact = async (
+  projectId: string,
+  name: string,
+): Promise<void> => {
+  const url = `/api/projects/${encodeURIComponent(projectId)}/artifacts/${encodeURIComponent(name)}/export`;
+  await probeAdapterExport(url);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = '';
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
 };
 
 const ARTIFACT_REMOVAL_POLL_INTERVAL_MS = 500;

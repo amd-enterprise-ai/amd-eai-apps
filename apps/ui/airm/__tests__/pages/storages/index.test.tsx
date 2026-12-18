@@ -295,7 +295,7 @@ describe('storages page', async () => {
     });
   });
 
-  it('disabled list to be paseed to AssignStorage correctly', async () => {
+  it('disabled list to be passed to AssignStorage correctly', async () => {
     const mockProjects = generateMockProjects(2);
     const mockSecrets = generateMockSecrets(1);
     mockProjects[0].status = ProjectStatus.READY;
@@ -393,6 +393,24 @@ describe('storages page', async () => {
           storages: [],
         },
       });
+    });
+
+    it('redirects to home when fetching server data fails', async () => {
+      const consoleErrorSpy = vi
+        .spyOn(console, 'error')
+        .mockImplementation(() => undefined);
+      (getServerSession as any).mockResolvedValue({
+        user: { email: 'test@test.com' },
+        accessToken: 'token',
+      });
+      (getProjects as any).mockRejectedValue(new Error('boom'));
+
+      const result = await getServerSideProps(context);
+
+      expect(result).toEqual({
+        redirect: { destination: '/', permanent: false },
+      });
+      consoleErrorSpy.mockRestore();
     });
   });
 });

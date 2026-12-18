@@ -5,12 +5,18 @@
 import {
   ActionButton,
   ActionsToolbar,
+  AiwbDocsPage,
+  aiwbDocumentationMapping,
   Alert,
   ClientSideDataTable,
   DateDisplay,
+  Dropdown,
+  DropdownItem,
+  DropdownMenu,
+  DropdownTrigger,
   NoDataDisplay,
+  RelevantDocs,
   StatusDisplay,
-  Tooltip,
 } from '@amdenterpriseai/components';
 import { useOverlayState, useSystemToast } from '@amdenterpriseai/hooks';
 import {
@@ -18,20 +24,27 @@ import {
   type ClientSideDataFilter,
   FilterComponentType,
   type FilterValueMap,
+  Intent,
   SortDirection,
+  type StatusBadgeVariant,
   type TableColumns,
 } from '@amdenterpriseai/types';
 import { APIRequestError, getFilteredData } from '@amdenterpriseai/utils/app';
 import {
   IconAffiliate,
-  IconCpu,
+  IconChevronDown,
+  IconDownload,
   IconEye,
   IconLink,
-  IconSquareRotatedAsterisk,
+  IconLoaderQuarter,
+  IconRefresh,
   IconTrash,
+  IconCloudUpload,
+  IconX,
 } from '@tabler/icons-react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { GetServerSidePropsContext } from 'next';
+import { useRouter } from 'next/router';
 import { useEffect, useMemo, useRef, useState } from 'react';
 
 import { useTranslation } from 'next-i18next';
@@ -39,12 +52,20 @@ import { useTranslation } from 'next-i18next';
 import { getPageTranslations } from '@/lib/server/i18n';
 
 import { AttachLoraModal } from '@/components/features/loras/AttachLoraModal';
+import { CancelLoraUploadModal } from '@/components/features/loras/CancelLoraUploadModal';
 import { DeleteLoraModal } from '@/components/features/loras/DeleteLoraModal';
 import { LoraDetailsModal } from '@/components/features/loras/LoraDetailsModal';
+import { LoraMetadataLine } from '@/components/features/loras/LoraMetadataLine';
+import { OnboardLoraModal } from '@/components/features/loras/OnboardLoraModal';
 import { FinetuneWizard } from '@/components/features/models/FinetuneWizard';
 import { TruncatedDescription } from '@/components/shared/TruncatedDescription';
 import DeleteWorkloadModal from '@/components/features/workloads/DeleteWorkloadModal';
+import {
+  type LoraUploadJobStatus,
+  useLoraUploads,
+} from '@/contexts/LoraUploadsContext';
 import { useProject } from '@/contexts/ProjectContext';
+import { useAdapterExport } from '@/hooks/useAdapterExport';
 import { buildPageBreadcrumb } from '@/lib/app/breadcrumbs';
 import {
   deleteAdapterArtifact,
@@ -52,6 +73,7 @@ import {
   waitForAdapterArtifactRemoval,
 } from '@/lib/app/artifacts';
 import { listInferenceDeployments } from '@/lib/app/inference';
+import { isCleanupFailed } from '@/lib/app/loraUploadJobStatus';
 import {
   cancelFineTuningJob,
   finetuneModel,
@@ -80,6 +102,8 @@ type WorkloadResponse = components['schemas']['WorkloadResponse'];
 type LoraRow =
   | (Omit<LoraAdapter, 'status'> & {
       deploymentCount: number;
+      // Lives on the row because the table only redraws a row whose data changed.
+      isExporting: boolean;
       source: 'artifact';
       status: ResourceStatus;
     })
@@ -93,6 +117,17 @@ type LoraRow =
       createdBy?: string;
       source: 'workload';
       status: components['schemas']['WorkloadStatus'];
+    }
+  | {
+      id: string;
+      name: string;
+      displayName: string;
+      description?: string;
+      compatibleWith: string[];
+      createdAt: string;
+      createdBy?: string;
+      source: 'upload';
+      status: LoraUploadJobStatus;
     };
 
 const convertFilterValueMap = (
@@ -126,18 +161,23 @@ const LorasPage = () => {
   const { t: tWorkloads } = useTranslation('workloads');
   const queryClient = useQueryClient();
   const { toast } = useSystemToast();
-  const { activeProject } = useProject();
+  const router = useRouter();
+  const { activeProject, projectPath } = useProject();
+  const { exportAdapter, exportingNames } = useAdapterExport(activeProject);
   const deleteDisclosure = useOverlayState();
   const deleteWorkloadDisclosure = useOverlayState();
   const detailsDisclosure = useOverlayState();
   const attachDisclosure = useOverlayState();
   const finetuneDisclosure = useOverlayState();
+  const onboardDisclosure = useOverlayState();
   const [adapterForDeletion, setAdapterForDeletion] = useState<LoraAdapter>();
   const [workloadForDeletion, setWorkloadForDeletion] =
     useState<Pick<Workload, 'id' | 'displayName'>>();
   const [adapterForDetails, setAdapterForDetails] = useState<string>();
   const [adapterForAttach, setAdapterForAttach] = useState<LoraAdapter>();
   const [filters, setFilters] = useState<ClientSideDataFilter<LoraRow>[]>([]);
+  const { jobs: allUploadJobs, startUpload, retryCleanup } = useLoraUploads();
+  const [pendingCancelId, setPendingCancelId] = useState<string>();
   const {
     data: adapters = [],
     isLoading: areAdaptersLoading,
@@ -210,6 +250,17 @@ const LorasPage = () => {
     }
     return counts;
   }, [deployments]);
+  // Uploads run in the background across projects, but this page lists only this project's.
+  const uploadJobs = useMemo(
+    () => allUploadJobs.filter((job) => job.project === activeProject),
+    [allUploadJobs, activeProject],
+  );
+  // While a job is active (or needs a cleanup retry), its row tracks live upload status instead
+  // of the backend's own NotReady artifact row, which may already be visible by then.
+  const uploadArtifactNames = useMemo(
+    () => new Set(uploadJobs.map((job) => job.artifactName)),
+    [uploadJobs],
+  );
   const loras = useMemo<LoraRow[]>(
     () => [
       ...workloads
@@ -230,21 +281,42 @@ const LorasPage = () => {
             status: workload.status,
           }),
         ),
-      ...adapters.map(
-        (adapter): LoraRow => ({
-          ...adapter,
-          deploymentCount: deploymentCountByAdapter.get(adapter.name) ?? 0,
-          source: 'artifact',
-          status:
-            adapter.readiness === 'Ready'
-              ? 'Complete'
-              : adapter.readiness === 'NotReady'
-                ? 'Pending'
-                : 'Unknown',
+      ...adapters
+        .filter((adapter) => !uploadArtifactNames.has(adapter.name))
+        .map(
+          (adapter): LoraRow => ({
+            ...adapter,
+            deploymentCount: deploymentCountByAdapter.get(adapter.name) ?? 0,
+            isExporting: exportingNames.has(adapter.name),
+            source: 'artifact',
+            status:
+              adapter.readiness === 'Ready'
+                ? 'Complete'
+                : adapter.readiness === 'NotReady'
+                  ? 'Pending'
+                  : 'Unknown',
+          }),
+        ),
+      ...uploadJobs.map(
+        (job): LoraRow => ({
+          id: job.id,
+          name: job.artifactName ?? job.id,
+          displayName: job.displayName,
+          compatibleWith: [],
+          createdAt: job.createdAt,
+          source: 'upload',
+          status: job.status,
         }),
       ),
     ],
-    [adapters, deploymentCountByAdapter, workloads],
+    [
+      adapters,
+      deploymentCountByAdapter,
+      workloads,
+      uploadJobs,
+      uploadArtifactNames,
+      exportingNames,
+    ],
   );
   const loraWorkloadIds = useMemo(
     () =>
@@ -396,6 +468,29 @@ const LorasPage = () => {
     },
   });
   const rowActions = (item: LoraRow): ActionItem<LoraRow>[] => {
+    if (item.source === 'upload') {
+      if (isCleanupFailed(item.status)) {
+        return [
+          {
+            key: 'retry',
+            label: t('onboard.upload.actions.retryCleanup'),
+            color: 'default',
+            startContent: <IconRefresh />,
+            onPress: () => retryCleanup(item.id),
+          },
+        ];
+      }
+      if (item.status === 'cancelling') return [];
+      return [
+        {
+          key: 'cancel',
+          label: t('onboard.upload.cancel.action'),
+          color: 'danger',
+          startContent: <IconX />,
+          onPress: () => setPendingCancelId(item.id),
+        },
+      ];
+    }
     const actions: ActionItem<LoraRow>[] = [];
     if (item.source === 'artifact') {
       actions.push({
@@ -417,6 +512,30 @@ const LorasPage = () => {
         onPress: () => {
           setAdapterForDetails(item.name);
           detailsDisclosure.onOpen();
+        },
+      });
+      actions.push({
+        key: 'export',
+        label: t('actions.export.label'),
+        color: 'default',
+        startContent: <IconDownload />,
+        // An adapter still being written has no complete set of files to hand over.
+        isDisabled: item.status !== 'Complete' || item.isExporting,
+        onPress: () => exportAdapter(item.name),
+      });
+    } else {
+      actions.push({
+        key: 'details',
+        // Reuses the Dashboard's own string rather than a LoRA-namespaced key: both
+        // actions navigate to the same workload details page, so they must read the same.
+        label: tWorkloads('list.actions.details.label'),
+        color: 'default',
+        startContent: <IconEye />,
+        onPress: () => {
+          router.push({
+            pathname: projectPath(`/workloads/${item.id}`),
+            query: { ref: router.asPath },
+          });
         },
       });
     }
@@ -453,6 +572,36 @@ const LorasPage = () => {
     () => getWorkloadStatusVariants(tWorkloads),
     [tWorkloads],
   );
+  // Status only spins for IconLoaderQuarter, so a cancelling upload passes it explicitly to keep
+  // its red tone while still showing that work is in flight.
+  const uploadStatusVariants = useMemo<
+    Record<LoraUploadJobStatus, StatusBadgeVariant>
+  >(
+    () => ({
+      creating: {
+        label: t('onboard.upload.status.creating'),
+        intent: Intent.PENDING,
+      },
+      uploading: {
+        label: t('onboard.upload.status.uploading'),
+        intent: Intent.PENDING,
+      },
+      cancelling: {
+        label: t('onboard.upload.status.cancelling'),
+        color: 'danger',
+        icon: IconLoaderQuarter,
+      },
+      cancellationFailed: {
+        label: t('onboard.upload.status.cancellationFailed'),
+        intent: Intent.DANGER,
+      },
+      cleanupFailed: {
+        label: t('onboard.upload.status.cleanupFailed'),
+        intent: Intent.DANGER,
+      },
+    }),
+    [t],
+  );
   const columns: TableColumns<LoraTableField | null> = [
     {
       key: LoraTableField.NAME,
@@ -485,69 +634,32 @@ const LorasPage = () => {
     (item: LoraRow) => React.ReactNode | string
   > = {
     [LoraTableField.NAME]: (item) => {
-      const [primaryBaseModel, ...otherBaseModels] = item.compatibleWith;
       const description =
         item.source === 'artifact' ? item.description?.trim() : undefined;
       const rank = item.source === 'artifact' ? item.rank : null;
-      const hasMetadata = primaryBaseModel || rank != null;
       return (
         <div className="flex min-w-0 flex-col gap-1">
           <span>{item.displayName}</span>
           {description ? (
             <TruncatedDescription description={description} />
           ) : null}
-          {hasMetadata ? (
-            <span className="flex min-w-0 items-center gap-1 text-xs text-muted">
-              {primaryBaseModel ? (
-                <span className="inline-flex min-w-0 items-center gap-1">
-                  <span className="inline-flex shrink-0 items-center gap-0.5">
-                    <IconCpu size={14} aria-hidden />
-                    {primaryBaseModel}
-                  </span>
-                  {otherBaseModels.length > 0 ? (
-                    <Tooltip
-                      content={
-                        <div className="flex flex-col gap-1">
-                          {otherBaseModels.map((model) => (
-                            <span key={model}>{model}</span>
-                          ))}
-                        </div>
-                      }
-                    >
-                      {/* biome-ignore lint/a11y/useSemanticElements: the element reveals supplemental text rather than performing an action. */}
-                      <span
-                        className="shrink-0 cursor-help underline decoration-dotted"
-                        role="button"
-                        tabIndex={0}
-                      >
-                        {t('list.compatibleWithMoreCount', {
-                          count: otherBaseModels.length,
-                        })}
-                      </span>
-                    </Tooltip>
-                  ) : null}
-                </span>
-              ) : null}
-              {primaryBaseModel && rank != null ? (
-                <span aria-hidden>•</span>
-              ) : null}
-              {rank != null ? (
-                <span className="inline-flex shrink-0 items-center gap-0.5">
-                  <IconSquareRotatedAsterisk aria-hidden size={14} />
-                  {rank}
-                </span>
-              ) : null}
-            </span>
-          ) : null}
+          <LoraMetadataLine compatibleWith={item.compatibleWith} rank={rank} />
         </div>
       );
     },
-    [LoraTableField.STATUS]: (item) => (
-      <StatusDisplay
-        type={item.status as ResourceStatus}
-        variants={workloadStatusVariants}
-      />
-    ),
+    [LoraTableField.STATUS]: (item) => {
+      if (item.source === 'upload') {
+        return (
+          <StatusDisplay type={item.status} variants={uploadStatusVariants} />
+        );
+      }
+      return (
+        <StatusDisplay
+          type={item.status as ResourceStatus}
+          variants={workloadStatusVariants}
+        />
+      );
+    },
     [LoraTableField.DEPLOYMENTS]: (item) =>
       item.source === 'artifact' && item.deploymentCount ? (
         item.deploymentCount
@@ -589,17 +701,41 @@ const LorasPage = () => {
           isDeploymentsFetching
         }
         endContent={
-          <ActionButton
-            primary
-            isDisabled={
-              areAdaptersLoading || areWorkloadsLoading || isDeploymentsLoading
-            }
-            onPress={finetuneDisclosure.onOpen}
-            icon={<IconAffiliate size={16} stroke={3} />}
-            data-testid="loras-finetune"
-          >
-            {t('actions.finetune.title')}
-          </ActionButton>
+          <Dropdown>
+            <DropdownTrigger>
+              <ActionButton
+                tertiary
+                isDisabled={
+                  areAdaptersLoading ||
+                  areWorkloadsLoading ||
+                  isDeploymentsLoading
+                }
+                aria-label={t('actions.label')}
+                endContent={<IconChevronDown size={16} />}
+                data-testid="loras-actions"
+              >
+                {t('actions.label')}
+              </ActionButton>
+            </DropdownTrigger>
+            <DropdownMenu aria-label={t('actions.label')}>
+              <DropdownItem
+                key="onboard"
+                startContent={<IconCloudUpload />}
+                onPress={onboardDisclosure.onOpen}
+                data-testid="loras-onboard"
+              >
+                {t('actions.onboard.title')}
+              </DropdownItem>
+              <DropdownItem
+                key="finetune"
+                startContent={<IconAffiliate />}
+                onPress={finetuneDisclosure.onOpen}
+                data-testid="loras-finetune"
+              >
+                {t('actions.finetune.title')}
+              </DropdownItem>
+            </DropdownMenu>
+          </Dropdown>
         }
       />
       {hasLoadError ? (
@@ -614,8 +750,8 @@ const LorasPage = () => {
         data={filteredLoras}
         className="flex-1 overflow-y-auto"
         columns={columns}
-        defaultSortByField={LoraTableField.CREATED_AT}
-        defaultSortDirection={SortDirection.DESC}
+        defaultSortByField={LoraTableField.NAME}
+        defaultSortDirection={SortDirection.ASC}
         translation={t}
         customRenderers={customRenderers}
         rowActions={rowActions}
@@ -627,6 +763,7 @@ const LorasPage = () => {
         }
         idKey="id"
       />
+      <RelevantDocs docs={aiwbDocumentationMapping[AiwbDocsPage.MODELS]} />
       <DeleteLoraModal
         isOpen={deleteDisclosure.isOpen}
         onClose={closeDeleteModal}
@@ -649,6 +786,19 @@ const LorasPage = () => {
         adapter={adapterForAttach}
         isOpen={attachDisclosure.isOpen}
         onOpenChange={attachDisclosure.onOpenChange}
+      />
+      <OnboardLoraModal
+        isOpen={onboardDisclosure.isOpen}
+        onClose={onboardDisclosure.onClose}
+        onSubmit={(submission) => {
+          if (!activeProject) return;
+          startUpload(activeProject, submission);
+          onboardDisclosure.onClose();
+        }}
+      />
+      <CancelLoraUploadModal
+        jobId={pendingCancelId}
+        onClose={() => setPendingCancelId(undefined)}
       />
       {finetuneDisclosure.isOpen && activeProject ? (
         <FinetuneWizard

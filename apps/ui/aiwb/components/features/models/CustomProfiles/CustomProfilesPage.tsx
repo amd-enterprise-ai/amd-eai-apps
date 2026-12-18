@@ -55,9 +55,11 @@ export const CustomProfilesPage = ({ modelId }: Props) => {
   // stale (no staleTime) so revisiting the page refetches and reflects a phase
   // that advanced to Ready since the last visit.
   const { data: customModel } = useQuery({
+    // The edit wizard shares this key and reads the raw response, so cache the
+    // response itself and derive the view model per observer.
     queryKey: ['project', project, 'custom-model', modelId],
-    queryFn: async () =>
-      customModelToAggregatedAIM(await getCustomModel(project!, modelId)),
+    queryFn: () => getCustomModel(project!, modelId),
+    select: customModelToAggregatedAIM,
     enabled: Boolean(project),
     refetchOnWindowFocus: false,
   });
@@ -155,6 +157,7 @@ export const CustomProfilesPage = ({ modelId }: Props) => {
           namespace={project}
           sourceUri={deployTarget.aim.sourceUri}
           supportsProfileSelection
+          capability={customModel?.aggregated.capability}
           initialProfile={profileToDeploy}
         />
       )}

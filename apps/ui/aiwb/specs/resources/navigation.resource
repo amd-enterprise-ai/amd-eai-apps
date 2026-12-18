@@ -33,6 +33,11 @@ User selects ${group} in the menu
 
     Click menu group    ${group}
 
+User opens ${page} from the menu
+    [Documentation]    Opens a top-level page that is not inside a menu group.
+
+    Click menu page    ${page}
+
 User selects ${page} from ${group} in the menu
     [Documentation]    Opens a page from a menu group.
 
@@ -51,13 +56,27 @@ User tabs to the next menu item
     Press Tab
 
 Focus should be on ${group} menu group
-    [Documentation]    Verifies a named menu group's toggle button currently has focus.
+    [Documentation]    Verifies a named menu group's toggle button has focus. Polls briefly,
+    ...                because a just-expanded group's links can be matched a moment after
+    ...                focus has landed on them; focus that went elsewhere never moves back,
+    ...                so the wait cannot hide a wrong tab order.
+
+    Wait Until Keyword Succeeds    5s    250ms    Menu group ${group} should have focus
+
+Menu group ${group} should have focus
+    [Documentation]    Checks once that a named menu group's toggle button has focus.
 
     ${focused}=    Get menu group focus state    ${group}
     Should Be True    ${focused}
 
 Focus should be on ${page} page link
-    [Documentation]    Verifies a named child page link currently has focus.
+    [Documentation]    Verifies a named child page link has focus, polling briefly for the
+    ...                same reason as the menu group check.
+
+    Wait Until Keyword Succeeds    5s    250ms    Menu page ${page} should have focus
+
+Menu page ${page} should have focus
+    [Documentation]    Checks once that a named child page link has focus.
 
     ${focused}=    Get menu page focus state    ${page}
     Should Be True    ${focused}
@@ -70,28 +89,26 @@ AIM catalog should be shown
 ${page} should be highlighted in the menu
     [Documentation]    Verifies a child is the selected menu item.
 
-    ${current}=    Get menu page current state    ${page}
-    Should Be Equal    ${current}    page
+    Wait Until Keyword Succeeds    10s    500ms    Menu page ${page} should be current
 
 ${group} menu group should be highlighted
     [Documentation]    Verifies a menu group represents the current section.
 
-    ${current}=    Get menu group current state    ${group}
-    Should Be Equal    ${current}    true
+    Wait Until Keyword Succeeds    10s    500ms    Menu group ${group} should be current
 
-User selects Fine-tune models in the menu
-    [Documentation]    Opens Fine-tune models from the Fine-tuning group.
+User selects Fine-tuned models in the menu
+    [Documentation]    Opens Fine-tuned models from the Fine-tuning group.
 
     Click menu group    Fine-tuning
-    Click menu page    Fine-tune models
+    Click menu page    Fine-tuned models
 
 Datasets should be shown
     [Documentation]    Verifies that the Datasets page is visible.
 
     Wait for datasets page
 
-Fine-tune models should be shown
-    [Documentation]    Verifies that the Fine-tune models page is visible.
+Fine-tuned models should be shown
+    [Documentation]    Verifies that the Fine-tuned models page is visible.
 
     Wait for fine-tune models page
 
@@ -99,10 +116,8 @@ The page location should be shown as
     [Documentation]    Verifies the page's group and title breadcrumbs.
     [Arguments]    ${group}    ${page}
 
-    ${group_step}=    Get page location step    0
-    ${page_step}=    Get page location step    1
-    Should Be Equal    ${group_step}    ${group}
-    Should Be Equal    ${page_step}    ${page}
+    Wait Until Keyword Succeeds    15s    500ms    Page location step 0 should be ${group}
+    Wait Until Keyword Succeeds    15s    500ms    Page location step 1 should be ${page}
 
 The menu is collapsed
     [Documentation]    Collapses the desktop menu.
@@ -170,3 +185,17 @@ Application title should be absent
 
     ${count}=    Get application title count    AI Workbench
     Should Be Equal As Integers    ${count}    0
+
+Menu page ${page} should be current
+    [Documentation]    The menu marks the current page after client-side navigation settles.
+    ${state}=    Get menu page current state    ${page}
+    Should Be Equal    ${state}    page
+
+Menu group ${group} should be current
+    ${state}=    Get menu group current state    ${group}
+    Should Be Equal    ${state}    true
+
+Page location step ${index} should be ${label}
+    [Documentation]    The breadcrumb updates after client-side navigation settles.
+    ${actual}=    Get page location step text    ${index}
+    Should Be Equal    ${actual}    ${label}
